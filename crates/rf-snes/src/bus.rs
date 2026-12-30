@@ -142,7 +142,8 @@ pub struct SnesBus {
     pub dsp1_trace: Dsp1DrTrace,
     pub timing: Timing,
     pub joypads: Joypads,
-    /// `$4016` strobe latch, and the serial shift position per port.
+    /// `$4016` strobe latch, and what is left in each pad's shift
+    /// register, next bit in bit 15.
     pub(crate) manual_latch: bool,
     pub(crate) manual_shift: [u16; 2],
     /// `$420C` HDMAEN. HDMA itself is W7-07; this records what a ROM
@@ -700,11 +701,14 @@ impl SnesBus {
                 self.hv.read_stat78(pal, self.open_bus)
             }
             // $4016/$4017 manual joypad read: each read shifts out one
-            // bit, so this cannot be a pure read either.
+            // bit, so this cannot be a pure read either. Ones follow the
+            // 16 button bits: fullsnes "SNES Controllers - Standard
+            // Joypads", "17th and up: Padding (always 1=Low)". Games read
+            // the 17th bit to tell a pad from an empty port.
             0x4016 | 0x4017 => {
                 let port = usize::from(offset - 0x4016);
                 let bit = (self.manual_shift[port] & 0x8000) >> 15;
-                self.manual_shift[port] <<= 1;
+                self.manual_shift[port] = (self.manual_shift[port] << 1) | 1;
                 bit as u8
             }
             // $2180 WMDATA: reading auto-increments the port.
@@ -1193,6 +1197,19 @@ impl SnesBus {
             // APU cannot drift ahead one instruction at a time.
             self.apu_overspent = spent - spc_cycles;
         }
+    }
+
+    /// Auto-joypad read has finished.
+    ///
+    /// It clocks the pads through the same `$4016`/`$4017` lines manual
+    /// reads use, so it leaves their shift registers past the 16 button
+    /// bits: snes.nesdev.org "Controller reading", "if manual reading is
+    /// being used to read additional bits after automatic reading, the
+    /// controllers will already be ready to read out those additional
+    /// bits". A game that reads `$4016` next sees the padding ones.
+    pub(crate) fn auto_joypad_read(&mut self) {
+        self.joypads.latch();
+        self.manual_shift = [0xFFFF; 2];
     }
 
     /// Load the VRAM read latch from the word at `vram_address`.

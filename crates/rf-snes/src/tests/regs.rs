@@ -451,3 +451,39 @@ fn reading_nmitimen_returns_open_bus_not_the_written_value() {
     // side-effect-free but must not diverge in VALUE.
     assert_eq!(b.peek(0x00_4200), 0x42);
 }
+
+/// Read `n` bits from a manual pad port, first bit first.
+fn pad_bits(b: &mut SnesBus, port: u32, n: usize) -> Vec<u8> {
+    (0..n).map(|_| b.read(port) & 1).collect()
+}
+
+/// fullsnes "Standard Joypads": 16 button bits, then "17th and up:
+/// Padding (always 1=Low)".
+#[test]
+fn a_manual_pad_read_returns_ones_after_the_sixteen_button_bits() {
+    let mut b = bus();
+    b.joypads.ports[0] = 0x9000;
+    b.write(0x00_4016, 1);
+    b.write(0x00_4016, 0);
+    let mut want = vec![0; 16];
+    want[0] = 1;
+    want[3] = 1;
+    want.extend([1; 8]);
+    assert_eq!(pad_bits(&mut b, 0x00_4016, 24), want);
+}
+
+/// Auto-read clocks the same shift registers, so a manual read after it
+/// (with no new strobe) starts at the 17th bit.
+#[test]
+fn a_manual_pad_read_after_auto_read_starts_past_the_button_bits() {
+    let mut b = bus();
+    b.joypads.ports = [0x9000, 0, 0, 0];
+    b.auto_joypad_read();
+    assert_eq!(b.joypads.latched[0], 0x9000);
+    assert_eq!(pad_bits(&mut b, 0x00_4016, 16), vec![1; 16]);
+    assert_eq!(pad_bits(&mut b, 0x00_4017, 16), vec![1; 16]);
+    // A strobe reloads the buttons.
+    b.write(0x00_4016, 1);
+    b.write(0x00_4016, 0);
+    assert_eq!(pad_bits(&mut b, 0x00_4016, 4), vec![1, 0, 0, 1]);
+}

@@ -604,7 +604,7 @@ impl SnesSystem {
             self.bus.ppu.latch_line(line);
         }
         if events.auto_joypad_done {
-            self.bus.joypads.latch();
+            self.bus.auto_joypad_read();
         }
 
         // Delivery. NMI is edge-triggered on the vblank transition and
