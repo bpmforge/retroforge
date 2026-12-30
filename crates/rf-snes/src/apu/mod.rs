@@ -195,6 +195,16 @@ impl Timer {
     }
 }
 
+/// A write to `$2140`-`$2143` the SPC700 has not reached in time.
+#[derive(Debug, Clone, Copy)]
+struct PortWrite {
+    /// The first cycle that sees it, counted from the start of the next
+    /// instruction.
+    cycle: u8,
+    index: u8,
+    value: u8,
+}
+
 /// The APU: SPC700 plus everything it can address.
 pub struct Apu {
     pub cpu: Spc700,
@@ -214,6 +224,9 @@ pub struct Apu {
     /// `$2140`-`$2143`).
     pub ports_in: [u8; 4],
     pub ports_out: [u8; 4],
+    /// Writes of the 65816 that have not reached `ports_in` yet, oldest
+    /// first ([`Apu::cpu_write_port_at`]).
+    port_writes: Vec<PortWrite>,
     /// `$F2` DSP address latch. The DSP itself is W6-04b.
     /// The 64 bytes visible at `$FFC0`-`$FFFF` while `$F1` bit 7 is set.
     ///
@@ -272,6 +285,7 @@ impl Apu {
             ipl_enabled: true,
             ports_in: [0; 4],
             ports_out: [0; 4],
+            port_writes: Vec::new(),
             ipl: IPL_STUB,
             dsp_addr: 0,
             last_sample: (0, 0),
@@ -290,6 +304,7 @@ impl Apu {
         self.ipl_enabled = true;
         self.boot = boot::IplBoot::new();
         self.ports_out = [0; 4];
+        self.port_writes.clear();
         let lo = self.read(0xFFFE);
         let hi = self.read(0xFFFF);
         self.cpu.pc = u16::from(lo) | (u16::from(hi) << 8);
@@ -338,6 +353,7 @@ impl Apu {
         // Already-spent cycles were charged at each access.
         let spent = std::mem::take(&mut self.intra_ticks);
         self.tick_clock(u32::from(cycles).saturating_sub(spent));
+        self.pass_port_time(cycles);
         self.poll_boot();
         r
     }
@@ -436,6 +452,50 @@ impl Apu {
         self.ports_in[index] = value;
     }
 
+    /// The same write, seen from `cycle` of the SPC700's next instruction
+    /// on (ticket W43-05).
+    ///
+    /// An instruction runs here when all of its time has passed, so the
+    /// 65816 may write a port in the middle of one that has not run yet.
+    /// Its reads before that moment still get the old value: a `MOVW YA,
+    /// $F4` that meets two writes a few clocks apart sees both, neither or
+    /// the second alone (its bytes are two cycles apart), and a sound
+    /// program that waits for the first byte depends on which.
+    pub fn cpu_write_port_at(&mut self, index: usize, value: u8, cycle: u8) {
+        if self.port_writes.is_empty() && cycle == 0 {
+            self.cpu_write_port(index, value);
+        } else {
+            self.port_writes.push(PortWrite {
+                cycle,
+                index: index as u8,
+                value,
+            });
+        }
+    }
+
+    /// Let the writes up to `cycle` of this instruction reach the ports.
+    fn land_port_writes(&mut self, cycle: u32) {
+        let ports_in = &mut self.ports_in;
+        self.port_writes.retain(|w| {
+            let waiting = u32::from(w.cycle) > cycle;
+            if !waiting {
+                ports_in[usize::from(w.index)] = w.value;
+            }
+            waiting
+        });
+    }
+
+    /// `cycles` have passed: what is still on its way has less far to go.
+    pub(crate) fn pass_port_time(&mut self, cycles: u8) {
+        if self.port_writes.is_empty() || cycles == 0 {
+            return;
+        }
+        self.land_port_writes(u32::from(cycles) - 1);
+        for w in &mut self.port_writes {
+            w.cycle -= cycles;
+        }
+    }
+
     /// Advance the HLE boot handshake from the current port state.
     ///
     /// Called once per SPC cycle while the handshake runs.
@@ -522,9 +582,7 @@ impl Apu {
     }
 
     /// Advance the shared clock by the one cycle this memory access
-    /// occupies, BEFORE performing it — **except register READS**, which
-    /// call this only after `read_register` has sampled the register
-    /// (ticket W7-18; the read-side exception is W7-17's fix, see below).
+    /// occupies.
     ///
     /// **This is what "charges time per memory access" actually means**,
     /// and it is not about waitstates. The SPC700 used to execute a whole
@@ -537,34 +595,21 @@ impl Apu {
     /// unknown-classification marker for accesses whose timing it cannot
     /// place. Without this it printed EIGHT of them; with it, none.
     ///
-    /// **W7-17 fix: `Apu::read`'s `$00F0`-`$00FF` branch calls
-    /// `read_register` BEFORE `access_tick`, not after.** `$FD`-`$FF`
-    /// (`Timer::read_counter`) sample-and-clear the 4-bit output counter,
-    /// and a stage-1 edge landing on this exact access's own cycle must
-    /// not be folded into the value the CPU sees: the read has to observe
-    /// the counter as it stood going INTO this cycle, with this access's
-    /// own tick visible only to the NEXT one. The original W7-18 code
-    /// ticked before every access uniformly, including reads, which let
-    /// this access's own edge land before the read sampled it — backwards
-    /// from blargg's hardware-verified priority rule (nesdev forum
-    /// t=10881, blargg: "Reading T0OUT is an atomic get-then-clear
-    /// operation. The increment is never lost" — an increment already in
-    /// flight before this access must survive the read, not be granted by
-    /// it). Confirmed empirically: reordering only this one call turns
-    /// `spc_timer.sfc`'s "timer read vs write" subtest from `Failed 02`
-    /// into `PASSED TESTS`. Trying the same reorder on the WRITE side
-    /// (`write_register` before `access_tick`) regressed it back to
-    /// `Failed 02` — writes have no read-and-clear to protect, and the
-    /// original before-the-access ordering is the one that agrees with
-    /// the ROM, so only the read path changed. Plain RAM accesses have no
-    /// register side effect and are unaffected by ordering either way.
+    /// **A register access comes before its own tick, read or write alike.**
+    /// `$FD`-`$FF` (`Timer::read_counter`) sample-and-clear the 4-bit output
+    /// counter, and a stage-1 edge landing on this exact cycle must not be
+    /// folded into the value the CPU sees (nesdev forum t=10881, blargg:
+    /// "Reading T0OUT is an atomic get-then-clear operation. The increment
+    /// is never lost"). `spc_timer.sfc` compares a read with a write on the
+    /// same cycle and passes only if both see the clock at the same point.
+    /// Until ticket W43-05 writes came after the tick (W7-17): it made up
+    /// for several stores being placed a cycle early. Plain RAM accesses
+    /// have no register side effect; their tick comes first, as it always
+    /// did.
     ///
-    /// The model is one cycle per access, with an instruction's remaining
-    /// internal cycles charged at the end. That places accesses in the
-    /// right ORDER and at the right relative distance, which is what the
-    /// ROM measures. It does not claim to know where each opcode's
-    /// internal cycles fall between its accesses — fullsnes tabulates how
-    /// many take I/O timing but not where they sit.
+    /// Idle cycles between two accesses are [`ApuBus::idle`]; those after
+    /// the last are charged at the end of the instruction. The vectors say
+    /// where they are (`tests/spc700_vectors.rs`).
     fn access_tick(&mut self) {
         self.intra_ticks += 1;
         self.tick_clock(1);
@@ -621,7 +666,10 @@ impl Apu {
             // stalled forever on "Echo/basics" waiting for a read-back
             // that could never change.
             0xF3 => self.dsp.read_register(self.dsp_addr),
-            0xF4..=0xF7 => self.ports_in[usize::from(addr - 0xF4)],
+            0xF4..=0xF7 => {
+                self.land_port_writes(self.intra_ticks);
+                self.ports_in[usize::from(addr - 0xF4)]
+            }
             0xF8 | 0xF9 => self.aux[usize::from(addr - 0xF8)],
             0xFA..=0xFC => 0, // timer targets are write-only
             0xFD..=0xFF => self.timers[usize::from(addr - 0xFD)].read_counter(),
@@ -635,7 +683,9 @@ impl Apu {
                 for (i, t) in self.timers.iter_mut().enumerate() {
                     t.set_enabled(value & (1 << i) != 0);
                 }
-                // Bits 4/5 clear the incoming port pairs.
+                // Bits 4/5 clear the incoming port pairs, and with them what
+                // was written before this cycle.
+                self.land_port_writes(self.intra_ticks);
                 if value & 0x10 != 0 {
                     self.ports_in[0] = 0;
                     self.ports_in[1] = 0;
@@ -741,12 +791,13 @@ impl ApuBus for Apu {
     }
 
     fn write(&mut self, addr: u16, value: u8) {
-        self.access_tick();
         if (0x00F0..=0x00FF).contains(&addr) {
             self.io_accesses += 1;
             self.write_register(addr, value);
+            self.access_tick();
             return;
         }
+        self.access_tick();
         self.ram_accesses += 1;
         // Note: NOT gated on the IPL window. Writes always reach ARAM,
         // even where the IPL is currently being read from — see the
@@ -758,6 +809,10 @@ impl ApuBus for Apu {
         if self.ram_writes_enabled() {
             self.aram[usize::from(addr)] = value;
         }
+    }
+
+    fn idle(&mut self) {
+        self.access_tick();
     }
 
     fn peek(&self, addr: u16) -> u8 {
@@ -817,7 +872,15 @@ impl Apu {
             o.u8(v)?;
         }
         self.boot.save(o)?;
-        self.dsp.save(o)
+        self.dsp.save(o)?;
+        // Version 3: the port writes still on their way.
+        o.u8(self.port_writes.len() as u8)?;
+        for w in &self.port_writes {
+            o.u8(w.cycle)?;
+            o.u8(w.index)?;
+            o.u8(w.value)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn load(
@@ -855,6 +918,15 @@ impl Apu {
             *v = i.u8()?;
         }
         self.boot.load(i, &mut self.aram)?;
-        self.dsp.load(i)
+        self.dsp.load(i)?;
+        self.port_writes.clear();
+        for _ in 0..i.u8()? {
+            self.port_writes.push(PortWrite {
+                cycle: i.u8()?,
+                index: i.u8()? & 3,
+                value: i.u8()?,
+            });
+        }
+        Ok(())
     }
 }

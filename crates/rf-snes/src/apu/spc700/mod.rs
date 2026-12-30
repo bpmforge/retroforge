@@ -50,6 +50,14 @@ pub trait ApuBus {
     /// Side-effect-free read, for debuggers and tests.
     fn peek(&self, addr: u16) -> u8;
 
+    /// A cycle with no access of its own (ticket W43-05).
+    ///
+    /// Said where it falls between two accesses, so the later one happens
+    /// on its own cycle; idle cycles after the last access are charged by
+    /// the instruction's total. **Default: nothing**, a flat bus has no
+    /// clock.
+    fn idle(&mut self) {}
+
     /// How many memory accesses of each kind this instruction made, and
     /// what a waitstate costs for each — taken and reset (ticket W7-18).
     ///
@@ -245,8 +253,18 @@ impl Spc700 {
         u16::from(lo) | (u16::from(hi) << 8)
     }
 
-    /// Read a 16-bit word from the direct page, wrapping within it.
+    /// Read a 16-bit word from the direct page, wrapping within it, with an
+    /// idle cycle between the bytes: `MOVW`, `ADDW` and `SUBW`. `CMPW` and
+    /// the pointer modes go straight on ([`Spc700::read_dp_pair`]).
     pub fn read_dp16(&mut self, bus: &mut dyn ApuBus, offset: u8) -> u16 {
+        let lo = bus.read(self.dp(offset));
+        bus.idle();
+        let hi = bus.read(self.dp(offset.wrapping_add(1)));
+        u16::from(lo) | (u16::from(hi) << 8)
+    }
+
+    /// The same word on two cycles running.
+    pub fn read_dp_pair(&mut self, bus: &mut dyn ApuBus, offset: u8) -> u16 {
         let lo = bus.read(self.dp(offset));
         let hi = bus.read(self.dp(offset.wrapping_add(1)));
         u16::from(lo) | (u16::from(hi) << 8)

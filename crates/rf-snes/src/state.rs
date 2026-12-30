@@ -608,6 +608,22 @@ pub fn migrate_cart_payload(found_version: u16, payload: &[u8]) -> Result<Vec<u8
     Ok(out)
 }
 
+/// Upgrade a SNES `APU_` payload from version 2: it ends with how many port
+/// writes were on their way (ticket W43-05), and there were none.
+///
+/// # Errors
+/// A message naming the version when it cannot be upgraded.
+pub fn migrate_apu_payload(found_version: u16, payload: &[u8]) -> Result<Vec<u8>, String> {
+    if found_version != 2 {
+        return Err(format!(
+            "SNES APU_ version {found_version} cannot be upgraded; only 2 can"
+        ));
+    }
+    let mut out = payload.to_vec();
+    out.push(0);
+    Ok(out)
+}
+
 /// The map mode, as one byte.
 ///
 /// Written explicitly rather than by casting the enum: a `as u8` would
@@ -891,6 +907,47 @@ mod tests {
             .expect("load migrated cart");
         assert_eq!(restored.bus.gsu.as_ref().unwrap().regs.rom_buffer_bank, 0);
         assert!(migrate_cart_payload(0, v1).unwrap_err().contains("0"));
+    }
+
+    /// A port write on its way to the sound processor is in the `Apu`
+    /// region (ticket W43-05); a version 2 state has none.
+    #[test]
+    fn a_port_write_on_its_way_survives_an_apu_region_round_trip() {
+        let rom = dsp_lorom_image();
+        let save = |system: &crate::SnesSystem| {
+            let mut stream = MemStream {
+                buf: Vec::new(),
+                at: 0,
+            };
+            system
+                .save_region(StateRegion::Apu, &mut stream)
+                .expect("save apu");
+            stream
+        };
+        let mut system = crate::SnesSystem::load(&rom).expect("loads");
+        let mut v2 = save(&system);
+        assert_eq!(v2.buf.pop(), Some(0));
+        system.bus.apu.cpu_write_port_at(1, 0x5A, 2);
+
+        let mut restored = crate::SnesSystem::load(&rom).expect("loads");
+        restored
+            .load_region(StateRegion::Apu, &mut save(&system))
+            .expect("load apu");
+        restored.bus.apu.pass_port_time(2);
+        assert_eq!(restored.bus.apu.ports_in[1], 0);
+        restored.bus.apu.pass_port_time(1);
+        assert_eq!(restored.bus.apu.ports_in[1], 0x5A);
+
+        let mut old = MemStream {
+            buf: migrate_apu_payload(2, &v2.buf).expect("migrates"),
+            at: 0,
+        };
+        system
+            .load_region(StateRegion::Apu, &mut old)
+            .expect("load migrated apu");
+        system.bus.apu.pass_port_time(9);
+        assert_eq!(system.bus.apu.ports_in[1], 0, "nothing is on its way");
+        assert!(migrate_apu_payload(1, &v2.buf).unwrap_err().contains('1'));
     }
 
     /// The CX4's processor is in the `Cart` region, and a version 1 state,

@@ -150,8 +150,9 @@ pub const RESET_CYCLES: u64 = 186;
 
 /// Master cycles the APU has already run by then. The console's sound chip
 /// has a crystal of its own, so any value would do; with this one both
-/// processors read each other's ports in the reference's order for longest.
-pub const APU_RESET_LEAD: u64 = 148;
+/// processors read each other's ports at the reference's moments
+/// (docs/TESTING.md, W43-05).
+pub const APU_RESET_LEAD: u64 = 144;
 
 /// Master cycle within a scanline at which the S-CPU's WRAM refresh starts
 /// (ticket W37-00b). superfamicom.org wiki, "Timing": it "begins at 538

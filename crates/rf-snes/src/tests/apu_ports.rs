@@ -380,6 +380,7 @@ fn the_ports_mirror_up_to_217f() {
         assert_eq!(s.bus.peek(offset), s.bus.apu.ports_out[port]);
         assert_eq!(s.bus.read(0x80_0000 | offset), s.bus.apu.ports_out[port]);
         s.bus.write(offset, offset as u8);
+        s.bus.apu.pass_port_time(2);
         assert_eq!(s.bus.apu.ports_in[port], offset as u8);
     }
 }
@@ -449,6 +450,85 @@ fn a_program_can_call_the_boot_rom_and_be_returned_to() {
     assert_eq!(apu.aram[0x20], 0x5A, "the program went on after its call");
     assert_eq!(apu.aram[0x80], 0x77, "and its memory is as it was");
     assert_eq!(apu.cpu.sp, 0xFF);
+}
+
+/// Have `apu`, waiting for an upload, run `program` from `$0200`.
+fn run_program(apu: &mut Apu, program: &[u8]) {
+    apu.aram[0x0200..0x0200 + program.len()].copy_from_slice(program);
+    apu.cpu_write_port(1, 0);
+    apu.cpu_write_port(2, 0x00);
+    apu.cpu_write_port(3, 0x02);
+    write_port(apu, 0, 0xCC);
+    assert!(apu.boot.is_running());
+    assert_eq!(apu.cpu.pc, 0x0200);
+}
+
+/// `MOVW YA,$F4` reads its bytes on cycles 2 and 4, counted from 0, and
+/// each sees what the 65816 had written by then (ticket W43-05). Wolverine:
+/// Adamantium Rage writes both a few clocks apart and stays black if its
+/// sound program gets the new low byte with the old high one.
+#[test]
+fn each_byte_of_a_word_sees_the_writes_up_to_its_own_cycle() {
+    for (low_at, high_at, seen) in [
+        (2, 4, [0x71, 0x01]),
+        (3, 4, [0xF2, 0x01]),
+        (3, 5, [0xF2, 0x00]),
+        (2, 5, [0x71, 0x00]),
+    ] {
+        let mut apu = ready();
+        run_program(&mut apu, &[0xBA, 0xF4, 0xEB, 0xF5]);
+        apu.ports_in[..2].copy_from_slice(&[0xF2, 0x00]);
+        apu.cpu_write_port_at(0, 0x71, low_at);
+        apu.cpu_write_port_at(1, 0x01, high_at);
+        assert_eq!(apu.step_counted(), Ok(5));
+        assert_eq!([apu.cpu.a, apu.cpu.y], seen, "at {low_at} and {high_at}");
+        // Both have arrived by the instruction after it.
+        apu.step().expect("implemented");
+        assert_eq!(apu.ports_in[..2], [0x71, 0x01]);
+        assert_eq!(apu.cpu.y, 0x01);
+    }
+}
+
+/// `$F1` bit 4 clears what was written before it, and not what comes after.
+#[test]
+fn clearing_the_ports_leaves_a_later_write() {
+    let mut apu = ready();
+    run_program(&mut apu, &[0x8F, 0x10, 0xF1]); // MOV $F1,#$10
+    apu.cpu_write_port_at(0, 0x11, 4);
+    apu.cpu_write_port_at(1, 0x22, 5);
+    apu.step().expect("implemented");
+    assert_eq!(apu.ports_in[..2], [0, 0]);
+    apu.step().expect("implemented");
+    assert_eq!(apu.ports_in[..2], [0, 0x22]);
+}
+
+/// A write counts from the cycle going on, or from its middle on for the
+/// next one; and the refresh, which stops the 65816 in the middle of its
+/// instruction, does not stop the sound chip (ticket W43-05).
+#[test]
+fn a_port_write_lands_on_the_cycle_it_is_made_in() {
+    use crate::timing::REFRESH_CYCLES;
+    let cycle = CYCLE / crate::apu::SPC_HZ;
+    for (master, refresh, cycles) in [
+        (2 * cycle + 5, 0, 2),
+        (2 * cycle + 15, 0, 3),
+        (2 * cycle + 5, REFRESH_CYCLES, 4),
+    ] {
+        let mut s = system();
+        until_ready(&mut s.bus.apu);
+        run_program(&mut s.bus.apu, &[0xCF]); // MUL YA, nine cycles
+        s.bus.apu.ports_in[1] = 0;
+        s.bus.apu_debt = 0;
+        s.bus.apu_overspent = 0;
+        let to_refresh = if refresh == 0 { 0 } else { 8 };
+        s.bus.timing.line_cycles = crate::timing::REFRESH_AT - to_refresh;
+        CpuBus::elapsed(&mut s.bus, master);
+        s.bus.write(0x00_2141, 0x5A);
+        s.bus.apu.pass_port_time(cycles);
+        assert_eq!(s.bus.apu.ports_in[1], 0, "not before cycle {cycles}");
+        s.bus.apu.pass_port_time(1);
+        assert_eq!(s.bus.apu.ports_in[1], 0x5A, "on cycle {cycles}");
+    }
 }
 
 /// Real 65816 code performing a commercial-style init must complete the

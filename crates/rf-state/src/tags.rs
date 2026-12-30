@@ -181,8 +181,14 @@ pub const CONSOLE_SNES: u8 = 1;
 ///   function migrates v4 and v5.
 /// - `(SNES, CART) = 2`: v2 appends the bank behind the Super FX ROM buffer
 ///   (W43-03). Migrate with `rf_snes::state::migrate_cart_payload`.
-pub const CONSOLE_VERSION_OVERRIDES: &[(u8, [u8; 4], u16)] =
-    &[(CONSOLE_SNES, *b"PPU_", 6), (CONSOLE_SNES, *b"CART", 2)];
+/// - `(SNES, APU_) = 3`: v3 appends the port writes the SPC700 has not
+///   reached yet (W43-05). Migrate with
+///   `rf_snes::state::migrate_apu_payload`.
+pub const CONSOLE_VERSION_OVERRIDES: &[(u8, [u8; 4], u16)] = &[
+    (CONSOLE_SNES, *b"PPU_", 6),
+    (CONSOLE_SNES, *b"CART", 2),
+    (CONSOLE_SNES, *b"APU_", 3),
+];
 
 /// The payload version this build writes and expects for `tag` in a
 /// container whose header says `console`, or `None` for an unknown tag.

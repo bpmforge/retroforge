@@ -73,10 +73,12 @@ Rules:
   v5 added `$212D` TS, v6 (W43-01) the OAM reload address and the two PPU
   open-bus bytes; v4 and v5 migrate through `rf_snes::ppu::migrate_ppu_payload`.
   SNES `CART` is **v2** (W43-03): it ends with the bank behind the Super FX ROM
-  buffer, and v1 migrates through `rf_snes::state::migrate_cart_payload`. The
-  NES chunks stay byte-identical. `state_hash` includes the version and payload,
-  so SNES state hashes (and pinned SNES state digests) change at each bump; NES
-  hashes do not.
+  buffer, and v1 migrates through `rf_snes::state::migrate_cart_payload`. SNES
+  `APU_` is **v3** (W43-05): it ends with the port writes the sound processor
+  has not reached yet, and v2 migrates through
+  `rf_snes::state::migrate_apu_payload`. The NES chunks stay byte-identical.
+  `state_hash` includes the version and payload, so SNES state hashes (and
+  pinned SNES state digests) change at each bump; NES hashes do not.
 - Payload encoding: bincode **2** (`Encode`/`Decode` derives — NOT the 1.x
   serde API; see docs/research/rust-stack.md) wrapped by the hand-rolled
   envelope above, so the *container* is stable even if the codec changes.

@@ -885,8 +885,9 @@ impl SnesSystem {
         // because a transfer stalls the CPU and not the sound chip
         // (EMULATION_CORES.md §1, catch-up to the master cycle). What a
         // register access has already paid is taken off.
-        let paid = std::mem::take(&mut self.bus.apu_prepaid);
-        self.bus.owe_apu(left - paid);
+        let mut paid = std::mem::take(&mut self.bus.apu_prepaid);
+        self.bus.owe_apu(left.saturating_sub(paid));
+        paid = paid.saturating_sub(left);
         self.bus.catch_up_apu();
 
         let after = (self.bus.irq, self.bus.nmitimen.irq_mode());
@@ -964,7 +965,8 @@ impl SnesSystem {
                 }
             };
             self.master_cycles += stall;
-            self.bus.owe_apu(stall);
+            self.bus.owe_apu(stall.saturating_sub(paid));
+            paid = paid.saturating_sub(stall);
             left += stall;
             elapsed += stall;
         }

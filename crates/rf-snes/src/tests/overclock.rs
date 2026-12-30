@@ -206,11 +206,13 @@ fn core_with(program: &[u8], configure: impl FnOnce(&mut SnesCore)) -> SnesCore 
 /// Re-pinned for ticket W43-05: in the third program, which polls `$4210`,
 /// a read in the flag's first 4 clocks leaves it up and the next one sees it
 /// again. That moves its loop, so the state and the last instruction's end.
+/// And for the state alone: `APU_` version 3 is a byte longer, and the sound
+/// chip starts 4 clocks later.
 #[test]
 fn default_machine_is_byte_identical_to_the_pre_overclock_build() {
     const PINNED: [(u64, u64, u64, usize, u8, u8, u64); 4] = [
         (
-            5728722679180593955,
+            17801141092346636149,
             17085499001889628965,
             8008977135503745045,
             23990,
@@ -219,7 +221,7 @@ fn default_machine_is_byte_identical_to_the_pre_overclock_build() {
             10721002,
         ),
         (
-            14544681830940886197,
+            1660971924455684234,
             17085499001889628965,
             8008977135503745045,
             23990,
@@ -228,7 +230,7 @@ fn default_machine_is_byte_identical_to_the_pre_overclock_build() {
             10720980,
         ),
         (
-            15040637866482968426,
+            2152872009807204829,
             17085499001889628965,
             8008977135503745045,
             23990,
@@ -237,7 +239,7 @@ fn default_machine_is_byte_identical_to_the_pre_overclock_build() {
             10720980,
         ),
         (
-            6321849210653214695,
+            16612845016911639958,
             17085499001889628965,
             8008977135503745045,
             23990,

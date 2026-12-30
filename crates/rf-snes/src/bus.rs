@@ -117,8 +117,8 @@ pub struct SnesBus {
     /// surplus every time and ran the SPC700 at one instruction per owed
     /// cycle, 4.4x too fast (measured by the test that guards this).
     pub apu_overspent: u64,
-    /// Master clocks of the instruction under way that a port access has
-    /// already added to `apu_debt`; 0 between instructions.
+    /// Master clocks of the instruction under way, refresh included, that a
+    /// port access has already added to `apu_debt`; 0 between instructions.
     pub(crate) apu_prepaid: u64,
     /// `$2137`/`$213C`/`$213D`/`$213F`/`$4201` H/V counter latch (W14-10).
     pub hv: crate::regs::HvLatch,
@@ -824,7 +824,9 @@ impl SnesBus {
             }
             0x2140..=0x217F => {
                 self.catch_up_apu();
-                self.apu.cpu_write_port(usize::from(offset & 3), value);
+                let cycle = self.next_apu_cycle();
+                self.apu
+                    .cpu_write_port_at(usize::from(offset & 3), value, cycle);
             }
             0x2115 => self.vmain = value,
             0x2116 => {
@@ -1219,6 +1221,7 @@ impl SnesBus {
                 // SPC700 froze the DSP with it, which is not what sharing a
                 // clock means.
                 self.apu.tick_clock(1);
+                self.apu.pass_port_time(1);
                 // The HLE boot handshake is a POLLING program and this is
                 // the only place it gets to look: `step_counted` is not
                 // reached while it still owns the machine, so polling only
@@ -1264,6 +1267,16 @@ impl SnesBus {
             // APU cannot drift ahead one instruction at a time.
             self.apu_overspent = spent - spc_cycles;
         }
+    }
+
+    /// The first cycle of the SPC700's next instruction that sees a port
+    /// written now, after [`Self::catch_up_apu`]: the one going on, or the
+    /// one after it from its middle on (ticket W43-05; measured on the
+    /// reference, docs/TESTING.md).
+    fn next_apu_cycle(&self) -> u8 {
+        let cycle = u64::from(self.timing.region.master_clock_hz());
+        let passed = ((self.apu_debt + cycle / 2) / cycle).saturating_sub(self.apu_overspent);
+        u8::try_from(passed).unwrap_or(u8::MAX)
     }
 
     /// Auto-joypad read has finished.
@@ -1532,10 +1545,12 @@ impl CpuBus for SnesBus {
     /// Let the APU and the beam catch up to the moment of the register
     /// access rather than to the start of the instruction: a `CMP $2140`
     /// samples the port about 30 master clocks in, more than one SPC700
-    /// cycle, and a `LDA $4210` sees a vblank that began in that time.
+    /// cycle, and a `LDA $4210` sees a vblank that began in that time. The
+    /// WRAM refresh stops the CPU and not the APU (ticket W43-05).
     fn elapsed(&mut self, master: u64) {
-        self.owe_apu(master.saturating_sub(self.apu_prepaid));
-        self.apu_prepaid = self.apu_prepaid.max(master);
+        let passed = master + self.timing.refresh_stall(master);
+        self.owe_apu(passed.saturating_sub(self.apu_prepaid));
+        self.apu_prepaid = self.apu_prepaid.max(passed);
         self.timing.ahead = master;
     }
 

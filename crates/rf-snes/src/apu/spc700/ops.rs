@@ -92,21 +92,18 @@ fn resolve(cpu: &mut Spc700, bus: &mut dyn ApuBus, mode: AddrMode) -> (Option<u1
             (Some(a), bus.read(a))
         }
         AddrMode::IndirectX => {
-            // Entry 14a: a ONE-byte instruction still reads `PC+1` on
-            // cycle 2 — the next opcode, fetched and thrown away.
-            let _ = bus.read(cpu.pc);
             let a = cpu.dp(cpu.x);
             (Some(a), bus.read(a))
         }
         AddrMode::IndirectDpX => {
             let o = cpu.fetch8(bus);
             cpu.idle_reread(bus);
-            let ptr = cpu.read_dp16(bus, o.wrapping_add(cpu.x));
+            let ptr = cpu.read_dp_pair(bus, o.wrapping_add(cpu.x));
             (Some(ptr), bus.read(ptr))
         }
         AddrMode::IndirectDpY => {
             let o = cpu.fetch8(bus);
-            let base = cpu.read_dp16(bus, o);
+            let base = cpu.read_dp_pair(bus, o);
             // Entry 10: the idle cycle re-reads `DO+1`, the pointer's HIGH
             // byte, AFTER both pointer bytes are in — not before them.
             // higan puts its idle between the operand and the pointer
@@ -231,12 +228,39 @@ fn abs_bit(cpu: &mut Spc700, bus: &mut dyn ApuBus) -> (u16, u8) {
     (v & 0x1FFF, (v >> 13) as u8)
 }
 
+/// A one-byte instruction, which still reads the next byte on cycle 2 and
+/// throws it away (Overload's traces, entry 14a).
+fn has_no_operand(opcode: u8) -> bool {
+    match opcode & 0x1F {
+        // Flags and NOP; `(X)`; the shifts, steps and moves on registers.
+        0x00 | 0x06 | 0x1C | 0x1D => true,
+        // `(X),(Y)` in the six ALU groups, `MOV X/Y,dp+Y/X` after them.
+        0x19 => opcode < 0xC0,
+        // The stack.
+        0x0D => opcode < 0x80 || opcode == 0xED,
+        0x0E => matches!(opcode, 0x8E | 0xAE | 0xCE | 0xEE),
+        // TCALL, and BRK, RET, RETI, XCN, MUL, `(X)+`, DAA, SLEEP, STOP.
+        0x01 | 0x11 => true,
+        0x0F | 0x1F => !matches!(opcode, 0x1F | 0x2F | 0x3F | 0x4F | 0x5F | 0x8F),
+        0x1E => matches!(opcode, 0x9E | 0xBE),
+        _ => false,
+    }
+}
+
 /// Execute `opcode`.
+///
+/// Every access falls on its own cycle (ticket W43-05): the other processor
+/// may change a port between two of them. `spc700_accesses_land_on_their_
+/// cycles` compares each with the vectors.
 ///
 /// # Errors
 /// Returns the opcode when it is not implemented.
 #[allow(clippy::too_many_lines)]
 pub fn execute(cpu: &mut Spc700, bus: &mut dyn ApuBus, opcode: u8) -> Result<(), u8> {
+    if has_no_operand(opcode) {
+        let _ = bus.read(cpu.pc);
+    }
+
     // --- the six ALU groups, table-driven ----------------------------
     let group = opcode & 0xE0;
     let low = opcode & 0x1F;
@@ -288,8 +312,9 @@ pub fn execute(cpu: &mut Spc700, bus: &mut dyn ApuBus, opcode: u8) -> Result<(),
         let (dest, src) = match low {
             0x09 => {
                 let s = cpu.fetch8(bus);
+                let v = bus.read(cpu.dp(s));
                 let d = cpu.fetch8(bus);
-                (cpu.dp(d), bus.read(cpu.dp(s)))
+                (cpu.dp(d), v)
             }
             0x18 => {
                 let imm = cpu.fetch8(bus);
@@ -380,6 +405,7 @@ pub fn execute(cpu: &mut Spc700, bus: &mut dyn ApuBus, opcode: u8) -> Result<(),
         }
         0xAF => {
             // MOV (X)+,A
+            bus.idle();
             let a = cpu.dp(cpu.x);
             bus.write(a, cpu.a);
             cpu.x = cpu.x.wrapping_add(1);
@@ -412,16 +438,19 @@ pub fn execute(cpu: &mut Spc700, bus: &mut dyn ApuBus, opcode: u8) -> Result<(),
         0xD8 => {
             let o = cpu.fetch8(bus);
             let a = cpu.dp(o);
+            let _ = bus.read(a);
             bus.write(a, cpu.x);
         }
         0xD9 => {
             let o = cpu.fetch8(bus);
             cpu.idle_reread(bus);
             let a = cpu.dp(o.wrapping_add(cpu.y));
+            let _ = bus.read(a);
             bus.write(a, cpu.x);
         }
         0xC9 => {
             let a = cpu.fetch16(bus);
+            let _ = bus.read(a);
             bus.write(a, cpu.x);
         }
         0x8D => {
@@ -448,23 +477,26 @@ pub fn execute(cpu: &mut Spc700, bus: &mut dyn ApuBus, opcode: u8) -> Result<(),
         0xCB => {
             let o = cpu.fetch8(bus);
             let a = cpu.dp(o);
+            let _ = bus.read(a);
             bus.write(a, cpu.y);
         }
         0xDB => {
             let o = cpu.fetch8(bus);
             cpu.idle_reread(bus);
             let a = cpu.dp(o.wrapping_add(cpu.x));
+            let _ = bus.read(a);
             bus.write(a, cpu.y);
         }
         0xCC => {
             let a = cpu.fetch16(bus);
+            let _ = bus.read(a);
             bus.write(a, cpu.y);
         }
         // dp,dp and dp,#imm moves
         0xFA => {
             let src = cpu.fetch8(bus);
-            let dst = cpu.fetch8(bus);
             let v = bus.read(cpu.dp(src));
+            let dst = cpu.fetch8(bus);
             let a = cpu.dp(dst);
             bus.write(a, v);
         }
@@ -472,6 +504,7 @@ pub fn execute(cpu: &mut Spc700, bus: &mut dyn ApuBus, opcode: u8) -> Result<(),
             let v = cpu.fetch8(bus);
             let dst = cpu.fetch8(bus);
             let a = cpu.dp(dst);
+            let _ = bus.read(a);
             bus.write(a, v);
         }
         // register-to-register
@@ -502,15 +535,19 @@ pub fn execute(cpu: &mut Spc700, bus: &mut dyn ApuBus, opcode: u8) -> Result<(),
         0x6D => cpu.push8(bus, cpu.y),
         0x0D => cpu.push8(bus, cpu.psw),
         0xAE => {
+            bus.idle();
             cpu.a = cpu.pull8(bus);
         }
         0xCE => {
+            bus.idle();
             cpu.x = cpu.pull8(bus);
         }
         0xEE => {
+            bus.idle();
             cpu.y = cpu.pull8(bus);
         }
         0x8E => {
+            bus.idle();
             cpu.psw = cpu.pull8(bus);
         }
         // --- read-modify-write ---------------------------------------
@@ -568,19 +605,21 @@ pub fn execute(cpu: &mut Spc700, bus: &mut dyn ApuBus, opcode: u8) -> Result<(),
         }
         0xDA => {
             let o = cpu.fetch8(bus);
+            let _ = bus.read(cpu.dp(o));
             let v = cpu.ya();
             cpu.write_dp16(bus, o, v);
         }
         0x3A | 0x1A => {
-            // INCW / DECW dp
+            // INCW / DECW dp: the low byte is back in memory before the
+            // high byte is read.
             let o = cpu.fetch8(bus);
-            let v = cpu.read_dp16(bus, o);
-            let r = if opcode == 0x3A {
-                v.wrapping_add(1)
-            } else {
-                v.wrapping_sub(1)
-            };
-            cpu.write_dp16(bus, o, r);
+            let step = if opcode == 0x3A { 1 } else { 0xFFFF };
+            let (lo, hi) = (cpu.dp(o), cpu.dp(o.wrapping_add(1)));
+            let low = u16::from(bus.read(lo)).wrapping_add(step);
+            bus.write(lo, low as u8);
+            let high = bus.read(hi).wrapping_add((low >> 8) as u8);
+            bus.write(hi, high);
+            let r = (low & 0x00FF) | (u16::from(high) << 8);
             cpu.set_nz16(r);
         }
         0x7A | 0x9A => {
@@ -615,7 +654,7 @@ pub fn execute(cpu: &mut Spc700, bus: &mut dyn ApuBus, opcode: u8) -> Result<(),
         0x5A => {
             // CMPW YA,dp
             let o = cpu.fetch8(bus);
-            let b = cpu.read_dp16(bus, o);
+            let b = cpu.read_dp_pair(bus, o);
             let a = cpu.ya();
             let r = a.wrapping_sub(b);
             cpu.set_flag(flags::C, a >= b);
@@ -668,6 +707,8 @@ pub fn execute(cpu: &mut Spc700, bus: &mut dyn ApuBus, opcode: u8) -> Result<(),
         }
         0xFE => {
             // DBNZ Y
+            let _ = bus.read(cpu.pc);
+            bus.idle();
             cpu.y = cpu.y.wrapping_sub(1);
             branch(cpu, bus, cpu.y != 0);
         }
@@ -675,23 +716,30 @@ pub fn execute(cpu: &mut Spc700, bus: &mut dyn ApuBus, opcode: u8) -> Result<(),
         0x5F => cpu.pc = cpu.fetch16(bus),
         0x1F => {
             let base = cpu.fetch16(bus).wrapping_add(u16::from(cpu.x));
+            bus.idle();
             let lo = bus.read(base);
             let hi = bus.read(base.wrapping_add(1));
             cpu.pc = u16::from(lo) | (u16::from(hi) << 8);
         }
         0x3F => {
             let target = cpu.fetch16(bus);
+            bus.idle();
             cpu.push16(bus, cpu.pc);
             cpu.pc = target;
         }
         0x4F => {
             // PCALL: an 8-bit operand calling into page $FF.
             let o = cpu.fetch8(bus);
+            bus.idle();
             cpu.push16(bus, cpu.pc);
             cpu.pc = 0xFF00 | u16::from(o);
         }
-        0x6F => cpu.pc = cpu.pull16(bus),
+        0x6F => {
+            bus.idle();
+            cpu.pc = cpu.pull16(bus);
+        }
         0x7F => {
+            bus.idle();
             cpu.psw = cpu.pull8(bus);
             cpu.pc = cpu.pull16(bus);
         }
@@ -701,6 +749,7 @@ pub fn execute(cpu: &mut Spc700, bus: &mut dyn ApuBus, opcode: u8) -> Result<(),
             cpu.push8(bus, cpu.psw);
             cpu.set_flag(flags::B, true);
             cpu.set_flag(flags::I, false);
+            bus.idle();
             let lo = bus.read(0xFFDE);
             let hi = bus.read(0xFFDF);
             cpu.pc = u16::from(lo) | (u16::from(hi) << 8);
@@ -708,7 +757,9 @@ pub fn execute(cpu: &mut Spc700, bus: &mut dyn ApuBus, opcode: u8) -> Result<(),
         // TCALL n — sixteen vectors at the top of memory.
         op if op & 0x0F == 0x01 => {
             let n = u16::from(op >> 4);
+            bus.idle();
             cpu.push16(bus, cpu.pc);
+            bus.idle();
             let vector = 0xFFDE - n * 2;
             let lo = bus.read(vector);
             let hi = bus.read(vector.wrapping_add(1));
@@ -764,6 +815,7 @@ pub fn execute(cpu: &mut Spc700, bus: &mut dyn ApuBus, opcode: u8) -> Result<(),
             // TSET1 / TCLR1 !abs
             let a = cpu.fetch16(bus);
             let v = bus.read(a);
+            let _ = bus.read(a);
             let r = if opcode == 0x0E {
                 v | cpu.a
             } else {
@@ -787,6 +839,7 @@ pub fn execute(cpu: &mut Spc700, bus: &mut dyn ApuBus, opcode: u8) -> Result<(),
                 0x8A => cpu.set_flag(flags::C, c ^ b),
                 0xAA => cpu.set_flag(flags::C, b),
                 0xCA => {
+                    bus.idle();
                     let r = if c { v | (1 << bit) } else { v & !(1 << bit) };
                     bus.write(addr, r);
                 }
@@ -819,6 +872,7 @@ fn rmw(
         }
         0x10 => {
             let o = cpu.fetch8(bus);
+            cpu.idle_reread(bus);
             cpu.dp(o.wrapping_add(cpu.x))
         }
         _ => cpu.fetch16(bus),

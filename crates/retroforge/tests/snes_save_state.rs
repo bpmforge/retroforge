@@ -318,7 +318,7 @@ fn ts_round_trips_through_a_snes_container() {
 /// last byte, TS, gives the v4 shape 0.9.1 wrote.
 const PPU_V5: &str = "0101007C010020010000000001000000004001000000000100000000000000000000000000000000000000000000030300000001100001010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000701CD01AB16";
 
-/// States written before the last two bumps still load through
+/// States written before the last bumps still load through
 /// `snes_migrations` / `nes_migrations` (v4 with TS = 0, v5 with its own),
 /// and are refused by name, not misparsed, where no migration is
 /// registered.
@@ -342,6 +342,10 @@ fn older_snes_chunks_still_load() {
                 // the CX4 flag.
                 let v1 = chunk.payload[..chunk.payload.len() - 2].to_vec();
                 old.add_chunk(chunk.tag, 1, v1).unwrap();
+            } else if &chunk.tag == b"APU_" {
+                // Version 2 stopped before the port writes on their way.
+                let v2 = chunk.payload[..chunk.payload.len() - 1].to_vec();
+                old.add_chunk(chunk.tag, 2, v2).unwrap();
             } else {
                 old.add_chunk(chunk.tag, chunk.version, chunk.payload.clone())
                     .unwrap();
@@ -366,6 +370,11 @@ fn older_snes_chunks_still_load() {
                         tag: *b"PPU_",
                         from: version,
                         to: 6
+                    },
+                    rf_state::LoadWarning::Migrated {
+                        tag: *b"APU_",
+                        from: 2,
+                        to: 3
                     },
                     rf_state::LoadWarning::Migrated {
                         tag: *b"CART",

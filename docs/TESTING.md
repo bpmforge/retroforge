@@ -11786,7 +11786,7 @@ Not modelled: what a read of VRAM returns while the picture is drawn
 another address. A change of mode (`$2105`) inside a line is right to within
 the few tiles that are fetched under both modes.
 
-A dimmed picture is up to 16 levels of 255 brighter here than in the
+A dimmed picture is up to 21 levels of 255 brighter here than in the
 reference: brightness N is (N+1)/16 as fullsnes has it, the reference scales
 by N/15 and rounds down to 5 bits. The `$2100` probe that alternates 15 and 5
 is 58% equal as it stands and 100% with the reference's scale, so its columns
@@ -11838,12 +11838,18 @@ a DMA cartridge 123,000, at the reference's master cycle.
 | Sound chip at 1,025,280 Hz | measured on consoles, nesdev.nes.science/f12/t17644.xhtml | `apu_ports::the_sound_chip_runs_at_its_own_speed_in_both_regions` |
 | Boot ROM's start and polling loops | fullsnes "Boot ROM Disassembly" | `apu_ports` (boot ROM tests) |
 | Sound ports mirror up to `$217F` | fullsnes "SNES APU Ports" | `apu_ports::the_ports_mirror_up_to_217f` |
+| The SPC700's accesses fall on the cycles the vectors have them on; before W43-05, 105 opcodes had one somewhere else | SingleStepTests `spc700`, 247,000 cases | `spc700_vectors::spc700_accesses_land_on_their_cycles` |
+| A port read sees what the 65816 wrote up to the middle of its own cycle, not of its instruction; the WRAM refresh does not stop the sound chip | 31 test cartridges that read `$F4` in a loop while the 65816 writes, 139,264 bytes, 99.9% equal | `apu_ports::each_byte_of_a_word_sees_the_writes_up_to_its_own_cycle`, `apu_ports::a_port_write_lands_on_the_cycle_it_is_made_in` |
 | Save RAM also at `$F0-$FF` on LoROM | fullsnes "SNES Memory Map" | `mapping::save_ram_lands_where_each_map_puts_it_and_is_open_when_absent` |
 
 Known differences: the reference counts the bytes of a DMA modulo 256 when it
 rounds the pause, so transfers of more than 255 bytes end 2 to 4 master
 cycles apart; the wiki's rule is kept. An H/V IRQ with HTIME=0 comes 4 cycles
 earlier here (fullsnes' H=2.5).
+
+When the sound chip writes a word to its ports (`MOVW $F4,YA`), the 65816 sees
+the low byte one sound-chip cycle late: 3% of the reads in a loop that does
+nothing else.
 
 An older save state's debt to the sound chip is read in the new unit, which
 costs it at most a dozen cycles once.
