@@ -110,8 +110,11 @@ impl Region {
 }
 /// First scanline of vblank in 224-line mode.
 pub const VBLANK_START_LINE: u16 = 225;
-/// Dots the composer actually draws. Beyond this is hblank.
+/// Dots the composer actually draws.
 pub const WIDTH_DOTS: u16 = 256;
+/// The dot at which the picture's first column is drawn (fullsnes "H/V
+/// Events": "H=22-277(?) draw picture").
+pub const PICTURE_DOT: u16 = 22;
 /// Where hblank starts (fullsnes "H=274: set hblank flag").
 pub const HBLANK_DOT: u16 = 274;
 /// First scanline of vblank with overscan (`$2133` bit 2) enabled.
@@ -212,8 +215,11 @@ pub struct Events {
     pub hdma_init: bool,
     /// The WRAM refresh ([`REFRESH_AT`]) stops the bus now.
     pub refresh: bool,
-    /// A line before vblank began: its registers are latched now.
+    /// A line before vblank began.
     pub visible_line_started: bool,
+    /// The beam reached the first column of a picture line: the line's
+    /// registers are latched now.
+    pub picture_reached: bool,
     /// The beam reached [`HDMA_AT`] on a line before vblank.
     pub hdma: bool,
 }
@@ -351,10 +357,18 @@ impl Timing {
     }
 
     /// Line and dot at which the CPU is, for the `$2137` counter latch.
+    ///
+    /// Dots 323 and 327 last six master cycles, except on the line that is
+    /// one dot short (fullsnes "Long/Short Dots").
     #[must_use]
     pub fn beam(&self) -> (u16, u16) {
         let (line, at) = self.now();
-        (line, (at / MASTER_PER_DOT) as u16)
+        let longer = if self.line_length() < MASTER_PER_LINE {
+            0
+        } else {
+            2 * (u64::from(at >= 1296) + u64::from(at >= 1314))
+        };
+        (line, ((at - longer) / MASTER_PER_DOT) as u16)
     }
 
     /// Current dot within the scanline.
@@ -363,31 +377,23 @@ impl Timing {
         (self.line_cycles / MASTER_PER_DOT) as u16
     }
 
-    /// Where the beam is, IF this moment is inside a visible line's active
-    /// display — `None` otherwise (ticket W7-15).
+    /// The line, and the column of its picture that a register write of the
+    /// CPU acts on now. `None` when it belongs to no line that is being drawn
+    /// (ticket W7-15).
     ///
-    /// **This is the write ATTRIBUTION that per-dot composition turned on,
-    /// and getting it wrong is what sank the first attempt.** That version
-    /// asked `dot()` alone, which cannot tell "dot N of the line being
-    /// composed" from "somewhere in vblank". Frame-setup writes — 16,307
-    /// OAMDATA, 19,455 CGDATA at one dot, and RotZoom's own Mode 7 matrix
-    /// at dots 1-3 — all carry small dot values, so they were recorded as
-    /// mid-line and split line 0. The result changed exactly one golden by
-    /// 105 pixels, all on row 0, which is what frame setup landing on the
-    /// first visible line looks like rather than a real mid-line effect.
+    /// The line matters as much as the column: a dot alone cannot tell the
+    /// middle of a line from somewhere in vblank, where games set the next
+    /// picture up. Left of the first column the column is negative: the line
+    /// has begun, and its first tiles are being fetched. A write past the
+    /// last column belongs to the next line.
     ///
-    /// A write only counts as mid-line when the beam is on a VISIBLE line
-    /// and inside the dots the composer actually draws. Line 0 is vblank
-    /// (fullsnes: "1-224 ... visible"), and dots at or past [`WIDTH_DOTS`]
-    /// are hblank — a write there lands before the NEXT line, which
-    /// `Ppu::latch_line` already handles.
+    /// A write shows from the dot after the one in which it ends (measured,
+    /// docs/TESTING.md, W43-05).
     #[must_use]
-    pub fn mid_line_position(&self) -> Option<(u16, u16)> {
-        if self.line == 0 || self.in_vblank() {
-            return None;
-        }
-        let dot = self.dot();
-        (dot < WIDTH_DOTS).then_some((self.line, dot))
+    pub fn mid_line_position(&self) -> Option<(u16, i16)> {
+        let (line, dot) = self.beam();
+        let x = dot as i16 + 1 - PICTURE_DOT as i16;
+        (line > 0 && line < self.vblank_start && x < WIDTH_DOTS as i16).then_some((line, x))
     }
 
     #[must_use]
@@ -457,7 +463,7 @@ impl Timing {
     /// Whether the beam has finished drawing `line` of the current frame.
     #[must_use]
     pub fn line_drawn(&self, line: u16) -> bool {
-        self.line > line || (self.line == line && self.dot() >= HBLANK_DOT)
+        self.line > line || (self.line == line && self.dot() >= PICTURE_DOT + WIDTH_DOTS)
     }
 
     /// `$4212` HVBJOY — vblank, hblank and auto-joypad-busy flags.
@@ -506,7 +512,9 @@ impl Timing {
         let nmi = (self.line == self.vblank_start).then_some(NMI_FLAG_AT);
         let joypad = (self.auto_joypad_remaining > 0).then_some(from + self.auto_joypad_remaining);
         let refresh = self.refresh_at();
-        let stop = [irq, hdma, hdma_init, nmi, joypad, Some(refresh)]
+        let picture =
+            (self.line > 0 && !self.in_vblank()).then_some(u64::from(PICTURE_DOT) * MASTER_PER_DOT);
+        let stop = [irq, hdma, hdma_init, nmi, joypad, picture, Some(refresh)]
             .into_iter()
             .flatten()
             .filter(|&at| at > from)
@@ -521,6 +529,7 @@ impl Timing {
         events.hdma = hdma == Some(at);
         events.hdma_init = hdma_init == Some(at);
         events.refresh = refresh == at;
+        events.picture_reached = picture == Some(at);
         if nmi == Some(at) {
             // A read of $4210 later in the same instruction has already
             // seen this flag and acknowledged it.

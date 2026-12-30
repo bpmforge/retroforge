@@ -421,6 +421,36 @@ fn a_port_read_sees_what_was_written_during_its_own_instruction() {
     }
 }
 
+/// A sound program that calls the boot ROM at `$FFC9`, past the lines that
+/// set the stack pointer and clear the memory, gets both back: the upload
+/// ends with the address of a `RET` (ticket W43-05).
+#[test]
+fn a_program_can_call_the_boot_rom_and_be_returned_to() {
+    let mut apu = ready();
+    let program = [
+        0xCD, 0xFF, 0xBD, // MOV X,#$FF : MOV SP,X
+        0x3F, 0xC9, 0xFF, // CALL !$FFC9
+        0x8F, 0x5A, 0x20, // MOV $20,#$5A
+        0x2F, 0xFE, // BRA itself
+    ];
+    apu.aram[0x0200..0x0200 + program.len()].copy_from_slice(&program);
+    apu.aram[0x0300] = 0x6F; // RET
+    apu.aram[0x80] = 0x77;
+    for entry in [0x02, 0x03] {
+        assert!(apu.boot.is_ready());
+        apu.cpu_write_port(1, 0);
+        apu.cpu_write_port(3, entry);
+        write_port(&mut apu, 0, 0xCC);
+        apu.cpu_write_port(0, 0);
+        for _ in 0..100 {
+            apu.step().expect("implemented");
+        }
+    }
+    assert_eq!(apu.aram[0x20], 0x5A, "the program went on after its call");
+    assert_eq!(apu.aram[0x80], 0x77, "and its memory is as it was");
+    assert_eq!(apu.cpu.sp, 0xFF);
+}
+
 /// Real 65816 code performing a commercial-style init must complete the
 /// handshake.
 #[test]

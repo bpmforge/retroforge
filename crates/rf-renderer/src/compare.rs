@@ -95,7 +95,7 @@ pub fn original_rgba_with_math(
         for (x, px) in line.iter().enumerate() {
             let sub = sub.and_then(|s| Some((s.pixels.get(x)?, s.fixed_color)));
             let [r, g, b] = match palette {
-                Some(p) => p.rgb_with_math(p.word(px, x, line.len()), sub),
+                Some(p) => p.dot(px, x, line.len(), sub),
                 None => crate::palette::palette_index_to_rgb(px.palette_index),
             };
             out.extend_from_slice(&[r, g, b, 0xFF]);

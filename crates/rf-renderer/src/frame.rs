@@ -11,8 +11,8 @@
 //! `egui` at all — the `retroforge` crate's app layer is the only thing
 //! that turns [`FrameBuffer::rgba`] into an `egui::ColorImage`/texture.
 use rf_core_api::{
-    hires_main_dots, ColorMathOp, CoreEvent, CoreSink, LineRegisters, OverlayPixel, PixelLayer,
-    PpuPixel, SubPixel,
+    hires_main_dots, ColorMathOp, CoreEvent, CoreSink, LineColorChange, LineRegisters,
+    OverlayPixel, PixelLayer, PpuPixel, SubPixel,
 };
 
 use crate::palette::{palette_index_to_rgb, resolve_index, LinePalette};
@@ -365,8 +365,10 @@ impl CoreSink for FrameBuffer {
             }
             let [r, g, b] = match palette {
                 // Ticket W7-21: colour math, in BGR555, before brightness.
-                Some(p) => p.rgb_with_math(
-                    p.word(pixel, x, self.width),
+                Some(p) => p.dot(
+                    pixel,
+                    x,
+                    self.width,
                     sub.as_ref().and_then(|(s, f)| Some((s.get(x)?, *f))),
                 ),
                 None => palette_index_to_rgb(pixel.palette_index),
@@ -398,8 +400,10 @@ impl CoreSink for FrameBuffer {
             .iter()
             .enumerate()
             .map(|(x, px)| match palette {
-                Some(p) => p.rgb_with_math(
-                    p.word(px, x, pixels.len()),
+                Some(p) => p.dot(
+                    px,
+                    x,
+                    pixels.len(),
                     sub.as_ref().and_then(|(s, f)| Some((s.get(x)?, *f))),
                 ),
                 None => palette_index_to_rgb(px.palette_index),
@@ -470,6 +474,13 @@ impl CoreSink for FrameBuffer {
     fn direct_color_scanline(&mut self, y: u16, colors: &[Option<u16>]) {
         if let Some(Some(palette)) = self.palettes.get_mut(usize::from(y)) {
             palette.direct = Some(colors.to_vec());
+        }
+    }
+
+    /// Ticket W43-05: row `y`'s changes along the line, kept with its palette.
+    fn color_changes(&mut self, y: u16, changes: &[LineColorChange]) {
+        if let Some(Some(palette)) = self.palettes.get_mut(usize::from(y)) {
+            palette.changes = changes.to_vec();
         }
     }
 
@@ -601,6 +612,38 @@ mod tests {
     fn at(rgba: &[u8], width: usize, x: usize, y: usize) -> [u8; 3] {
         let i = (y * width + x) * 4;
         [rgba[i], rgba[i + 1], rgba[i + 2]]
+    }
+
+    /// Ticket W43-05: brightness and fixed colour may change along a line,
+    /// and the next frame's line starts afresh.
+    #[test]
+    fn a_line_may_get_darker_part_way_along() {
+        let mut fb = FrameBuffer::with_size(256, 2);
+        let mut words = [0u16; 256];
+        words[1] = 0x001F;
+        let sub = SubPixel {
+            fixed: true,
+            op: ColorMathOp::Add,
+            ..SubPixel::default()
+        };
+        let change = |x, brightness, fixed_color| LineColorChange {
+            x,
+            brightness,
+            fixed_color,
+        };
+        fb.palette_scanline(0, &words, 15);
+        fb.color_changes(0, &[change(100, 7, 0), change(200, 7, 0x7C00)]);
+        fb.sub_scanline(0, &[sub; 256], 0);
+        fb.video_scanline(0, &dots(1, 256));
+        for (x, blue, brightness) in [(0, 0, 15), (99, 0, 15), (100, 0, 7), (199, 0, 7)] {
+            let want = crate::bgr555_to_rgb(0x001F | blue, brightness);
+            assert_eq!(at(fb.rgba(), 256, x, 0), want, "dot {x}");
+        }
+        assert_eq!(at(fb.rgba(), 256, 200, 0), crate::bgr555_to_rgb(0x7C1F, 7));
+
+        fb.palette_scanline(0, &words, 15);
+        fb.video_scanline(0, &dots(1, 256));
+        assert_eq!(at(fb.rgba(), 256, 255, 0), crate::bgr555_to_rgb(0x001F, 15));
     }
 
     /// Ticket W43-02: a frame that mixes ordinary and hi-res lines. The

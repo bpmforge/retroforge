@@ -98,8 +98,8 @@ fn bgr555_matches_the_debuggers_cgram_rgb_on_all_32768_words() {
 }
 
 /// A 32 KB LoROM that fills the mode 7 plane with pixel 7, turns direct
-/// color on (`$2130` bit 0) and loops. CGRAM stays black.
-fn direct_colour_rom() -> Vec<u8> {
+/// color on (`$2130` bit 0) and goes on with `then`. CGRAM stays black.
+fn direct_colour_rom(then: &[u8]) -> Vec<u8> {
     let mut code = vec![
         0x78, // SEI
         0xA9, 0x80, 0x8D, 0x00, 0x21, // forced blank
@@ -119,8 +119,8 @@ fn direct_colour_rom() -> Vec<u8> {
         0x8D, 0x2C, 0x21, // BG1 on
         0x8D, 0x30, 0x21, // direct color
         0xA9, 0x0F, 0x8D, 0x00, 0x21, // screen on
-        0x80, 0xFE, // BRA *
     ]);
+    code.extend(then);
     let mut rom = vec![0u8; 0x8000];
     rom[..code.len()].copy_from_slice(&code);
     rom[0x7FC0..0x7FD5].fill(b' ');
@@ -136,7 +136,7 @@ fn direct_colour_rom() -> Vec<u8> {
 /// buffer, and the "original" rebuilt from the indexed pixels agrees.
 #[test]
 fn a_direct_colour_dot_is_shown_in_its_own_colour() {
-    let mut stepper = EmuStepper::open(&direct_colour_rom()).expect("opens");
+    let mut stepper = EmuStepper::open(&direct_colour_rom(&[0x80, 0xFE])).expect("opens");
     let mut fb = rf_renderer::FrameBuffer::with_size(256, 224);
     let mut bundle = rf_core_api::FrameBundleBuilder::new(256, 224);
     for _ in 0..4 {
@@ -155,4 +155,34 @@ fn a_direct_colour_dot_is_shown_in_its_own_colour() {
         rebuilt == fb.rgba(),
         "the rebuilt picture has the same colours"
     );
+}
+
+/// Ticket W43-05: a program that dims the screen while a line is being drawn
+/// and lights it again on the next one. Both reach the picture through the
+/// stepper's wrapper and the frame buffer.
+#[test]
+fn a_line_dimmed_part_way_is_shown_so() {
+    let dim_and_light = [
+        0xA9, 0x07, 0x8D, 0x00, 0x21, // LDA #7; STA $2100
+        0xA2, 0x20, 0xCA, 0xD0, 0xFD, // a while
+        0xA9, 0x0F, 0x8D, 0x00, 0x21, // LDA #15; STA $2100
+        0xA2, 0x20, 0xCA, 0xD0, 0xFD, // a while
+        0x80, 0xEA, // again
+    ];
+    let mut stepper = EmuStepper::open(&direct_colour_rom(&dim_and_light)).expect("opens");
+    let mut fb = rf_renderer::FrameBuffer::with_size(256, 224);
+    for _ in 0..4 {
+        stepper.step_frame(&mut fb);
+    }
+    let (light, dim) = (
+        rf_renderer::bgr555_to_rgb(0b11100, 15),
+        rf_renderer::bgr555_to_rgb(0b11100, 7),
+    );
+    let mut changed = 0;
+    for (y, row) in fb.rgba().chunks_exact(256 * 4).enumerate() {
+        let dots: Vec<[u8; 3]> = row.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect();
+        assert!(dots.iter().all(|d| [light, dim].contains(d)), "row {y}");
+        changed += dots.windows(2).filter(|pair| pair[0] != pair[1]).count();
+    }
+    assert!(changed > 100, "only {changed} changes along the lines");
 }

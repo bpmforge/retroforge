@@ -889,9 +889,16 @@ impl SnesSystem {
         self.bus.owe_apu(left - paid);
         self.bus.catch_up_apu();
 
-        let irq_mode = self.bus.nmitimen.irq_mode();
+        let after = (self.bus.irq, self.bus.nmitimen.irq_mode());
+        // What the H/V timer was until a write in this instruction counted,
+        // and how long after its start that is.
+        let (before, until) = match self.bus.irq_before.take() {
+            Some((timer, mode, until)) => ((timer, mode), until),
+            None => (after, 0),
+        };
+        let write = left.saturating_sub(until);
+        let missed = until.saturating_sub(left);
         let auto_joypad = self.bus.nmitimen.auto_joypad();
-        let timer = self.bus.irq;
         let last_line = self.bus.timing.lines_per_frame() - 1;
         self.irq_hold = false;
         self.flag_age = u64::MAX;
@@ -899,10 +906,20 @@ impl SnesSystem {
         // and the refresh add back at most 512 cycles per line and 216 per
         // frame, less than the 1364 a line takes off.
         while left > 0 {
-            let events = self
+            let ((timer, mode), rest) = if left > write {
+                (before, write)
+            } else {
+                (after, 0)
+            };
+            let mut part = left - rest;
+            let mut events = self
                 .bus
                 .timing
-                .advance(&mut left, |line| timer.position(irq_mode, line, last_line));
+                .advance(&mut part, |line| timer.position(mode, line, last_line));
+            left = rest + part;
+            if events.irq && std::mem::take(&mut self.bus.irq.missed) {
+                events.irq = false;
+            }
             if events.vblank_started && auto_joypad {
                 let clock = self.master_cycles - left;
                 self.bus.timing.start_auto_joypad(clock);
@@ -952,6 +969,14 @@ impl SnesSystem {
             elapsed += stall;
         }
         self.bus.hdmaen_before = None;
+        if missed > 0 {
+            let (line, now) = (self.bus.timing.line, self.bus.timing.line_cycles);
+            let rise = |(timer, mode): (crate::regs::IrqTimer, _)| {
+                let at = timer.position(mode, line, last_line);
+                at.filter(|&at| now < at && at <= now + missed)
+            };
+            self.bus.irq.missed = rise(after).is_some() && rise(before).is_none();
+        }
         elapsed
     }
 
@@ -1006,9 +1031,11 @@ impl SnesSystem {
             if self.bus.wants(rf_core_api::EventMask::SCANLINE) {
                 self.bus.queue_event(rf_core_api::CoreEvent::Scanline(line));
             }
+        }
+        if events.picture_reached {
             // The HDMA of the previous line's hblank has already run: that
             // transfer is what this line is drawn with.
-            self.bus.ppu.latch_line(line);
+            self.bus.ppu.latch_line(self.bus.timing.line);
         }
         if events.hdma_init {
             work += self.bus.hdma_init();

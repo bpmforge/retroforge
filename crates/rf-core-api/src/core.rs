@@ -220,6 +220,15 @@ pub trait CoreSink {
     /// explicitly.
     fn direct_color_scanline(&mut self, _y: u16, _colors: &[Option<u16>]) {}
 
+    /// The changes of scanline `y`'s brightness and fixed colour while it was
+    /// drawn, from left to right, sent before that line's
+    /// [`Self::video_scanline`] and only for a line that has any (ticket
+    /// W43-05). Games dim part of a line this way.
+    ///
+    /// Defaulted to a no-op. A sink that WRAPS another must forward it
+    /// explicitly.
+    fn color_changes(&mut self, _y: u16, _changes: &[crate::video::LineColorChange]) {}
+
     /// A block of interleaved audio samples produced since the last call.
     fn audio(&mut self, samples: &[i16]);
 

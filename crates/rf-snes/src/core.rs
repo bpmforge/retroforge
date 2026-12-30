@@ -695,6 +695,16 @@ impl SnesCore {
         // is 512 dots long), or colour math silently drops on it.
         let hires_line = self.system.bus.ppu.line_hires(y);
         let wide_line = width > crate::ppu::WIDTH && hires_line.is_none();
+        // One dot of a hires line is two of the entries sent for it.
+        let (shown, scale) = match hires_line {
+            Some(_) => (crate::ppu::WIDTH, 2),
+            None => (width.clamp(crate::ppu::WIDTH, crate::ppu::MAX_WIDTH), 1),
+        };
+        let mut changes = self.system.bus.ppu.line_color_changes(y, shown);
+        if !changes.is_empty() {
+            changes.iter_mut().for_each(|change| change.x *= scale);
+            sink.color_changes(y, &changes);
+        }
         if hires_line.is_some()
             && line.pixels.len() == 2 * crate::ppu::WIDTH
             && self.system.bus.ppu.line_color_math_active(y)

@@ -1999,6 +1999,84 @@ fn a_mid_line_register_write_takes_effect_at_its_dot() {
     );
 }
 
+/// Ticket W43-05: tiles are fetched a slot of eight dots at a time, two slots
+/// ahead, so a new tile map base shows from a later column than a new scroll
+/// does, and one written just before the picture leaves its first tiles alone
+/// (measured against the reference, docs/TESTING.md).
+#[test]
+fn a_new_tile_map_base_shows_from_the_next_tile_fetched() {
+    for (at, scroll, from) in [
+        (-20, 0, 0),
+        (-19, 0, 8),
+        (-4, 0, 16),
+        (-3, 0, 24),
+        (100, 0, 120),
+        (101, 0, 128),
+        (101, 3, 125),
+        (229, 0, 256),
+    ] {
+        let mut p = ppu_full_line();
+        p.bgs[0].hofs = scroll;
+        p.latch_line(1);
+        p.write_register_at(0x2107, 0x08, Some((1, at))); // an empty map
+        let line = p.render_scanline(0);
+        let shown = line.pixels.iter().take_while(|px| px.palette_index != 0);
+        assert_eq!(shown.count(), from, "written at {at}, scrolled by {scroll}");
+    }
+}
+
+/// Ticket W43-05: what the frame has one of per line, brightness and the
+/// fixed colour, is sent with the column it changed at; a write left of the
+/// picture is in force from its first column. The registers are the live ones
+/// again afterwards.
+#[test]
+fn brightness_and_fixed_colour_change_at_their_column() {
+    use rf_core_api::LineColorChange;
+    let mut p = ppu_full_line();
+    p.write_register(0x2100, 0x0F);
+    p.latch_line(1);
+    assert!(p.line_color_changes(0, 256).is_empty());
+    p.write_register_at(0x2100, 0x0C, Some((1, -5)));
+    p.write_register_at(0x2100, 0x05, Some((1, 40)));
+    p.write_register_at(0x2132, 0x3F, Some((1, 90))); // red 31
+    p.write_register_at(0x2100, 0x8F, Some((1, 200))); // screen off
+    assert_eq!(p.line_palette(0).1, 0x0F, "before the first of them");
+    for (width, margin) in [(256, 0), (320, 32)] {
+        let change = |x, brightness, fixed_color| LineColorChange {
+            x,
+            brightness,
+            fixed_color,
+        };
+        assert_eq!(
+            p.line_color_changes(0, width),
+            [
+                change(0, 12, 0),
+                change(margin + 40, 5, 0),
+                change(margin + 90, 5, 0x1F),
+                change(margin + 200, 0, 0x1F),
+            ]
+        );
+    }
+    assert!(p.forced_blank);
+    assert!(p.line_color_changes(1, 256).is_empty(), "the next line");
+}
+
+/// Ticket W43-05: colour math switched on while a line is drawn blends from
+/// that column on.
+#[test]
+fn colour_math_starts_at_the_column_it_is_switched_on() {
+    use rf_core_api::ColorMathOp;
+    let mut p = ppu_full_line();
+    p.latch_line(1);
+    assert!(!p.line_color_math_active(0));
+    p.write_register_at(0x2131, 0x01, Some((1, 100))); // add, on BG1
+    assert!(p.line_color_math_active(0));
+    let (sub, _) = p.render_sub_scanline(0);
+    let blended: Vec<_> = sub.iter().map(|s| s.op != ColorMathOp::None).collect();
+    assert_eq!(blended.iter().position(|&on| on), Some(100));
+    assert!(blended[100..].iter().all(|&on| on));
+}
+
 /// **Attribution, asserted directly.** A write is recorded against the
 /// line the beam was on, and only that line.
 ///
@@ -2020,7 +2098,7 @@ fn a_write_is_recorded_against_the_line_the_beam_was_on() {
     );
     assert_eq!(
         p.line_writes_for_test(50),
-        vec![(128u16, 0x212Cu16, 0x00u8)],
+        vec![(128i16, 0x212Cu16, 0x00u8)],
         "the write belongs to line 50, at dot 128"
     );
 }

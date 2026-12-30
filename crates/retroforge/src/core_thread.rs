@@ -1687,6 +1687,14 @@ impl rf_core_api::CoreSink for FanoutSink<'_> {
         }
     }
 
+    /// Ticket W43-05: likewise.
+    fn color_changes(&mut self, y: u16, changes: &[rf_core_api::LineColorChange]) {
+        self.frame.color_changes(y, changes);
+        if let Some(layers) = self.layers.as_mut() {
+            layers.color_changes(y, changes);
+        }
+    }
+
     fn overlay_scanline(&mut self, y: u16, pixels: &[rf_core_api::OverlayPixel]) {
         self.frame.overlay_scanline(y, pixels);
         if let Some(buffer) = self.overlay.as_deref_mut() {

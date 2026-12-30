@@ -129,6 +129,18 @@ pub struct SubPixel {
     pub direct: Option<u16>,
 }
 
+/// What a scanline has one of, but a program changed while the line was being
+/// drawn: from dot `x` on, `brightness` stands for the one
+/// [`crate::CoreSink::palette_scanline`] gave and `fixed_color` for the one
+/// of [`crate::CoreSink::sub_scanline`] (ticket W43-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineColorChange {
+    /// The first dot, counted in the line the core sends.
+    pub x: u16,
+    pub brightness: u8,
+    pub fixed_color: u16,
+}
+
 /// One scanline's sub-screen, as [`crate::CoreSink::sub_scanline`] delivered
 /// it, kept whole by a consumer that wants to know what the sub screen
 /// showed (ticket W33-01: `FrameBundle::sub`).

@@ -193,6 +193,29 @@ fn the_clock_stops_where_the_irq_timer_fires() {
     assert_eq!(fired, [(414, MASTER_PER_LINE - 414)]);
 }
 
+/// fullsnes "Long/Short Dots": dots 323 and 327 last six cycles, but not on
+/// the line that is one dot short. Every line ends with dot 339.
+#[test]
+fn two_dots_of_a_line_are_longer() {
+    let mut t = Timing::new();
+    let mut dots = |line, frame| {
+        (t.line, t.frame) = (line, frame);
+        let mut lasts = std::collections::BTreeMap::new();
+        for at in 0..t.line_length() {
+            t.line_cycles = at;
+            *lasts.entry(t.beam().1).or_insert(0) += 1;
+        }
+        lasts
+    };
+    let normal = dots(100, 0);
+    assert_eq!(normal.len(), 340);
+    let longer: Vec<_> = normal.iter().filter(|(_, &n)| n != 4).collect();
+    assert_eq!(longer, [(&323, &6), (&327, &6)]);
+    let short = dots(240, 1);
+    assert_eq!(short.len(), 340);
+    assert!(short.values().all(|&n| n == 4));
+}
+
 /// Shortening the line the beam is on must not send the clock backwards:
 /// `$2133` can be written in the last dot of line 240.
 #[test]
@@ -614,30 +637,32 @@ fn pal_reaches_fewer_frames_than_ntsc_in_the_same_time() {
 /// dot values — were recorded as mid-line and split line 0.
 #[test]
 fn only_a_visible_line_in_active_display_has_a_mid_line_position() {
-    use crate::timing::{MASTER_PER_DOT, WIDTH_DOTS};
+    use crate::timing::{MASTER_PER_DOT, PICTURE_DOT, WIDTH_DOTS};
 
     let mut t = Timing::new();
+    t.line_cycles = 100 * MASTER_PER_DOT;
     // Line 0 is VBLANK, not the first visible line: fullsnes gives the
     // visible range as "1-224". A write there is frame setup.
-    assert_eq!(t.line, 0);
     assert_eq!(t.mid_line_position(), None, "line 0 is vblank");
 
-    // Line 1, early dots: the first visible line, actively drawing.
-    advance(&mut t, MASTER_PER_LINE);
-    assert_eq!(t.line, 1);
-    assert_eq!(t.mid_line_position(), Some((1, 0)));
-    advance(&mut t, u64::from(WIDTH_DOTS / 2) * MASTER_PER_DOT);
-    assert_eq!(t.mid_line_position(), Some((1, WIDTH_DOTS / 2)));
-
-    // Past the drawn dots is HBLANK — that write belongs to the NEXT
-    // line, which `latch_line` carries.
-    advance(&mut t, u64::from(WIDTH_DOTS / 2) * MASTER_PER_DOT);
-    assert!(t.dot() >= WIDTH_DOTS);
-    assert_eq!(
-        t.mid_line_position(),
-        None,
-        "hblank has no mid-line position"
-    );
+    t.line = 1;
+    let first = PICTURE_DOT - 1;
+    for (dot, x) in [
+        (0, Some(-21)),
+        (first - 1, Some(-1)),
+        (first, Some(0)),
+        (first + 128, Some(128)),
+        (first + WIDTH_DOTS - 1, Some(255)),
+        (first + WIDTH_DOTS, None),
+    ] {
+        t.line_cycles = u64::from(dot) * MASTER_PER_DOT;
+        assert_eq!(t.mid_line_position(), x.map(|x| (1, x)), "dot {dot}");
+        // The same moment reached inside an instruction.
+        t.ahead = t.line_cycles.min(30);
+        t.line_cycles -= t.ahead;
+        assert_eq!(t.mid_line_position(), x.map(|x| (1, x)), "dot {dot}");
+        t.ahead = 0;
+    }
 
     // And vblank, where the bulk of register traffic actually lives.
     let mut t = Timing::new();

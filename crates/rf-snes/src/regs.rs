@@ -214,7 +214,15 @@ pub struct IrqTimer {
     pub fired: bool,
     /// `$4211` was read after the flag rose and before the clock got there.
     pub(crate) acknowledged: bool,
+    /// The flag would rise within [`IRQ_CHOICE`] of the last instruction's
+    /// write to `$4200`, so it does not.
+    pub(crate) missed: bool,
 }
+
+/// Master cycles after which `$4200`'s choice of an H/V IRQ counts. One made
+/// this shortly before the flag would rise comes too late for it (measured,
+/// docs/TESTING.md, W43-05).
+pub(crate) const IRQ_CHOICE: u64 = MASTER_PER_DOT;
 
 impl IrqTimer {
     /// The master cycle of `line` at which the flag rises, if it does.

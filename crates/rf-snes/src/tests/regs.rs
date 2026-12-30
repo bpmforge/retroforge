@@ -333,6 +333,49 @@ fn disabling_hv_irq_in_4200_drops_a_latched_irq() {
     assert!(b.irq.fired, "an IRQ that is still enabled stays pending");
 }
 
+/// Ticket W43-05: a write to the H/V timer counts from its own moment, the
+/// end of the store, not from the start of the instruction. Battle Blaze
+/// switches the IRQ on at the start of a line, just after it was due, and
+/// got one too many. Measured against the reference, docs/TESTING.md.
+#[test]
+fn an_irq_that_was_due_before_the_timer_was_set_does_not_come() {
+    const STORE: u64 = 8 + 8 + 8 + 6; // STA abs from slow ROM
+    const RISE: u64 = 20 * MASTER_PER_DOT + 14; // HTIME 20
+                                                // (register, value before, value written, the store ends this long
+                                                // before the rise, whether it comes)
+    for (register, before, value, early, comes) in [
+        (0x00_u8, 0x00, 0x10_u8, 40_i64, true),
+        (0x00, 0x00, 0x10, 6, true),
+        (0x00, 0x00, 0x10, 4, false),
+        (0x00, 0x00, 0x10, -10, false),
+        (0x00, 0x10, 0x10, 4, true),
+        (0x00, 0x10, 0x10, -10, true),
+        (0x07, 200, 20, 4, true),
+        (0x07, 200, 20, -10, false),
+        (0x07, 20, 200, 4, false),
+        (0x07, 20, 200, -10, true),
+    ] {
+        let rom = super::overclock::plain(&[0x78, 0x8D, register, 0x42, 0x80, 0xFE]); // SEI; STA; BRA *
+        let mut core = crate::core::SnesCore::load(&rom).expect("loads");
+        let s = core.system_mut();
+        s.step().expect("steps");
+        s.bus.write(0x00_4200, 0x10);
+        s.bus.write(0x00_4207, 20);
+        s.bus.write(0x00_4200 + u32::from(register), before);
+        s.bus.irq_before = None;
+        s.cpu.a = u16::from(value);
+        s.bus.timing.line = 100;
+        s.bus.timing.line_cycles = (RISE - STORE).saturating_add_signed(-early);
+        for _ in 0..3 {
+            s.step().expect("steps");
+        }
+        assert_eq!(
+            s.bus.irq.fired, comes,
+            "$42{register:02X}: {before} -> {value}, {early} cycles before the rise"
+        );
+    }
+}
+
 /// **`$2137` latches the beam and `$213C`/`$213D` read it in two halves**
 /// (ticket W14-10; fullsnes SLHV / OPHCT / OPVCT / STAT78).
 #[test]

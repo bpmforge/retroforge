@@ -157,6 +157,9 @@ pub struct SnesBus {
     /// the instruction the write came: HDMA that starts earlier in it does
     /// not see the new value.
     pub(crate) hdmaen_before: Option<(u8, u64)>,
+    /// The same for the H/V timer and `$4200`'s choice of what it compares,
+    /// with the moment from which the new one counts.
+    pub(crate) irq_before: Option<(IrqTimer, crate::regs::IrqMode, u64)>,
     /// `$420B` write that is pending execution.
     pending_dma: u8,
     /// Ticket W13-02h: the events this core has produced and not yet
@@ -402,6 +405,7 @@ impl SnesBus {
             manual_shift: [0; 2],
             hdmaen: 0,
             hdmaen_before: None,
+            irq_before: None,
             pending_dma: 0,
             dsp_window: None,
             dsp1: None,
@@ -713,9 +717,10 @@ impl SnesBus {
             0x4211 => {
                 let (timer, mode) = (self.irq, self.nmitimen.irq_mode());
                 let last_line = self.timing.lines_per_frame() - 1;
-                let age = self
-                    .timing
-                    .risen_ago(|line| timer.position(mode, line, last_line));
+                let age = self.timing.risen_ago(|line| {
+                    let at = timer.position(mode, line, last_line);
+                    at.filter(|_| !timer.missed)
+                });
                 self.irq.read_timeup(age)
             }
             // $4210 RDNMI: reading CLEARS the vblank flag. gilyon
@@ -853,6 +858,7 @@ impl SnesBus {
             0x2182 => self.wram_port.set_mid(value),
             0x2183 => self.wram_port.set_high(value),
             0x4200 => {
+                self.keep_irq_timer(crate::regs::IRQ_CHOICE);
                 self.nmitimen = NmiTimen(value);
                 self.irq.acknowledged = false;
                 // Disabling the H/V IRQ deasserts the line (ticket
@@ -880,7 +886,10 @@ impl SnesBus {
             0x4204 => self.math.wrdiv = (self.math.wrdiv & 0xFF00) | u16::from(value),
             0x4205 => self.math.wrdiv = (self.math.wrdiv & 0x00FF) | (u16::from(value) << 8),
             0x4206 => self.math.start_divide(value),
-            0x4207..=0x420A => self.irq.write_target(offset, value),
+            0x4207..=0x420A => {
+                self.keep_irq_timer(0);
+                self.irq.write_target(offset, value);
+            }
             0x420B => self.pending_dma = value,
             0x420C => {
                 self.hdmaen_before = Some((self.hdmaen, self.timing.ahead));
@@ -1296,6 +1305,15 @@ impl SnesBus {
             }
         };
         word * 2 % self.ppu.vram.len()
+    }
+
+    /// Remember the H/V timer for the part of this instruction before a write
+    /// to it, which counts `after` master cycles later: a flag that rises
+    /// earlier is the old one's.
+    fn keep_irq_timer(&mut self, after: u64) {
+        let until = self.timing.ahead + after;
+        self.irq_before
+            .get_or_insert((self.irq, self.nmitimen.irq_mode(), until));
     }
 
     /// VMAIN bits 0-1 select the address increment: 1, 32, 128, 128

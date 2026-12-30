@@ -46,7 +46,7 @@
 
 #![allow(clippy::unreadable_literal)]
 
-use rf_core_api::{PixelLayer, PpuPixel};
+use rf_core_api::{LineColorChange, PixelLayer, PpuPixel};
 
 /// The checked-in asset: 64 RGB triples, 192 bytes, no color emphasis. See
 /// module doc for provenance and `src/bin/gen_pal.rs` for how to regenerate
@@ -110,6 +110,9 @@ pub struct LinePalette {
     /// (`CoreSink::direct_color_scanline`), one entry per dot of the line
     /// the core sent. `None` on a line without any.
     pub direct: Option<Vec<Option<u16>>>,
+    /// Ticket W43-05: what replaces the brightness and the fixed colour
+    /// further along the line (`CoreSink::color_changes`).
+    pub changes: Vec<LineColorChange>,
 }
 
 impl LinePalette {
@@ -125,6 +128,7 @@ impl LinePalette {
             words,
             brightness: brightness.min(15),
             direct: None,
+            changes: Vec::new(),
         }
     }
 
@@ -133,32 +137,26 @@ impl LinePalette {
         bgr555_to_rgb(self.words[usize::from(index)], self.brightness)
     }
 
-    /// The BGR555 word of `pixel`, dot `x` of a picture `width` dots wide:
-    /// its direct colour when it has one, else its palette entry. Only
-    /// background 0 can be direct, so a pixel that a tool has since replaced
-    /// with a sprite reads the palette. A `width` narrower than the line is
-    /// the line's middle (a widened frame's own picture).
+    /// The colour of `pixel`, dot `x` of a picture `width` dots wide, after
+    /// colour math with its sub-screen entry (and the line's `$2132`), in
+    /// BGR555 and before brightness: the one rule every RGB sink applies
+    /// (ticket W7-21). No `sub` is no math.
     #[must_use]
-    pub fn word(&self, pixel: &PpuPixel, x: usize, width: usize) -> u16 {
-        self.direct
-            .as_ref()
-            .filter(|_| pixel.layer == PixelLayer::Background(0))
-            .and_then(|d| *d.get(x + d.len().saturating_sub(width) / 2)?)
-            .unwrap_or(self.words[usize::from(pixel.palette_index)])
-    }
-
-    /// Ticket W7-21: main colour `main` (a [`Self::word`]) after colour math
-    /// with its sub-screen entry `sub` (`fixed_color` being the line's
-    /// `$2132`), in BGR555 and before brightness — the one rule every RGB
-    /// sink applies. No `sub` is no math.
-    #[must_use]
-    pub fn rgb_with_math(&self, main: u16, sub: Option<(&rf_core_api::SubPixel, u16)>) -> [u8; 3] {
+    pub fn dot(
+        &self,
+        pixel: &PpuPixel,
+        x: usize,
+        width: usize,
+        sub: Option<(&rf_core_api::SubPixel, u16)>,
+    ) -> [u8; 3] {
+        let change = self.changes.iter().rev().find(|c| usize::from(c.x) <= x);
+        let main = self.word(pixel, x, width);
         let word = match sub {
             None => main,
             Some((sub, fixed_color)) => {
                 let main = if sub.main_black { 0 } else { main };
                 let sub_word = if sub.fixed {
-                    fixed_color
+                    change.map_or(fixed_color, |c| c.fixed_color)
                 } else {
                     sub.direct
                         .unwrap_or(self.words[usize::from(sub.palette_index)])
@@ -166,7 +164,20 @@ impl LinePalette {
                 color_math_bgr555(main, sub_word, sub.op)
             }
         };
-        bgr555_to_rgb(word, self.brightness)
+        bgr555_to_rgb(word, change.map_or(self.brightness, |c| c.brightness))
+    }
+
+    /// The BGR555 word of `pixel` itself: its direct colour when it has one,
+    /// else its palette entry. Only background 0 can be direct, so a pixel
+    /// that a tool has since replaced with a sprite reads the palette. A
+    /// `width` narrower than the line is the line's middle (a widened frame's
+    /// own picture).
+    fn word(&self, pixel: &PpuPixel, x: usize, width: usize) -> u16 {
+        self.direct
+            .as_ref()
+            .filter(|_| pixel.layer == PixelLayer::Background(0))
+            .and_then(|d| *d.get(x + d.len().saturating_sub(width) / 2)?)
+            .unwrap_or(self.words[usize::from(pixel.palette_index)])
     }
 }
 

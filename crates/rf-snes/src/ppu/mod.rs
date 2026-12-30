@@ -219,6 +219,10 @@ struct PpuRegs {
     direct_color: bool,
     field: bool,
     bgs: [BgLayer; 4],
+    /// What the scroll registers keep of the write before: a replayed one
+    /// must find what the first found.
+    bgofs_latch: u8,
+    bghofs_latch: u8,
 }
 
 impl PpuRegs {
@@ -241,6 +245,8 @@ impl PpuRegs {
             direct_color: p.direct_color,
             field: p.field,
             bgs: p.bgs,
+            bgofs_latch: p.bgofs_latch,
+            bghofs_latch: p.bghofs_latch,
         }
     }
 
@@ -262,6 +268,8 @@ impl PpuRegs {
         p.direct_color = self.direct_color;
         p.field = self.field;
         p.bgs = self.bgs;
+        p.bgofs_latch = self.bgofs_latch;
+        p.bghofs_latch = self.bghofs_latch;
     }
 }
 
@@ -289,8 +297,6 @@ impl PpuRegs {
 struct LineScratch {
     regs: PpuRegs,
     overscan_changed: bool,
-    bgofs_latch: u8,
-    bghofs_latch: u8,
     range_over: bool,
     time_over: bool,
 }
@@ -300,8 +306,6 @@ impl LineScratch {
         Self {
             regs: PpuRegs::capture(p),
             overscan_changed: p.overscan_changed,
-            bgofs_latch: p.bgofs_latch,
-            bghofs_latch: p.bghofs_latch,
             range_over: p.range_over,
             time_over: p.time_over,
         }
@@ -313,8 +317,6 @@ impl LineScratch {
     fn restore_keeping_limits(&self, p: &mut Ppu) {
         self.regs.apply(p);
         p.overscan_changed = self.overscan_changed;
-        p.bgofs_latch = self.bgofs_latch;
-        p.bghofs_latch = self.bghofs_latch;
     }
 
     /// Put back everything, limit flags included. The sub screen is
@@ -572,7 +574,7 @@ pub struct Ppu {
     /// Indexed by HARDWARE line, like [`Ppu::line_state`]. Only
     /// [`crate::timing::Timing::mid_line_position`] decides what gets in
     /// here, and that decision is the whole ticket — see its doc.
-    line_writes: Vec<Vec<(u16, u16, u8)>>,
+    line_writes: Vec<Vec<(i16, u16, u8)>>,
     /// Registers as they stood just BEFORE a line's first mid-line write.
     ///
     /// `None` for every line that never receives one, which is almost all
@@ -617,7 +619,7 @@ pub struct Ppu {
     /// own latch composed — which only the live buffer holds in that
     /// scenario.
     completed_line_state: Vec<Option<LineState>>,
-    completed_line_writes: Vec<Vec<(u16, u16, u8)>>,
+    completed_line_writes: Vec<Vec<(i16, u16, u8)>>,
     completed_line_regs: Vec<Option<PpuRegs>>,
 
     /// CGRAM as it stood when each line was latched, live and completed
@@ -976,7 +978,9 @@ impl Ppu {
         let idx = usize::from(y + 1);
         let state = self.drawn_state(idx);
         let math = state.map_or(self.color_math, |s| s.color_math);
-        (math.enable != 0 && math.prevent_mode != 3) || math.clip_mode != 0
+        (math.enable != 0 && math.prevent_mode != 3)
+            || math.clip_mode != 0
+            || self.line_changes(idx, &[0x2130, 0x2131])
     }
 
     /// The register state visible row `y` was drawn with, for
@@ -1044,9 +1048,12 @@ impl Ppu {
             &self.line_cgram
         };
         let cgram = cgram.get(idx).copied().flatten();
-        let (forced_blank, brightness) = state.map_or((self.forced_blank, self.brightness), |s| {
-            (s.forced_blank, s.brightness)
-        });
+        // Before the first write that came while the line was drawn, if one did.
+        let (forced_blank, brightness) = match (self.drawn_regs(idx), state) {
+            (Some(regs), _) => (regs.forced_blank, regs.brightness),
+            (None, Some(state)) => (state.forced_blank, state.brightness),
+            (None, None) => (self.forced_blank, self.brightness),
+        };
         (
             cgram.unwrap_or(self.cgram),
             if forced_blank { 0 } else { brightness },
@@ -1087,7 +1094,7 @@ impl Ppu {
 
     fn clear_line_buffers(
         state: &mut [Option<LineState>],
-        writes: &mut [Vec<(u16, u16, u8)>],
+        writes: &mut [Vec<(i16, u16, u8)>],
         regs: &mut [Option<PpuRegs>],
     ) {
         for slot in state {
@@ -1185,8 +1192,8 @@ impl Ppu {
     /// [`Ppu::write_register`] — the register changes, but nothing is
     /// recorded, because a write outside active display has no mid-line
     /// position to take effect at.
-    pub fn write_register_at(&mut self, addr: u16, value: u8, at: Option<(u16, u16)>) {
-        if let Some((line, dot)) = at.filter(|_| Self::is_segmentable(addr)) {
+    pub fn write_register_at(&mut self, addr: u16, value: u8, at: Option<(u16, i16)>) {
+        if let Some((line, x)) = at.filter(|_| Self::is_segmentable(addr)) {
             let idx = usize::from(line);
             // Snapshot BEFORE the first write of this line lands — that is
             // the state the line has to be composed from. Later writes on
@@ -1195,10 +1202,26 @@ impl Ppu {
                 self.line_regs[idx] = Some(PpuRegs::capture(self));
             }
             if let Some(slot) = self.line_writes.get_mut(idx) {
-                slot.push((dot, addr, value));
+                slot.push((x, addr, value));
             }
         }
         self.write_register(addr, value);
+    }
+
+    /// The column from which a write at column `x` shows.
+    ///
+    /// Most registers act on the dot that is being drawn. Which tiles there
+    /// are is settled when they are fetched, a slot of 8 dots for each
+    /// column of tiles, two slots ahead (measured, docs/TESTING.md, W43-05).
+    fn shows_from(&self, x: i16, addr: u16) -> usize {
+        let bg = match addr {
+            0x2105 | 0x210B => 0,
+            0x2107..=0x210A => usize::from(addr - 0x2107),
+            0x210C => 2,
+            _ => return x.max(0) as usize,
+        };
+        let scrolled = (self.bgs[bg].hofs & 7) as i16;
+        (((x + 3) & !7) + 24 - scrolled).max(0) as usize
     }
 
     /// Is this register one that segmentation may REPLAY?
@@ -1231,7 +1254,7 @@ impl Ppu {
 
     /// Mid-line writes recorded for a hardware line, for tests.
     #[must_use]
-    pub fn line_writes_for_test(&self, line: u16) -> Vec<(u16, u16, u8)> {
+    pub fn line_writes_for_test(&self, line: u16) -> Vec<(i16, u16, u8)> {
         self.line_writes
             .get(usize::from(line))
             .cloned()
@@ -1251,58 +1274,114 @@ impl Ppu {
     /// single line could carry thousands of misattributed frame-setup
     /// writes.
     fn compose_line_segmented(&mut self, line: u16, width: usize) -> Scanline {
+        let mut out: Option<Scanline> = None;
+        self.replay_line(line, width, |ppu, from| {
+            let phase = ppu.hires_phase(bg::HiresPhase::Odd);
+            let seg = ppu.render_scanline_live(line, phase, width, true);
+            let Some(out) = &mut out else {
+                out = Some(seg);
+                return;
+            };
+            out.pixels[from..].copy_from_slice(&seg.pixels[from..]);
+            out.overlay[from..].copy_from_slice(&seg.overlay[from..]);
+            if out.direct.is_some() || seg.direct.is_some() {
+                let direct = out.direct.get_or_insert_with(|| vec![None; width]);
+                match &seg.direct {
+                    Some(d) => direct[from..].copy_from_slice(&d[from..]),
+                    None => direct[from..].fill(None),
+                }
+            }
+        });
+        out.expect("the start of the line is always drawn")
+    }
+
+    /// Call `draw` with the registers that `line` begins with, then again
+    /// after each write that came while it was drawn, with the dot of a line
+    /// `width` dots wide from which that write shows. The caller puts the
+    /// registers back.
+    fn replay_line(&mut self, line: u16, width: usize, mut draw: impl FnMut(&mut Self, usize)) {
         let idx = usize::from(line);
-        // Read the same set `apply_line_state` picked for this line
-        // (ticket W14-31) — completed-frame data when the just-elapsed
-        // frame recorded this line, the live scratch otherwise. See
-        // `line_uses_completed`'s doc for why that is the right test.
-        let (writes, regs) = if self.line_uses_completed(idx) {
-            (
-                self.completed_line_writes
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_default(),
-                self.completed_line_regs.get(idx).copied().flatten(),
-            )
-        } else {
-            (
-                self.line_writes.get(idx).cloned().unwrap_or_default(),
-                self.line_regs.get(idx).copied().flatten(),
-            )
-        };
         // Rewind to the registers as they stood before this line's first
         // mid-line write, then replay forward. Lines with no writes skip
         // this entirely and compose exactly as they always did.
-        if let Some(regs) = regs {
+        if let Some(regs) = self.drawn_regs(idx) {
             regs.apply(self);
         }
-        let phase = self.hires_phase(bg::HiresPhase::Odd);
-        let mut out = self.render_scanline_live(line, phase, width, true);
-        for (dot, addr, value) in writes {
-            self.write_register(addr, value);
-            let phase = self.hires_phase(bg::HiresPhase::Odd);
-            let seg = self.render_scanline_live(line, phase, width, true);
-            // Both are exactly WIDTH: `render_scanline_live` always
-            // composes 256 dots, and the hires widening to 512 happens
-            // afterwards in `render_scanline_hires`. So `dot` indexes
-            // directly and no scaling is needed here — a mid-line SETINI
-            // or BGMODE write changes which registers the SEGMENTS are
-            // composed from, not how wide this composition is.
-            let from = usize::from(dot);
-            if from < out.pixels.len() {
-                out.pixels[from..].copy_from_slice(&seg.pixels[from..]);
-                out.overlay[from..].copy_from_slice(&seg.overlay[from..]);
-                if out.direct.is_some() || seg.direct.is_some() {
-                    let len = out.pixels.len();
-                    let direct = out.direct.get_or_insert_with(|| vec![None; len]);
-                    match &seg.direct {
-                        Some(d) => direct[from..].copy_from_slice(&d[from..]),
-                        None => direct[from..].fill(None),
-                    }
-                }
-            }
+        let mut writes: Vec<_> = self
+            .drawn_writes(idx)
+            .iter()
+            .map(|&(x, addr, value)| (self.shows_from(x, addr), addr, value))
+            .filter(|&(from, ..)| from < WIDTH)
+            .collect();
+        writes.sort_by_key(|&(from, ..)| from);
+        if writes.first().is_none_or(|&(from, ..)| from > 0) {
+            draw(self, 0);
         }
-        out
+        for together in writes.chunk_by(|a, b| a.0 == b.0) {
+            for &(_, addr, value) in together {
+                self.write_register(addr, value);
+            }
+            // A widened line has margins left and right of the console's dots.
+            let from = together[0].0;
+            let margin = if from == 0 { 0 } else { (width - WIDTH) / 2 };
+            draw(self, from + margin);
+        }
+    }
+
+    /// The registers before the first of [`Self::drawn_writes`].
+    fn drawn_regs(&self, idx: usize) -> Option<PpuRegs> {
+        let set = if self.line_uses_completed(idx) {
+            &self.completed_line_regs
+        } else {
+            &self.line_regs
+        };
+        set.get(idx).copied().flatten()
+    }
+
+    /// The writes that came while hardware line `idx` was drawn, from the
+    /// same set as [`Self::drawn_state`].
+    fn drawn_writes(&self, idx: usize) -> &[(i16, u16, u8)] {
+        let set = if self.line_uses_completed(idx) {
+            &self.completed_line_writes
+        } else {
+            &self.line_writes
+        };
+        set.get(idx).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether one of `registers` was written while line `idx` was drawn.
+    fn line_changes(&self, idx: usize, registers: &[u16]) -> bool {
+        let mut writes = self.drawn_writes(idx).iter();
+        writes.any(|(_, addr, _)| registers.contains(addr))
+    }
+
+    /// Where visible row `y`'s brightness and fixed colour changed while it
+    /// was drawn `width` dots wide (ticket W43-05), for
+    /// [`rf_core_api::CoreSink::color_changes`].
+    pub fn line_color_changes(
+        &mut self,
+        y: u16,
+        width: usize,
+    ) -> Vec<rf_core_api::LineColorChange> {
+        if !self.line_changes(usize::from(y + 1), &[0x2100, 0x2132]) {
+            return Vec::new();
+        }
+        let saved = LineScratch::capture(self);
+        let _ = self.apply_line_state(y + 1);
+        let (mut changes, mut last) = (Vec::new(), None);
+        self.replay_line(y + 1, width, |ppu, from| {
+            let brightness = if ppu.forced_blank { 0 } else { ppu.brightness };
+            let now = (brightness, ppu.color_math.fixed_bgr555());
+            if last.replace(now) != Some(now) {
+                changes.push(rf_core_api::LineColorChange {
+                    x: from as u16,
+                    brightness: now.0,
+                    fixed_color: now.1,
+                });
+            }
+        });
+        saved.restore(self);
+        changes
     }
 
     /// Apply line `y`'s latched registers to the live register file.
@@ -1413,10 +1492,7 @@ impl Ppu {
         width: usize,
         mask: WidenMask,
     ) -> (Vec<rf_core_api::SubPixel>, u16) {
-        use rf_core_api::{ColorMathOp, SubPixel};
         let width = width.clamp(WIDTH, MAX_WIDTH);
-        let pad = (width - WIDTH) / 2;
-        let convention = self.wide_convention && width > WIDTH;
         let saved_mask = self.widen_mask;
         self.widen_mask = if self.wide_convention {
             WidenMask::ALL
@@ -1427,6 +1503,28 @@ impl Ppu {
         let line = y + 1;
         let saved = LineScratch::capture(self);
         let _ = self.apply_line_state(line);
+        let mut out: Option<(Vec<_>, u16)> = None;
+        self.replay_line(line, width, |ppu, from| {
+            let seg = ppu.sub_scanline_live(line, width);
+            match &mut out {
+                Some((pixels, _)) => pixels[from..].copy_from_slice(&seg[from..]),
+                None => out = Some((seg, ppu.color_math.fixed_bgr555())),
+            }
+        });
+        // The sprite evaluation of the sub screen counted toward the limit
+        // flags too. None of that is the live PPU's: put it all back before
+        // anything else reads a register.
+        saved.restore(self);
+        self.widen_mask = saved_mask;
+        out.expect("the start of the line is always drawn")
+    }
+
+    /// The sub screen of hardware line `line` from the live registers.
+    fn sub_scanline_live(&mut self, line: u16, width: usize) -> Vec<rf_core_api::SubPixel> {
+        use rf_core_api::{ColorMathOp, SubPixel};
+        let pad = (width - WIDTH) / 2;
+        let convention = self.wide_convention && width > WIDTH;
+        let regs = PpuRegs::capture(self);
 
         // Which main-screen layer each dot is being blended INTO decides
         // whether `$2131` enables math there at all — so the main screen
@@ -1472,15 +1570,10 @@ impl Ppu {
 
         let math = self.color_math;
         let windows = self.windows;
-        let fixed = math.fixed_bgr555();
-        // Everything above was composed against this line's registers
-        // with TS in TM's place, and its sprite evaluation counted
-        // toward the limit flags. None of that is the live PPU's: put
-        // it all back before anything else reads a register.
-        saved.restore(self);
-        self.widen_mask = saved_mask;
+        // TS stood in TM's place.
+        regs.apply(self);
 
-        let pixels = composed
+        composed
             .pixels
             .iter()
             .enumerate()
@@ -1532,8 +1625,7 @@ impl Ppu {
                     direct: composed.direct.as_ref().and_then(|d| d[x]),
                 }
             })
-            .collect();
-        (pixels, fixed)
+            .collect()
     }
 
     /// The colour-math sub-screen for a 512-dot HIRES line: one

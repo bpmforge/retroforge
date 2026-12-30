@@ -395,6 +395,9 @@ impl Apu {
         // (`IPL_INIT_CYCLES`), and the echo of the jump's counter stays on
         // port 0 for the 65816 to read meanwhile.
         self.boot = boot::IplBoot::entered_at(self.cpu.pc);
+        if self.cpu.pc < boot::PUBLISH_ENTRY {
+            self.cpu.sp = Spc700::new().sp;
+        }
         // The HLE owns the machine again until it hands back.
         self.cpu.stopped = true;
     }
@@ -458,9 +461,11 @@ impl Apu {
                 // jump lands in it and [`Apu::reenter_ipl`] does its job.
                 //
                 // fullsnes, "Boot ROM Disassembly": the program starts with
-                // "A=0, X=0, Y=0, SP=EFh, PSW=02h".
+                // "A=0, X=0, Y=0, SP=EFh, PSW=02h". The stack pointer is the
+                // caller's if the ROM was entered past the line that sets it.
                 self.cpu = Spc700 {
                     pc: entry,
+                    sp: self.cpu.sp,
                     psw: 0x02,
                     ..Spc700::new()
                 };

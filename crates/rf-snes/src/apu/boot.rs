@@ -59,9 +59,11 @@
 pub const IPL_INIT_CYCLES: u16 = 2404;
 
 /// Where the boot ROM publishes `$AA`/`$BB`: a program may jump straight to
-/// it and skip the clearing (fullsnes: "Some programs are also injumping to
-/// ROM:FFC9h").
-const PUBLISH_ENTRY: u16 = 0xFFC9;
+/// it and skip what comes before, the stack pointer and the clearing
+/// (fullsnes: "Some programs are also injumping to ROM:FFC9h"). One that
+/// *calls* it gets its memory and its stack back: the next upload then ends
+/// with the address of a `RET` (Bebe's Kids).
+pub const PUBLISH_ENTRY: u16 = 0xFFC9;
 
 /// The next thing the boot ROM touches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,11 +98,13 @@ enum Step {
     Go,
     /// The program has the machine.
     Running,
+    /// `mov [x],a` clears `$01-$EF`; here all of it at the last lap.
+    Clear,
 }
 
 impl Step {
     /// In the order of their saved numbers.
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::PublishAa,
         Self::PublishBb,
         Self::Start,
@@ -117,6 +121,7 @@ impl Step {
         Self::Store,
         Self::Go,
         Self::Running,
+        Self::Clear,
     ];
 }
 
@@ -169,13 +174,14 @@ impl IplBoot {
     /// another upload.
     #[must_use]
     pub fn entered_at(pc: u16) -> Self {
+        let (step, left) = if pc < PUBLISH_ENTRY {
+            (Step::Clear, IPL_INIT_CYCLES - 5 - 5)
+        } else {
+            (Step::PublishAa, 5)
+        };
         Self {
-            step: Step::PublishAa,
-            left: if pc < PUBLISH_ENTRY {
-                IPL_INIT_CYCLES - 5
-            } else {
-                5
-            },
+            step,
+            left,
             counter: 0,
             held: 0,
             go: false,
@@ -213,8 +219,11 @@ impl IplBoot {
         // to its own access (the last cycle of all but the word moves and
         // the compare with a constant).
         let (step, left) = match self.step {
-            Step::PublishAa => {
+            Step::Clear => {
                 aram[0x01..=0xEF].fill(0);
+                (Step::PublishAa, 5)
+            }
+            Step::PublishAa => {
                 action = BootAction::Port {
                     index: 0,
                     value: 0xAA,
@@ -399,7 +408,7 @@ impl IplBoot {
                 (Step::FirstCounter, 1)
             }
             3 => (Step::Running, 1),
-            4 => (Step::PublishAa, arg.max(1)),
+            4 => (Step::Clear, arg.saturating_sub(5).max(1)),
             other => return corrupt("state", other),
         };
         if i.bool()? {

@@ -245,7 +245,7 @@ const WRITE_GOLDENS: &[(&str, &str)] = &[
         // which is the strongest available confirmation that reverting
         // the rule restored main's own timing rather than coincidentally
         // producing a third, different trace.
-        "a757adb6bc1f8d1fbe782d91072d30aac12855e0de5da91722311190e1aaad7d",
+        "781efcea87e1449902a4119940de09d0ab3b4ebcc91e4bbba3cbd947003b637a",
     ),
     // 5,460 writes across all 224 lines (was 1,988 over 70) — now
     // identical to the record `inidisp_hammer_0f00.sfc` used to have,
@@ -253,7 +253,7 @@ const WRITE_GOLDENS: &[(&str, &str)] = &[
     // timing regimes, one shared record).
     (
         "inidisp_hammer_0f.sfc",
-        "0630f27161689303701f959cfd8344da15c03bcbe887ad73b452f63ceef870e7",
+        "e5064e161a2be37721b4d206fc7bdee68a2163d8b0ab31877765dd68e7715ace",
     ),
     // 3,765 writes across 177 lines -- and now IDENTICAL to
     // `inidisp_hammer_0f0f`, `inidisp_hammer_0f8f_fast` (both still
@@ -262,24 +262,24 @@ const WRITE_GOLDENS: &[(&str, &str)] = &[
     // corrected pacing collapses all four into one record).
     (
         "inidisp_hammer_0f00.sfc",
-        "faa4ef240fdf72d3c30f46957a1e11479e73e0a117371fad15850ec6f8c6bd8c",
+        "c20dd28df5123abcd69f05297faac7f27223326c1f0963a49709742362be9613",
     ),
     // 2,225 writes across 146 lines (was 1,724 over 101).
     (
         "inidisp_hammer_0f8f.sfc",
-        "f5d7869ef3e434786baa880f94f8fdc379d8b31a8d0ed866f18dd72f7fcd665b",
+        "8a95aef34f9102a79ddb39e9efddab1adad1052ea7ebfe6df2e418ed3a15fe67",
     ),
     // 3,765 across 177 lines -- now identical to the 0f00 group above;
     // see that entry's note.
     (
         "inidisp_hammer_0f_long.sfc",
-        "039d6faafecc04a5a48e83f132b7c7ee9bf636393239fdc2ab88b0d81457b974",
+        "5a1737720d62b400dd25f6ddee0e7822aecdd6aeafe8d67d520c55090e5c1f1e",
     ),
     // 1,943 writes across 127 lines (was 1,844 over 108) -- and this one
     // still never leaves forced blank.
     (
         "inidisp_hammer_8f0f.sfc",
-        "a40f3a5cc306b4afb7e051da7299263a4dcd891ab5755779d3941b0f5cce53b2",
+        "c58e71120fd93540c255747c45f24563fae452008da56b8330cccd8dedb8bb4f",
     ),
 ];
 

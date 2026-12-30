@@ -225,11 +225,13 @@ impl crate::system::SnesSystem {
                 o.u64(self.master_cycles)?;
                 // Bit 0: an NMI awaiting dispatch. Bits 1 and 2: an NMI and
                 // an IRQ that rose too late for the last instruction
-                // (`nmi_hold`, W14-38; `irq_hold`, W43-03). A state written
-                // before a field was here has a 0 for it.
+                // (`nmi_hold`, W14-38; `irq_hold`, W43-03). Bit 3: the H/V
+                // timer was set too late for its next rise (W43-05). A state
+                // written before a field was here has a 0 for it.
                 o.u8(u8::from(self.pending_nmi)
                     | (u8::from(self.nmi_hold) << 1)
-                    | (u8::from(self.irq_hold) << 2))?;
+                    | (u8::from(self.irq_hold) << 2)
+                    | (u8::from(self.bus.irq.missed) << 3))?;
                 let b = &self.bus;
                 o.u16(b.vram_address)?;
                 o.u16(b.vram_prefetch)?;
@@ -420,6 +422,7 @@ impl crate::system::SnesSystem {
                 self.pending_nmi = nmi_bits & 1 != 0;
                 self.nmi_hold = nmi_bits & 2 != 0;
                 self.irq_hold = nmi_bits & 4 != 0;
+                self.bus.irq.missed = nmi_bits & 8 != 0;
                 self.bus.vram_address = i.u16()?;
                 self.bus.vram_prefetch = i.u16()?;
                 self.bus.vmain = i.u8()?;

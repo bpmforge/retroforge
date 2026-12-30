@@ -196,6 +196,10 @@ impl CoreSink for CountingSink<'_> {
         self.inner.direct_color_scanline(y, colors);
     }
 
+    fn color_changes(&mut self, y: u16, changes: &[rf_core_api::LineColorChange]) {
+        self.inner.color_changes(y, changes);
+    }
+
     /// Ticket W33-01: forwarded like the sub-screen, or the widescreen
     /// stitcher's per-line registers vanish at this seam.
     fn wants_line_registers(&self) -> bool {

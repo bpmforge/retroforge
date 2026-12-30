@@ -50,7 +50,7 @@
 //! tile/sprite atlases directly, not the composited stream) — not a bug
 //! in this extraction, but a ceiling on what "from CoreSink metadata
 //! alone" can ever recover.
-use rf_core_api::{CoreEvent, CoreSink, PixelLayer, PpuPixel};
+use rf_core_api::{CoreEvent, CoreSink, LineColorChange, PixelLayer, PpuPixel};
 
 use crate::frame::{NES_HEIGHT, NES_WIDTH};
 use crate::palette::{palette_index_to_rgb, LinePalette};
@@ -150,7 +150,7 @@ impl CoreSink for LayeredFrame {
             let offset = row_start + x * 4;
             let resolved = {
                 let [r, g, b] = match self.palettes[row].as_ref() {
-                    Some(p) => p.rgb_with_math(p.word(pixel, x, self.width), None),
+                    Some(p) => p.dot(pixel, x, self.width, None),
                     None => palette_index_to_rgb(pixel.palette_index),
                 };
                 [r, g, b, 0xFF]
@@ -188,6 +188,13 @@ impl CoreSink for LayeredFrame {
     fn direct_color_scanline(&mut self, y: u16, colors: &[Option<u16>]) {
         if let Some(Some(palette)) = self.palettes.get_mut(usize::from(y)) {
             palette.direct = Some(colors.to_vec());
+        }
+    }
+
+    /// Ticket W43-05: same as `FrameBuffer::color_changes`.
+    fn color_changes(&mut self, y: u16, changes: &[LineColorChange]) {
+        if let Some(Some(palette)) = self.palettes.get_mut(usize::from(y)) {
+            palette.changes = changes.to_vec();
         }
     }
 
