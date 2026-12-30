@@ -11869,12 +11869,13 @@ costs it at most a dozen cycles once.
 ### What the enhancements saw of it (W43-04, W43-05)
 
 The `#[ignore]`d tests that play real games with an enhancement on were run
-on this branch and on 0.10.0. Two rules came out of it:
+on this branch and on 0.10.0. Three rules came out of it:
 
 | Rule | Tests |
 |---|---|
 | A background line drawn in mosaic blocks (`$2106`) keeps its place on the level map and is never written into it. The map's own check looks at every fourth dot and row, which blocks of 2 and 4 pass | `rf_enhance::canvas::tests::a_mosaic_row_is_placed_but_never_remembered`, `w33_09_scenes_smw` |
 | A machine that has only been reset has run nothing, though its clock already stands at 186: the coverage recorder notes the reset entry | `coverage::arming_the_recorder_after_a_reset_notes_the_reset_entry`, `w36_09_naming_smw` |
+| HD Mode 7 rounds its products as the console does only at the console's own density. Finer rows all follow the exact transform: rounding only the ones that are console lines gave the track in F-Zero a fringe | `finer_rows_follow_one_exact_slope` |
 
 ### What is still open (W43-03, W43-04)
 
@@ -11887,14 +11888,21 @@ too small for its limit would not be listed.
   behave as in blanking. None of the listed games was traced to it.
 - `spc_mem_access_times`, `spc_smp` and `spc_dsp6` still report a failure.
 - Brightness follows fullsnes, which the reference does not (see above).
-- The scout finder names `$0085 = $84` as Super Metroid's start gate, where
-  it named `$0998 = 8` before, so `w35_05_mode_gate::rank_sm` and
-  `sm_gate_is_shut_in_the_door` fail. Play is the same to the byte. What
+- **Two ignored tests that passed on 0.10.0 fail now**:
+  `w35_05_mode_gate::rank_sm` and `sm_gate_is_shut_in_the_door`. Over their
+  recorded session the scout finder ranks `$0085 = $84` first for Super
+  Metroid, where it ranked `$0998 = 8`. Play is the same to the byte. What
   changed is the intro: "1994" stands on black, as in the reference, where
-  the laboratory used to show through 155 frames early, and the finder's
-  scores leaned on that extra scene. Leaving black screens out of its scenes
-  breaks Super Mario World's gate, and keeping 8 or 12 scenes apart instead
-  of 6 does not help (W43-08).
+  the laboratory used to show through 155 frames early, and the scores leaned
+  on that extra scene. The settings the app's search writes are the same as
+  before, start gate included (`w35_02_super_metroid::sm_acceptance`).
+  Tried without success: handing frames with no background to the finder as
+  "no scene" (Super Mario World then loses its gate), and keeping 8 or 12
+  scenes apart instead of 6 (W43-08).
+- `w38_06_sm_lockstep` finds its recipe out of date: 62 rows without a match,
+  55 on 0.10.0. On the new timing the same pad script reaches 1,365 functions
+  instead of 1,400. The plain image runs its 27,182 frames without a
+  divergence on both.
 
 Not faults, though the check may list them: Super Mario Kart and Michael
 Andretti's Indy Car Challenge stand still in the reference (it has no DSP-1
