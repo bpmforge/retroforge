@@ -104,6 +104,7 @@ fn bundle_channels_cost_per_frame() {
             op: ColorMathOp::Add,
             fixed: false,
             main_black: false,
+            direct: None,
         };
         // A 32:9 widened line is 256 + 2 * 272 dots; the builder keeps 256.
         800

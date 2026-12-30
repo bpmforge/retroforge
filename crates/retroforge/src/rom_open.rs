@@ -184,7 +184,11 @@ fn rom_from_zip(bytes: &[u8]) -> Result<Vec<u8>, RomOpenError> {
         if !entry.is_file() {
             continue;
         }
-        let name = entry.name().to_string();
+        // A name in a broken encoding must not keep the ROM from opening.
+        let name = entry.name().map_or_else(
+            |_| String::from_utf8_lossy(entry.name_raw()).into_owned(),
+            std::borrow::Cow::into_owned,
+        );
         // Refuse rather than recurse (module doc): a nested archive is the
         // unbounded-depth case, and nothing about a ROM needs it.
         if name.to_ascii_lowercase().ends_with(".zip") {
@@ -381,7 +385,7 @@ mod tests {
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut w = zip::ZipWriter::new(&mut cursor);
-            let opts: zip::write::FileOptions<'_, ()> =
+            let opts: zip::write::FileOptions<'_, '_, ()> =
                 zip::write::FileOptions::default().compression_method(method);
             for (name, contents) in entries {
                 w.start_file(*name, opts).expect("start zip entry");

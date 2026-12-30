@@ -280,6 +280,11 @@ fn dropped_sprites_go_to_the_overlay_and_never_into_the_pixel_stream() {
     // past where the survivors reach, so their overlay pixels are visible
     // rather than masked by a real sprite at the same x.
     let mut p = ppu_with_sprites(MAX_SPRITES_PER_LINE + 4, 0, false);
+    assert!(
+        !p.render_scanline(0).overlay.iter().any(|o| o.opaque),
+        "off unless asked for: the hardware's picture is the default"
+    );
+    p.sprite_overlay = true;
     let line = p.render_scanline(0);
 
     assert!(
@@ -288,6 +293,116 @@ fn dropped_sprites_go_to_the_overlay_and_never_into_the_pixel_stream() {
     );
     // The real stream still shows a surviving sprite at x=0.
     assert_eq!(line.pixels[0].layer, PixelLayer::Sprite);
+}
+
+/// Put sprite `i` at the signed 9-bit `x`.
+fn set_sprite_x(p: &mut Ppu, i: usize, x: i16) {
+    p.oam[i * 4] = x as u8;
+    let bit = 1 << (i % 4 * 2);
+    if x < 0 {
+        p.oam[0x0200 + i / 4] |= bit;
+    } else {
+        p.oam[0x0200 + i / 4] &= !bit;
+    }
+}
+
+/// Only what is on the screen counts toward either limit: a golf game parks
+/// five 64-wide sprites at X 255, one visible sliver each, and lost its
+/// frontmost picture to them. X -256 is the exception and counts in full.
+#[test]
+fn only_what_is_on_the_screen_counts_toward_the_limits() {
+    let mut p = ppu_with_sprites(6, 2, true);
+    set_sprite_x(&mut p, 0, 24);
+    for i in 1..6 {
+        set_sprite_x(&mut p, i, 255);
+    }
+    let line = p.render_scanline(0);
+    assert!(!p.time_over, "8 + 5 slivers");
+    assert_eq!(line.pixels[24].layer, PixelLayer::Sprite);
+
+    for i in 1..6 {
+        set_sprite_x(&mut p, i, -60); // half a sliver, still one
+    }
+    let _ = p.render_scanline(0);
+    assert!(!p.time_over);
+
+    for i in 1..6 {
+        set_sprite_x(&mut p, i, -256);
+    }
+    let line = p.render_scanline(0);
+    assert!(p.time_over, "40 slivers nobody sees");
+    assert_eq!(line.pixels[24].layer, PixelLayer::Backdrop);
+
+    // The count: 40 sprites beside the screen leave room for one on it.
+    let mut q = ppu_with_sprites(41, 0, false);
+    for i in 0..40 {
+        set_sprite_x(&mut q, i, -8);
+    }
+    set_sprite_x(&mut q, 40, 100);
+    let line = q.render_scanline(0);
+    assert!(!q.range_over && !q.time_over);
+    assert_eq!(line.pixels[100].layer, PixelLayer::Sprite);
+    for i in 0..40 {
+        set_sprite_x(&mut q, i, -256);
+    }
+    let _ = q.render_scanline(0);
+    assert!(q.range_over);
+}
+
+/// The budget runs out in the middle of a sprite: the last sprites get
+/// theirs first, and the one it ends in loses its rightmost columns, even
+/// when it is flipped.
+#[test]
+fn the_sliver_budget_runs_out_from_the_right() {
+    for flip in [0, 0x40] {
+        let mut p = ppu_with_sprites(5, 2, true);
+        for column in 0..8 {
+            p.vram.copy_within(32..64, 32 + column * 32); // tiles 1-8 alike
+        }
+        p.vram.copy_within(32..64, 0);
+        set_sprite_x(&mut p, 0, 0);
+        p.oam[3] |= flip;
+        for i in 1..5 {
+            set_sprite_x(&mut p, i, 128);
+        }
+        let line = p.render_scanline(0);
+        assert!(p.time_over);
+        let shown = (0..64).filter(|&x| line.pixels[x].layer == PixelLayer::Sprite);
+        assert_eq!(shown.collect::<Vec<_>>(), (0..16).collect::<Vec<_>>());
+    }
+}
+
+/// A restored sprite still goes behind a background in front of it.
+#[test]
+fn a_dropped_sprite_keeps_its_priority() {
+    let mut p = ppu_with_sprites(5, 2, true);
+    for i in 1..5 {
+        set_sprite_x(&mut p, i, 128);
+    }
+    set_sprite_x(&mut p, 0, -16); // two columns of six fit: 4-7 are lost
+    p.sprite_overlay = true;
+    p.bg_mode = 1;
+    p.bgs[0].enabled = true;
+    p.bgs[0].tilemap_base = 0x4000;
+    p.bgs[0].char_base = 0;
+    p.vram.copy_within(32..64, 5 * 32); // the first lost column's tile
+    for column in 0..32 {
+        set_tilemap(&mut p, 0x4000, column, 1);
+    }
+    let restored = |p: &mut Ppu| p.render_scanline(0).overlay.iter().any(|o| o.opaque);
+    assert!(!restored(&mut p), "priority 0 is behind BG1");
+    p.oam[3] |= 0x30;
+    assert!(restored(&mut p), "priority 3 is in front");
+}
+
+/// "The overflow flags are set (regardless of OBJ enable/disable in 212Ch)".
+#[test]
+fn the_limit_flags_do_not_depend_on_the_layer_being_on() {
+    let mut p = ppu_with_sprites(5, 2, true);
+    p.obj_enabled = false;
+    let line = p.render_scanline(0);
+    assert!(p.time_over);
+    assert!(line.pixels.iter().all(|q| q.layer == PixelLayer::Backdrop));
 }
 
 #[test]
@@ -518,7 +633,7 @@ fn an_offset_entry_applies_only_to_the_layers_it_names() {
     // An entry naming BG2 only.
     set_tilemap(&mut p, 0x0800, 0, 0x4000 | 12);
     assert_eq!(bg::offset_per_tile(&p, 0, 1).h, None, "BG1 not named");
-    assert_eq!(bg::offset_per_tile(&p, 1, 1).h, Some(12), "BG2 named");
+    assert_eq!(bg::offset_per_tile(&p, 1, 1).h, Some(8), "BG2 named");
 }
 
 /// Mode 4 packs the H/V selector into bit 15 of a SINGLE entry; modes 2
@@ -532,7 +647,7 @@ fn mode_4_uses_bit_15_to_choose_h_or_v_while_mode_2_uses_two_entries() {
     p.bg_mode = 4;
     set_tilemap(&mut p, 0x0800, 0, 0x2000 | 20); // bit 15 clear -> H
     let o = bg::offset_per_tile(&p, 0, 1);
-    assert_eq!((o.h, o.v), (Some(20), None));
+    assert_eq!((o.h, o.v), (Some(16), None));
     set_tilemap(&mut p, 0x0800, 0, 0x8000 | 0x2000 | 30); // bit 15 set -> V
     let o = bg::offset_per_tile(&p, 0, 1);
     assert_eq!((o.h, o.v), (None, Some(30)));
@@ -543,7 +658,7 @@ fn mode_4_uses_bit_15_to_choose_h_or_v_while_mode_2_uses_two_entries() {
     let o = bg::offset_per_tile(&p, 0, 1);
     assert_eq!(
         (o.h, o.v),
-        (Some(20), Some(30)),
+        (Some(16), Some(30)),
         "modes 2/6 read a separate vertical entry 32 words later"
     );
 }
@@ -558,6 +673,67 @@ fn column_zero_has_no_offset_entry() {
     set_tilemap(&mut p, 0x0800, 0, 0x2000 | 99);
     let o = bg::offset_per_tile(&p, 0, 0);
     assert_eq!((o.h, o.v), (None, None));
+}
+
+/// BG3's own scroll picks the row of offsets, so a game can keep several
+/// and change between them down the screen; the vertical one is a row below.
+#[test]
+fn bg3s_vertical_scroll_picks_the_row_of_offsets() {
+    let mut p = Ppu::new();
+    p.bg_mode = 2;
+    p.bgs[2].tilemap_base = 0x0800;
+    set_tilemap(&mut p, 0x0800, 32, 0x2000 | 40);
+    set_tilemap(&mut p, 0x0800, 4 * 32, 0x2000 | 80);
+    set_tilemap(&mut p, 0x0800, 5 * 32, 0x2000 | 90);
+    let at = |p: &Ppu| {
+        let o = bg::offset_per_tile(p, 0, 1);
+        (o.h, o.v)
+    };
+    assert_eq!(at(&p), (None, Some(40)));
+    p.bgs[2].vofs = 32;
+    assert_eq!(at(&p), (Some(80), Some(90)));
+
+    // Two maps tall: the row after the last is the second map's first.
+    p.bgs[2].tilemap_size = 2;
+    p.bgs[2].vofs = 31 * 8;
+    set_tilemap(&mut p, 0x0C00, 0, 0x2000 | 7);
+    assert_eq!(at(&p), (None, Some(7)));
+
+    // 16-dot entries: the same one is read for both.
+    p.bgs[2].vofs = 0;
+    p.bgs[2].tile_size_16 = true;
+    set_tilemap(&mut p, 0x0800, 0, 0x2000 | 24);
+    assert_eq!(at(&p), (Some(24), Some(24)));
+}
+
+/// A horizontal offset keeps the layer's fine scroll, and the columns are
+/// the layer's tiles: scrolled by 3, the first is 5 dots wide and the 33rd,
+/// which takes the last entry, shows at the right edge.
+#[test]
+fn offsets_follow_the_layers_fine_scroll() {
+    let mut p = Ppu::new();
+    p.forced_blank = false;
+    p.bg_mode = 2;
+    p.bgs[0].enabled = true;
+    p.bgs[0].char_base = 0x1000;
+    p.bgs[0].hofs = 3;
+    p.bgs[2].tilemap_base = 0x0800;
+    for row in 0..8 {
+        p.vram[(0x1000 + 16 + row) * 2] = 0xFF; // tile 1: solid
+    }
+    // Only the row below shows it, and only two columns are moved there.
+    set_tilemap(&mut p, 0x0800, 32, 0x2000 | 8);
+    set_tilemap(&mut p, 0x0800, 32 + 31, 0x2000 | 8);
+    for column in 0..32 {
+        set_tilemap(&mut p, 0, 32 + column, 1);
+    }
+    let line = p.render_scanline(0);
+    let shown: Vec<usize> = (0..WIDTH)
+        .filter(|&x| line.pixels[x].layer == PixelLayer::Background(0))
+        .collect();
+    assert_eq!(shown, (5..13).chain(253..256).collect::<Vec<_>>());
+    set_tilemap(&mut p, 0x0800, 0, 0x2000 | 0x17);
+    assert_eq!(bg::offset_per_tile(&p, 0, 1).h, Some(0x13));
 }
 
 /// `$2130` CGWSEL bit 0 selects direct colour.
@@ -724,10 +900,9 @@ fn the_accuracy_path_renders_mode_7_at_hardware_density() {
     }
 }
 
-/// Sprites still compose over mode 7 — it replaces BG1, not the whole
-/// screen.
-#[test]
-fn sprites_draw_over_the_mode_7_playfield() {
+/// Mode 7 with sprite 0 (colour from palette 128 up) at the top left with
+/// OAM priority `prio`.
+fn ppu_mode7_with_sprite(prio: u8) -> Ppu {
     let mut p = ppu_mode7();
     p.obj_enabled = true;
     p.obj_size = 0;
@@ -740,8 +915,160 @@ fn sprites_draw_over_the_mode_7_playfield() {
     p.oam[0] = 0; // sprite 0 at x=0, y=0
     p.oam[1] = 0;
     p.oam[2] = 1;
+    p.oam[3] = prio << 4;
+    p
+}
+
+/// fullsnes "Background Priority Chart", column Mode7: `OBJ.3 OBJ.2 BG2.1p
+/// OBJ.1 BG1 OBJ.0 BG2.0p`. Without EXTBG only OBJ.0 is behind the plane.
+#[test]
+fn mode_7_layers_follow_the_documented_priority_chart() {
+    for (prio, top) in [
+        (0, PixelLayer::Background(0)),
+        (1, PixelLayer::Sprite),
+        (2, PixelLayer::Sprite),
+        (3, PixelLayer::Sprite),
+    ] {
+        let line = ppu_mode7_with_sprite(prio).render_scanline(0);
+        assert_eq!(line.pixels[0].layer, top, "OBJ.{prio} against BG1");
+    }
+    // EXTBG: the plane's pixel 0x87 is BG1 colour 0x87 and BG2 colour 7
+    // with priority 1, which goes over OBJ.1 and under OBJ.2.
+    for (prio, top) in [(1, PixelLayer::Background(1)), (2, PixelLayer::Sprite)] {
+        let mut p = ppu_mode7_with_sprite(prio);
+        for i in 0..64 {
+            p.vram[(64 + i) * 2 + 1] = 0x87;
+        }
+        p.setini.extbg = true;
+        p.bgs[1].enabled = true;
+        let line = p.render_scanline(0);
+        assert_eq!(line.pixels[0].layer, top, "OBJ.{prio} against BG2.1p");
+        assert_eq!(line.pixels[8].palette_index, 7, "bit 7 is not colour");
+    }
+    // Without the priority bit BG2 is under BG1, and shows once BG1 is off.
+    let mut p = ppu_mode7();
+    p.setini.extbg = true;
+    p.bgs[1].enabled = true;
+    assert_eq!(
+        p.render_scanline(0).pixels[0].layer,
+        PixelLayer::Background(0)
+    );
+    p.bgs[0].enabled = false;
+    assert_eq!(
+        p.render_scanline(0).pixels[0].layer,
+        PixelLayer::Background(1)
+    );
+}
+
+/// `$212C`/`$212D` and the windows apply to the plane like to any other
+/// background, on each screen by its own registers (fullsnes "212Ch/212Dh"
+/// and "212Eh/212Fh").
+#[test]
+fn mode_7_obeys_the_layer_switches_and_each_screens_windows() {
+    let mut p = ppu_mode7();
+    p.write_register(0x212C, 0x00); // main: nothing
+    p.write_register(0x212D, 0x01); // sub: BG1
     let line = p.render_scanline(0);
-    assert_eq!(line.pixels[0].layer, PixelLayer::Sprite);
+    assert_eq!(line.pixels[0].layer, PixelLayer::Backdrop);
+    let (sub, _) = p.render_sub_scanline(0);
+    assert_eq!(sub[0].layer, PixelLayer::Background(0));
+
+    // Window 1 covers dots 0-127 of BG1, on the sub screen only.
+    p.write_register(0x212C, 0x01);
+    p.write_register(0x2123, 0x02);
+    p.write_register(0x2126, 0);
+    p.write_register(0x2127, 127);
+    p.write_register(0x212E, 0x00);
+    p.write_register(0x212F, 0x01);
+    let line = p.render_scanline(0);
+    let (sub, _) = p.render_sub_scanline(0);
+    assert_eq!(line.pixels[0].layer, PixelLayer::Background(0));
+    assert_eq!(sub[0].layer, PixelLayer::Backdrop, "$212F masks the sub");
+    assert_eq!(sub[128].layer, PixelLayer::Background(0));
+    // And the other way round.
+    p.write_register(0x212E, 0x01);
+    p.write_register(0x212F, 0x00);
+    let line = p.render_scanline(0);
+    let (sub, _) = p.render_sub_scanline(0);
+    assert_eq!(line.pixels[0].layer, PixelLayer::Backdrop);
+    assert_eq!(sub[0].layer, PixelLayer::Background(0));
+}
+
+/// fullsnes "SNES PPU Rotation/Scaling", "Formula": the origin keeps ten
+/// bits and a sign, and every product but the per-dot one drops its low six
+/// bits.
+#[test]
+fn mode_7_wraps_its_origin_and_rounds_its_products() {
+    use crate::debug::{mode7_origin, mode7_project};
+    for (v, org) in [
+        (0, 0),
+        (1023, 1023),
+        (1024, 0),
+        (1500, 476),
+        (-1, -1),
+        (-1024, -1024),
+        (-1025, -1),
+    ] {
+        assert_eq!(mode7_origin(v), org, "{v}");
+    }
+    let m = mode7::Mode7 {
+        a: 0x0107,
+        b: 0x0013,
+        x0: 1100,
+        hofs: -5,
+        ..Default::default()
+    };
+    // ORG.X = -1105 -> -81; 263 * -81 = -21303, AND NOT 3Fh -> -21312.
+    // B * line 9 = 171 -> 128. A * dot 3 = 789, kept whole.
+    let (vx, _) = mode7_project(&m, 3 * 256, 9);
+    assert_eq!(vx, -21312 + 128 + 789 + 1100 * 256);
+}
+
+/// Mosaic repeats the plane's pixels like any background's.
+#[test]
+fn mode_7_takes_mosaic() {
+    let mut p = ppu_mode7();
+    for i in 0..64usize {
+        p.vram[(64 + i) * 2 + 1] = 1 + i as u8; // every dot its own colour
+    }
+    let plain = p.render_scanline(0);
+    p.write_register(0x2106, 0x31); // 4x4 blocks, BG1
+    let line = p.render_scanline(0);
+    let below = p.render_scanline(3);
+    for x in 0..64 {
+        assert_eq!(
+            line.pixels[x].palette_index,
+            plain.pixels[x & !3].palette_index,
+            "dot {x}"
+        );
+        assert_eq!(
+            below.pixels[x].palette_index, line.pixels[x].palette_index,
+            "row 3 is in the first block, dot {x}"
+        );
+    }
+}
+
+/// fullsnes "Direct Color Mode": the pixel is `BBGGGRRR`, the tile's
+/// palette number adds one lower bit to each, and only BG1 of the
+/// 256-colour modes is concerned.
+#[test]
+fn direct_color_reads_the_pixel_as_the_colour() {
+    assert_eq!(bg::direct_color(0b1000_0000, 0), 0b10000 << 10);
+    assert_eq!(bg::direct_color(0b0010_0000, 0), 0b10000 << 5);
+    assert_eq!(bg::direct_color(0b0000_0100, 0), 0b10000);
+    assert_eq!(bg::direct_color(0xFF, 7), 0b11100_11110_11110);
+
+    let mut p = ppu_mode7_with_sprite(1);
+    assert!(p.render_scanline(0).direct.is_none(), "off by default");
+    p.write_register(0x2130, 0x01);
+    let direct = p.render_scanline(0).direct.expect("mode 7 with bit 0 set");
+    assert_eq!(direct[0], None, "a sprite keeps its palette");
+    assert_eq!(direct[8], Some(0b11100), "pixel 7 is three red bits");
+    p.write_register(0x212D, 0x01);
+    let (sub, _) = p.render_sub_scanline(0);
+    assert_eq!(sub[8].direct, Some(0b11100), "and on the sub screen");
+    p.bg_mode = 1;
+    assert!(p.render_scanline(0).direct.is_none(), "16 colours are not");
 }
 
 /// **A per-line window must mask a DIFFERENT span on each line** (ticket
@@ -775,8 +1102,11 @@ fn line_registers_report_the_per_line_scroll_and_colour_math() {
     // BG1HOFS = 0x0123 (low byte then high byte), latched as line 1.
     ppu.write_register(0x210D, 0x23);
     ppu.write_register(0x210D, 0x01);
+    ppu.write_register(0x2106, 0x0F); // blocks of one dot are no mosaic
     ppu.latch_line(1);
-    // An HDMA write moves it to 0x0040 before line 2.
+    // An HDMA write moves it to 0x0040 before line 2, and turns mosaic on
+    // for BG1 and BG4.
+    ppu.write_register(0x2106, 0x39);
     ppu.write_register(0x210D, 0x40);
     ppu.write_register(0x210D, 0x00);
     ppu.latch_line(2);
@@ -785,12 +1115,97 @@ fn line_registers_report_the_per_line_scroll_and_colour_math() {
     // The live register moving on afterwards rewrites nothing.
     ppu.write_register(0x210D, 0xFF);
     assert_eq!(ppu.line_registers(0).hofs[0], 0x0123);
+    assert_eq!((r0.mosaic, r1.mosaic), (0, 0x09));
     assert_eq!((r0.tm, r0.ts), (0x11, 0x02));
     assert!(r0.use_subscreen && r0.half && !r0.subtract);
     assert_eq!(r0.math_enable, 0x20, "backdrop bit only");
     assert_eq!(r0.fixed_color, 0x000B, "red 11, as BGR555");
     assert_eq!(r0.backdrop_color, 0x1234);
     assert_eq!(r0.brightness, 15);
+}
+
+/// A game that swaps the tile map, the characters or the tile size
+/// between two lines gets each line drawn from its own (W43-01).
+#[test]
+fn background_bases_are_latched_per_scanline() {
+    // Map 0 shows character 1 (colour 1); map $0400 shows character 2.
+    let mut p = ppu_full_line();
+    for i in 0..32 {
+        set_tilemap(&mut p, 0x0400, i, 2);
+    }
+    // Character 2 is colour 2 at base $1000 and colour 3 at base $2000.
+    for row in 0..8 {
+        p.vram[(0x1000 + 2 * 8 + row) * 2 + 1] = 0xFF;
+        p.vram[(0x2000 + 2 * 8 + row) * 2] = 0xFF;
+        p.vram[(0x2000 + 2 * 8 + row) * 2 + 1] = 0xFF;
+    }
+    p.latch_line(1);
+    p.write_register(0x2107, 0x04); // map $0400
+    p.latch_line(2);
+    p.write_register(0x210B, 0x02); // characters $2000
+    p.latch_line(3);
+    p.write_register(0x2107, 0x00); // back to the first map, live only
+    p.write_register(0x210B, 0x01);
+
+    let colours: Vec<u8> = (0..3)
+        .map(|y| p.render_scanline(y).pixels[100].palette_index)
+        .collect();
+    assert_eq!(colours, [1, 2, 3]);
+}
+
+/// `$2101` OBSEL changed between two lines selects each line's own sprite
+/// characters and sizes (W43-01).
+#[test]
+fn sprite_name_base_and_size_are_latched_per_scanline() {
+    let mut p = Ppu::new();
+    p.write_register(0x2100, 0x0F);
+    p.write_register(0x212C, 0x10); // OBJ on the main screen
+    p.oam.fill(0xE0); // every other sprite off screen
+    p.oam[..4].copy_from_slice(&[8, 0, 0, 0]); // x 8, y 0, character 0
+    p.oam[512..].fill(0);
+    // Characters 0 and 1 are colour 1 at name base 0; character 0 is
+    // colour 2 at name base 1.
+    for row in 0..8 {
+        p.vram[row * 2] = 0xFF;
+        p.vram[(16 + row) * 2] = 0xFF;
+        p.vram[(0x2000 + row) * 2 + 1] = 0xFF;
+    }
+    p.latch_line(1);
+    p.write_register(0x2101, 0x01); // name base 1 (word $2000)
+    p.latch_line(2);
+    p.write_register(0x2101, 0x60); // small sprites become 16x16
+    p.latch_line(3);
+    p.write_register(0x2101, 0x00);
+
+    let mut at = |y: u16, x: usize| p.render_scanline(y).pixels[x].palette_index;
+    assert_eq!([at(0, 8), at(0, 20)], [129, 0], "8 wide, name base 0");
+    assert_eq!(at(1, 8), 130, "name base 1");
+    assert_eq!([at(2, 8), at(2, 20)], [129, 129], "16 wide");
+}
+
+/// The second half of the sprite characters starts at the base plus the gap
+/// (ticket W43-05): Tommy Moe's Winter Extreme has both on the same address
+/// bit, `$2101` = `$69`, for the numbers at the top of a race.
+#[test]
+fn the_gap_between_sprite_characters_is_added_to_the_base() {
+    let mut p = Ppu::new();
+    let bases = |p: &mut Ppu, v: u8| {
+        p.write_register(0x2101, v);
+        [p.obj_char_base(false), p.obj_char_base(true)]
+    };
+    assert_eq!(bases(&mut p, 0x00), [0x0000, 0x1000]);
+    assert_eq!(bases(&mut p, 0x61), [0x2000, 0x3000]);
+    assert_eq!(bases(&mut p, 0x69), [0x2000, 0x4000]);
+    assert_eq!(bases(&mut p, 0x1B), [0x6000, 0xA000], "word $2000 again");
+
+    p.write_register(0x2101, 0x09);
+    p.write_register(0x2100, 0x0F);
+    p.write_register(0x212C, 0x10);
+    p.oam.fill(0xE0);
+    p.oam[..4].copy_from_slice(&[8, 0, 0, 1]); // character $100
+    p.oam[512..].fill(0);
+    p.vram[0x4000 * 2] = 0xFF;
+    assert_eq!(p.render_scanline(0).pixels[8].palette_index, 129);
 }
 
 #[test]
@@ -1179,7 +1594,7 @@ fn the_sub_screen_owns_the_left_half_dot_and_main_the_right() {
     plain.bg_mode = 0; // any non-hires mode: gives the 256-dot main screen
     let main = plain.render_scanline(0);
     let mut subs = hires_ppu(5);
-    let (sub, _fixed) = subs.render_sub_scanline(1);
+    let (sub, _fixed) = subs.render_sub_scanline(0);
 
     assert_eq!(hires.pixels.len(), main.pixels.len() * 2);
     for x in 0..main.pixels.len() {
@@ -1198,6 +1613,146 @@ fn the_sub_screen_owns_the_left_half_dot_and_main_the_right() {
             }
         }
     }
+}
+
+/// Mode 5 with the same 4bpp BG1 on both screens: row `r` of every tile is
+/// solid colour `r + 1`, so a dot says which row it was fetched from.
+fn mode5_row_ppu(setini: u8) -> Ppu {
+    let mut p = Ppu::new();
+    p.forced_blank = false;
+    p.write_register(0x2105, 5);
+    p.write_register(0x2107, 0x10); // map at word $1000, all tile 0
+    p.write_register(0x212C, 0x01);
+    p.write_register(0x212D, 0x01);
+    p.write_register(0x2133, setini);
+    for tile in 0..2 {
+        for row in 0..8usize {
+            let colour = row as u8 + 1;
+            for plane in 0..4usize {
+                let at = tile * 32 + (plane / 2) * 16 + row * 2 + plane % 2;
+                p.vram[at] = if colour & (1 << plane) != 0 { 0xFF } else { 0 };
+            }
+        }
+    }
+    p
+}
+
+/// Ticket W43-02: both half-dots of a hi-res line come from the same row.
+/// The sub screen's used to come from the row below.
+#[test]
+fn both_screens_of_a_hires_line_show_the_same_row() {
+    let mut p = mode5_row_ppu(0);
+    for y in 0..16u16 {
+        let line = p.render_scanline(y);
+        // Row y of the picture is line y + 1.
+        let want = ((y + 1) % 8) as u8 + 1;
+        assert!(
+            line.pixels.iter().all(|px| px.palette_index == want),
+            "row {y} must be tile row {} across",
+            want - 1
+        );
+    }
+}
+
+/// Ticket W43-02: with `$2133` bit 0 a mode 5 background has 448 lines and
+/// each field shows every other one (nesdev "PPU registers", SETINI).
+#[test]
+fn an_interlaced_hires_background_shows_every_other_row_per_field() {
+    let mut p = mode5_row_ppu(0x01);
+    for field in [false, true] {
+        p.field = field;
+        for y in 0..16u16 {
+            let want = ((2 * (y + 1) + u16::from(field)) % 8) as u8 + 1;
+            let line = p.render_scanline(y);
+            assert!(
+                line.pixels.iter().all(|px| px.palette_index == want),
+                "row {y}, field {field}"
+            );
+            assert_eq!(
+                p.line_hires(y),
+                Some(crate::ppu::HiresLine {
+                    field: Some(u8::from(field))
+                })
+            );
+        }
+    }
+    // An ordinary mode keeps its rows whatever the interlace bit says.
+    p.write_register(0x2105, 1);
+    assert!(p.line_hires(0).is_none());
+    assert_eq!(p.render_scanline(0).pixels[0].palette_index, 2);
+}
+
+/// Ticket W43-05: "mosaic is always counted in full-pixels; so a mosaic size
+/// of 1x1 [...] acts as 2x1 half-pixels in true h-hires mode (and as 2x2
+/// half-pixels in true hv-hires mode, reportedly?)" (fullsnes "Hires Notes").
+#[test]
+fn hires_mosaic_counts_whole_dots() {
+    let mut p = mode5_row_ppu(0x01);
+    // Every column of the tile its own colour: half-dot `x` is `x % 8 + 1`.
+    for row in 0..16usize {
+        for plane in 0..4usize {
+            let bits = (0..8u8).fold(0, |b, x| (b << 1) | ((x + 1) >> plane & 1));
+            p.vram[(row / 8) * 32 + (plane / 2) * 16 + (row % 8) * 2 + plane % 2] = bits;
+        }
+    }
+    let halves = |p: &mut Ppu| -> Vec<u8> {
+        let line = p.render_scanline(0);
+        line.pixels[..8].iter().map(|px| px.palette_index).collect()
+    };
+    assert_eq!(halves(&mut p), [1, 2, 3, 4, 5, 6, 7, 8]);
+    p.write_register(0x2106, 0x01); // size 1x1, BG1
+    assert_eq!(halves(&mut p), [1, 1, 3, 3, 5, 5, 7, 7]);
+    p.write_register(0x2106, 0x11); // size 2x2, BG1
+    assert_eq!(halves(&mut p), [1, 1, 1, 1, 5, 5, 5, 5]);
+
+    // Both fields show the first one's row.
+    let mut p = mode5_row_ppu(0x01);
+    p.write_register(0x2106, 0x01);
+    let first = p.render_scanline(0).pixels[0].palette_index;
+    p.field = true;
+    assert_eq!(p.render_scanline(0).pixels[0].palette_index, first);
+}
+
+/// Ticket W43-02: a sprite at Y 0 starts on the picture's first row, because
+/// line V=YLOC collects the sprites of the line after it (fullsnes, OBJ
+/// overflow timing).
+#[test]
+fn a_sprite_starts_on_the_picture_row_its_y_names() {
+    let mut p = ppu_with_one_sprite_at(40);
+    for (top, rows) in [(0u8, 0..8u16), (100, 100..108)] {
+        p.oam[1] = top;
+        for y in 0..224 {
+            let shown = !sprite_dots(&p.render_scanline(y)).is_empty();
+            assert_eq!(shown, rows.contains(&y), "sprite at Y {top}, row {y}");
+        }
+    }
+}
+
+/// Ticket W43-02: `$2133` bits 0 and 1 together halve a sprite's height on
+/// screen, each field showing every other row of it (fullsnes "2133h").
+#[test]
+fn interlaced_sprites_are_half_as_tall_and_alternate_rows() {
+    let mut p = ppu_with_one_sprite_at(40);
+    // Row r of the character in colour 1 when r is even, 2 when it is odd.
+    for row in 0..8usize {
+        let at = (16 + row) * 2;
+        p.vram[at] = if row % 2 == 0 { 0xFF } else { 0 };
+        p.vram[at + 1] = if row % 2 == 0 { 0 } else { 0xFF };
+    }
+    p.write_register(0x2133, 0x03);
+    for field in [false, true] {
+        p.field = field;
+        for y in 0..8u16 {
+            let line = p.render_scanline(y);
+            let dots = sprite_dots(&line);
+            assert_eq!(dots.is_empty(), y >= 4, "row {y}");
+            for x in dots {
+                assert_eq!(line.pixels[x].palette_index & 0x0F, 1 + u8::from(field));
+            }
+        }
+    }
+    p.write_register(0x2133, 0x02); // without interlace the bit does nothing
+    assert!(!sprite_dots(&p.render_scanline(7)).is_empty());
 }
 
 /// The main screen's pixels are not altered by being interleaved —
@@ -1473,6 +2028,84 @@ fn a_mid_line_register_write_takes_effect_at_its_dot() {
     );
 }
 
+/// Ticket W43-05: tiles are fetched a slot of eight dots at a time, two slots
+/// ahead, so a new tile map base shows from a later column than a new scroll
+/// does, and one written just before the picture leaves its first tiles alone
+/// (measured against the reference, docs/TESTING.md).
+#[test]
+fn a_new_tile_map_base_shows_from_the_next_tile_fetched() {
+    for (at, scroll, from) in [
+        (-20, 0, 0),
+        (-19, 0, 8),
+        (-4, 0, 16),
+        (-3, 0, 24),
+        (100, 0, 120),
+        (101, 0, 128),
+        (101, 3, 125),
+        (229, 0, 256),
+    ] {
+        let mut p = ppu_full_line();
+        p.bgs[0].hofs = scroll;
+        p.latch_line(1);
+        p.write_register_at(0x2107, 0x08, Some((1, at))); // an empty map
+        let line = p.render_scanline(0);
+        let shown = line.pixels.iter().take_while(|px| px.palette_index != 0);
+        assert_eq!(shown.count(), from, "written at {at}, scrolled by {scroll}");
+    }
+}
+
+/// Ticket W43-05: what the frame has one of per line, brightness and the
+/// fixed colour, is sent with the column it changed at; a write left of the
+/// picture is in force from its first column. The registers are the live ones
+/// again afterwards.
+#[test]
+fn brightness_and_fixed_colour_change_at_their_column() {
+    use rf_core_api::LineColorChange;
+    let mut p = ppu_full_line();
+    p.write_register(0x2100, 0x0F);
+    p.latch_line(1);
+    assert!(p.line_color_changes(0, 256).is_empty());
+    p.write_register_at(0x2100, 0x0C, Some((1, -5)));
+    p.write_register_at(0x2100, 0x05, Some((1, 40)));
+    p.write_register_at(0x2132, 0x3F, Some((1, 90))); // red 31
+    p.write_register_at(0x2100, 0x8F, Some((1, 200))); // screen off
+    assert_eq!(p.line_palette(0).1, 0x0F, "before the first of them");
+    for (width, margin) in [(256, 0), (320, 32)] {
+        let change = |x, brightness, fixed_color| LineColorChange {
+            x,
+            brightness,
+            fixed_color,
+        };
+        assert_eq!(
+            p.line_color_changes(0, width),
+            [
+                change(0, 12, 0),
+                change(margin + 40, 5, 0),
+                change(margin + 90, 5, 0x1F),
+                change(margin + 200, 0, 0x1F),
+            ]
+        );
+    }
+    assert!(p.forced_blank);
+    assert!(p.line_color_changes(1, 256).is_empty(), "the next line");
+}
+
+/// Ticket W43-05: colour math switched on while a line is drawn blends from
+/// that column on.
+#[test]
+fn colour_math_starts_at_the_column_it_is_switched_on() {
+    use rf_core_api::ColorMathOp;
+    let mut p = ppu_full_line();
+    p.latch_line(1);
+    assert!(!p.line_color_math_active(0));
+    p.write_register_at(0x2131, 0x01, Some((1, 100))); // add, on BG1
+    assert!(p.line_color_math_active(0));
+    let (sub, _) = p.render_sub_scanline(0);
+    let blended: Vec<_> = sub.iter().map(|s| s.op != ColorMathOp::None).collect();
+    assert_eq!(blended.iter().position(|&on| on), Some(100));
+    assert!(blended[100..].iter().all(|&on| on));
+}
+
 /// **Attribution, asserted directly.** A write is recorded against the
 /// line the beam was on, and only that line.
 ///
@@ -1494,7 +2127,7 @@ fn a_write_is_recorded_against_the_line_the_beam_was_on() {
     );
     assert_eq!(
         p.line_writes_for_test(50),
-        vec![(128u16, 0x212Cu16, 0x00u8)],
+        vec![(128i16, 0x212Cu16, 0x00u8)],
         "the write belongs to line 50, at dot 128"
     );
 }
@@ -1862,7 +2495,10 @@ fn widescreen_lines_keep_colour_math_at_their_own_width() {
             && wide[328..].iter().any(|s| s.op == ColorMathOp::Add),
         "colour math reaches the widened margins"
     );
-    assert!(!p.line_hires(0), "a widescreen line is not a hires line");
+    assert!(
+        p.line_hires(0).is_none(),
+        "a widescreen line is not a hires line"
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -2128,4 +2764,44 @@ fn line_facts_report_the_hazards_of_each_latched_line() {
     // Interlace is a property of the live SETINI.
     p.write_register(0x2133, 0x01);
     assert_eq!(p.line_facts(0).hazards & hz::INTERLACE, hz::INTERLACE);
+}
+
+/// fullsnes "2104h/2138h": below `$200` a word lands when its odd byte is
+/// written; from `$200` up every byte lands at once; `$220`-`$3FF` mirror
+/// the 32-byte high table.
+#[test]
+fn oam_writes_and_reads_step_one_byte_address_through_both_tables() {
+    let mut p = Ppu::new();
+    p.write_register(0x2102, 0xFE); // word $FE, byte $1FC
+    for v in 1..=8u8 {
+        p.write_register(0x2104, v);
+    }
+    assert_eq!(p.oam[0x1FC..0x204], [1, 2, 3, 4, 5, 6, 7, 8]);
+
+    p.write_register(0x2102, 0xFE);
+    let back: Vec<u8> = (0..8).map(|_| p.read_oam()).collect();
+    assert_eq!(back, [1, 2, 3, 4, 5, 6, 7, 8]);
+
+    // Word $104 is byte $208, not byte $204.
+    p.write_register(0x2102, 0x04);
+    p.write_register(0x2103, 0x01);
+    p.write_register(0x2104, 0x99);
+    assert_eq!((p.oam[0x204], p.oam[0x208]), (0, 0x99));
+
+    // Word $110 is byte $220, the first mirror.
+    p.write_register(0x2102, 0x10);
+    p.write_register(0x2104, 0x77);
+    assert_eq!(p.oam[0x200], 0x77);
+}
+
+/// Setting the address drops a half-written word: fullsnes, "so next
+/// access will be an even address".
+#[test]
+fn setting_the_oam_address_starts_a_new_word() {
+    let mut p = Ppu::new();
+    p.write_register(0x2104, 0xAA);
+    p.write_register(0x2102, 0x01);
+    p.write_register(0x2104, 0x11);
+    p.write_register(0x2104, 0x22);
+    assert_eq!(p.oam[..4], [0, 0, 0x11, 0x22]);
 }

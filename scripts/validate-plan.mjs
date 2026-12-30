@@ -13,9 +13,10 @@ const CRATES = [
   'rf-core-api', 'rf-nes', 'rf-snes', 'rf-cart', 'rf-renderer', 'rf-audio',
   'rf-input', 'rf-state', 'rf-cache', 'rf-rebuild', 'rf-enhance', 'rf-profiles',
   'rf-plugin-sdk', 'rf-cheats', 'rf-achievements', 'rf-ai', 'rf-debugger', 'rf-harness', 'retroforge',
-  'infra', 'tools', 'profiles', 'fixtures',
+  'infra', 'tools', 'profiles', 'fixtures', 'docs',
 ];
-const STATUSES = ['todo', 'in_progress', 'done', 'blocked'];
+// 'parked': set aside on purpose, with the reason in its notes (W38-06b).
+const STATUSES = ['todo', 'in_progress', 'done', 'blocked', 'parked'];
 const POINTS = [1, 2, 3, 5, 8];
 const TICKET_KEYS = ['id', 'title', 'phase', 'crate', 'write_scope', 'depends_on', 'acceptance', 'points', 'status', 'stories'];
 const OPTIONAL_KEYS = ['notes', 'scaffold', 'hold'];
@@ -65,7 +66,9 @@ for (const t of T) {
     if (!byId.has(d)) err(`P7 ${t.id}: dangling dep ${d}`);
     if (d === t.id) err(`P7 ${t.id}: self-dependency`);
     const dw = Number(d.match(/^W(\d+)-/)?.[1]);
-    if (dw > t.phase) err(`P7 ${t.id}: forward-wave dep ${d}`);
+    // A dependency that is already done cannot hold a ticket up, whatever
+    // wave it was filed under (W38-10 waited on W41-00).
+    if (dw > t.phase && byId.get(d)?.status !== 'done') err(`P7 ${t.id}: forward-wave dep ${d}`);
   }
 }
 const color = new Map();

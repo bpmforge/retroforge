@@ -9399,6 +9399,9 @@ GO-gated variant had regressed them.
 
 ## W19-02 (Capcom Cx4: register window, DMA, CX4ROM math tables — commands undocumented)
 
+> Superseded 2026-12-29: the processor runs since W43-04, see that section at
+> the end of this file.
+
 **Detection** (`rf-cart`): chipset `$F3` (coprocessor nibble `$F`
 "custom", `hw=$3`) AND the extended header's `$FFBF` sub-type byte `=$10`
 together name the Cx4 (fullsnes "CX4 Cartridge Header": `"[FFD6]=F3h"`,
@@ -11209,6 +11212,8 @@ every other mover (any title that toggles `$2100` in hblank).
 
 ## W19-02 status check (2026-09-28) — Cx4: still blocked, acceptance not met
 
+> Superseded 2026-12-29 by W43-04.
+
 `crates/rf-snes/src/cx4.rs` (657 lines), bus wiring (`install_cx4`,
 `Target::Cx4Ram`/`Cx4Register`) and `rf-cart` `$F3` detection are in the tree
 and Mega Man X2/X3 render (census child exit 0). The ticket's own acceptance
@@ -11704,3 +11709,209 @@ the hard way, are in `docs/research/W37-00-movie-import.md` (W37-00b
 section): sample at the same raster point, give the runner a controller,
 and start every run from clean SRAM. Not a gate: it needs a third-party
 binary, commercial ROMs and movies, none of which are in the repo.
+
+## W43 (2026-12-29) — SNES pictures compared with a reference emulator
+
+804 US releases were played for 3,000 frames each here and in Mesen, run as
+a black box (D-018), with the same pad script, and compared at five points.
+What came out of it and is now in the unit tests:
+
+| Rule | Source | Tests (`rf_snes::tests`) |
+|---|---|---|
+| Each row is composed as the beam leaves it, from VRAM, OAM and CGRAM as they are then | black-box pictures of games that change tiles below the beam | `rows` |
+| Offset-per-tile: the first column never moves, bit 13/14 pick the background, bit 15 the direction in mode 4 | nesdev "Offset-per-tile" | `ppu` (offset tests) |
+| 32 sprites and 34 slivers a line, counted only for sprites that touch the screen; the last slivers go first | nesdev "Sprites" | `ppu` (sliver and range tests) |
+| `$213E` flags clear when a picture starts, not in forced blank | fullsnes "213Eh" | `rows::the_sprite_limit_flags_clear_when_a_picture_starts` |
+| The CX4 runs its cartridge's program | fullsnes "CX4 - Opcodes", the blanks measured | `cx4` |
+| Without a valid header the reset vector decides between LoROM and HiROM | first instruction of a cold start | `rf_cart` `fallback_prefers_the_vector_a_cold_start_can_run_from` |
+
+`Ppu::picture_memory()` is the VRAM, OAM and CGRAM the last whole picture
+ended with. HD Mode 7, the scene export and the diorama read it, because by
+the time a frame is handed over the game has usually loaded the next one.
+
+### The library check (W43-05)
+
+`crates/rf-harness/tests/snes_library_check.rs` is that comparison as a
+test you can run again: it plays every game of a folder here and in a
+reference emulator and lists the ones a person should look at. It is
+`#[ignore]`d, because it needs commercial ROMs and a third-party program.
+
+```
+RF_ROM_LIBRARY=~/Games/Roms/snes cargo test --release -p rf-harness \
+  --test snes_library_check -- --ignored --nocapture
+```
+
+It writes to `roms/library-check/` (gitignored): `look/NAME.png` has the
+reference above and ours below for each game over the limit, `results.tsv`
+all the scores. The reference's pictures are kept, so a second run only
+plays our side; the test fails if a game got worse than it was in the last
+`results.tsv`. `RF_CHECK_ONLY=text` picks games by name, `RF_CHECK_JOBS`
+sets how many run at once (4), `RF_REFERENCE_EMULATOR` the program.
+
+A game over the limit is not a fault yet. The reference fills RAM at random,
+so demos, dealt cards and starry skies differ from run to run; animations
+differ in phase.
+
+### Test programs (W43-05)
+
+The PeterLemon and undisbeliever programs were compared with the reference
+dot for dot. All 32 of the first are equal, StarWars and the 8bpp castle
+after allowing for a zoom and a scroll that start on another frame. Of the
+second, 23 of 29 are. The other six change `$2100` while a line is being
+drawn, or show what is in VRAM before anything was written there:
+
+| Program | Why it differs |
+|---|---|
+| `hdma-2100-glitch-2ch-0a`, `-2ch-81`, `hdma-21ff-2100-glitch` | a short wrong brightness between two writes to `$2100` in one hblank is not modelled |
+| `inidisp_brightness_delay`, `inidisp_enable_display_mid_frame` | 99.98% and 99.76% equal: single dots where the brightness changes, and the tiles of a line that begins in forced blank |
+| `inidisp_forgot_to_force_blank` | shows VRAM as it is at power-on: random there, zeros here |
+
+What they and the probe cartridges found (the probes write one register at
+another dot on every line, or poll a flag 1,024 times):
+
+| Rule | Source | Tests (`rf_snes::tests`) |
+|---|---|---|
+| Mosaic counts whole dots: 2 half-dots in hi-res, and 2 field lines when interlaced | fullsnes "Hires Notes"; sizes 1 to 16 compared | `ppu::hires_mosaic_counts_whole_dots` |
+| VRAM takes writes only in vblank and forced blank; the address steps all the same | nesdev "PPU registers"; a probe that writes the beam's position all frame long, 32,768 words | `dma::vram_takes_no_writes_while_the_picture_is_drawn` |
+| `$420C` counts from its own bus cycle | `hdmaen_latch_test`, both equal | `hdma::hdma_that_starts_inside_the_enabling_store_does_not_see_it` |
+| A read of `$4210` or `$4211` in the flag's first 4 clocks does not clear it | a probe that polls each 1,024 times, all equal in value and time | `timing::a_read_sees_the_time_inside_its_instruction`, `timing::a_timer_read_sees_the_flag_inside_its_instruction` |
+| The picture's first column is drawn at dot 22, and a write shows from the dot after the one in which it ends. `$2100`, `$210D`, `$2126`, `$212C`, `$2131` and `$2132` probes equal to the last dot | fullsnes "H/V Events"; probes | `timing::only_a_visible_line_in_active_display_has_a_mid_line_position`, `ppu::brightness_and_fixed_colour_change_at_their_column`, `ppu::colour_math_starts_at_the_column_it_is_switched_on` |
+| A new tile map or tile address shows from the tiles fetched next, two slots of 8 dots ahead | `$2107` probe, equal | `ppu::a_new_tile_map_base_shows_from_the_next_tile_fetched` |
+| An H/V timer set after its moment has passed waits for the next one, even inside one instruction; an enable in `$4200` counts 4 clocks later | two probes, 2,047 of 2,048 values equal | `regs::an_irq_that_was_due_before_the_timer_was_set_does_not_come` |
+| Dots 323 and 327 are six clocks long, except on the short line | fullsnes "Long/Short Dots"; the same probes | `timing::two_dots_of_a_line_are_longer` |
+| While the controllers are read, `$4218`-`$421F` hold the buttons that are in by then: emptied at the start, the first after 384 clocks, then one every 256, B first and from below | a probe that reads them at 124 moments, 1,021 of 1,024 equal in value, time and flags; Chester Cheetah: Too Cool to Fool reads that early | `timing::the_controller_read_shifts_its_buttons_in_one_by_one` |
+| The unused bits of `$4210`, `$4211` and `$4212` are open bus | nesdev "MMIO registers"; the same probe | `timing::unused_bits_of_the_flag_registers_are_open_bus` |
+| A DMA does not reach the registers on its A side, except `$4210`-`$421F` | fullsnes "Open Bus for DMA"; Krusty's Super Fun House copies 32 KiB across them | `dma::dma_does_not_reach_the_registers_on_its_a_side` |
+| HDMA has a direction too, so a channel nobody set up (`$43x0` = `$FF`) writes nothing to the B bus | fullsnes "43x0h"; Pocky & Rocky switches one on | `hdma::a_channel_nobody_set_up_does_not_write_the_brightness` |
+| The gap to sprite character `$100` is added to the base in `$2101` | fullsnes "2101h"; Tommy Moe's Winter Extreme | `ppu::the_gap_between_sprite_characters_is_added_to_the_base` |
+| A sound program that calls the boot ROM at `$FFC9` keeps its stack | fullsnes "Boot ROM Disassembly"; Bebe's Kids | `apu_ports::a_program_can_call_the_boot_rom_and_be_returned_to` |
+
+Not modelled: what a read of VRAM returns while the picture is drawn
+("invalid data"), and CGRAM and OAM writes at that time, which land at
+another address. A change of mode (`$2105`) inside a line is right to within
+the few tiles that are fetched under both modes.
+
+The RF-Scroller-S fixture reads the pad too early itself and loses it in two
+frames of five, equally in the reference, so a script that plays it must hold
+a button longer than on the NES fixture.
+
+A DMA that reads where nothing answers gets the last byte once and then
+`$FF`, as fullsnes has it. The reference repeats the last byte for ever.
+
+A dimmed picture is up to 21 levels of 255 brighter here than in the
+reference: brightness N is (N+1)/16 as fullsnes has it, the reference scales
+by N/15 and rounds down to 5 bits. The `$2100` probe that alternates 15 and 5
+is 58% equal as it stands and 100% with the reference's scale, so its columns
+are right; which scale the console has was not measured.
+
+### Games that stood still (W43-04)
+
+| Rule | Source | Tests (`rf_snes::tests`) |
+|---|---|---|
+| An HDMA channel switched on mid-frame goes on from `$43x8`-`$43xA`; it moves a unit on its first line only if a channel was on at the start of the frame; one that has ended waits for the next frame | fullsnes "Starting HDMA midframe"; ten cases on a test cartridge, all bytes equal | `hdma` (mid-frame tests) |
+| The S-DD1's banks start at 0, 1, 2, 3 | measured | `sdd1::tests::after_reset_nothing_decompresses_and_the_rom_lies_in_order` |
+| The S-DD1's stream goes on in the byte after the header (fullsnes' `[src+1]` is a slip) | the shifts in the same formula, and Street Fighter Alpha 2's pictures | `sdd1::tests::the_stream_goes_on_in_the_byte_after_the_header` |
+| ENDX is set once, when a block with the end flag begins, with or without a loop | fullsnes "7Ch - ENDX" | `dsp::the_end_flag_comes_once_for_every_loop`, `dsp::a_sample_without_a_loop_sets_the_end_flag_too` |
+| A new `SRCN` counts from the end of the block that is playing | fullsnes "BRR Samples" | `dsp::a_new_sample_number_counts_from_the_next_loop` |
+| Noise has no pitch, and ends with the sample beneath it | fullsnes "3Dh - NON" | `dsp::noise_ignores_the_pitch_and_ends_with_the_sample` |
+| Save RAM nobody has written holds `$FF`, not zeros, whose checksum is right | Big Sky Trooper | `mapping::new_save_ram_does_not_pass_for_a_save` |
+
+Two things to know when comparing with Mesen. It fills RAM with new random
+values at every start, so one run proves nothing: play a game several times
+and with Start a frame earlier and later before calling a difference a fault
+(Super Strike Eagle takes Start only every third frame). And it keeps
+battery files by file name between runs, so give a cartridge a new name to
+see its first start.
+
+### The clock (W43-03)
+
+Thirteen of the 804 games stood still or fell apart, most of them because a
+processor was early or late by a few cycles. The rules below were measured
+with test
+cartridges that sweep one event through every phase of a loop, run in both
+emulators, and then checked on games: both print the master cycle and address
+of every instruction from power-on, and the first difference shows the rule
+that is wrong. Battle Grand Prix now runs its first 340,000 instructions, and
+a DMA cartridge 123,000, at the reference's master cycle.
+
+| Rule | Source | Tests (`rf_snes::tests`) |
+|---|---|---|
+| An interrupt is taken if its flag was up 4 master cycles before the last cycle of the instruction, else one instruction later | swept: NMI 504 phases, V-IRQ 510, all equal | `system::nmi_dispatches_on_the_next_real_vblank_edge_once_enabled` |
+| Entry costs 62 master cycles in native mode, 54 in emulation mode, from slow memory | WDC datasheet, measured | `system::entering_an_interrupt_takes_the_documented_cycles` |
+| `WAI` wakes 12 or 18 after the cycle with the flag | swept, 398 of 400 equal | `system::wai_wakes_two_or_three_cycles_after_the_flag` |
+| `CLI`, `SEI`, `PLP`, `REP`, `SEP` count from the instruction after the next | swept, all equal | `system::cli_and_sei_count_from_the_next_instruction_on` |
+| `$4210`, `$4212`, `$2137` and the sound ports answer for the moment of the read | superfamicom.org wiki "Timing", measured | `timing::a_read_sees_the_time_inside_its_instruction`, `apu_ports::a_port_read_sees_what_was_written_during_its_own_instruction` |
+| DMA and HDMA pauses | superfamicom.org wiki "Timing" | `dma` (pause tests), `hdma::hdma_costs_master_cycles` |
+| WRAM refresh at 538 or 534 | same page | `timing::the_refresh_comes_at_538_and_534_in_turn` |
+| Controller read on a grid of 256 cycles | fullsnes "SNES Controllers" | `timing::the_controller_read_starts_on_its_own_256_cycle_grid` |
+| Frame lengths, short and long lines | fullsnes "H/V Events" | `timing::frames_have_the_documented_lengths` |
+| `$420D` is 0 after reset | fullsnes "420Dh" | `system::fast_rom_waits_for_the_game_to_switch_it_on` |
+| DMA registers hold `$FF` at power-on | fullsnes "SNES I/O Map" | `dma::the_channel_registers_read_ff_at_power_on` |
+| Sound chip at 1,025,280 Hz | measured on consoles, nesdev.nes.science/f12/t17644.xhtml | `apu_ports::the_sound_chip_runs_at_its_own_speed_in_both_regions` |
+| Boot ROM's start and polling loops | fullsnes "Boot ROM Disassembly" | `apu_ports` (boot ROM tests) |
+| Sound ports mirror up to `$217F` | fullsnes "SNES APU Ports" | `apu_ports::the_ports_mirror_up_to_217f` |
+| The SPC700's accesses fall on the cycles the vectors have them on; before W43-05, 105 opcodes had one somewhere else | SingleStepTests `spc700`, 247,000 cases | `spc700_vectors::spc700_accesses_land_on_their_cycles` |
+| A port read sees what the 65816 wrote up to the middle of its own cycle, not of its instruction; the WRAM refresh does not stop the sound chip | 31 test cartridges that read `$F4` in a loop while the 65816 writes, 139,264 bytes, 99.9% equal | `apu_ports::each_byte_of_a_word_sees_the_writes_up_to_its_own_cycle`, `apu_ports::a_port_write_lands_on_the_cycle_it_is_made_in` |
+| Save RAM also at `$F0-$FF` on LoROM | fullsnes "SNES Memory Map" | `mapping::save_ram_lands_where_each_map_puts_it_and_is_open_when_absent` |
+
+Known differences: the reference counts the bytes of a DMA modulo 256 when it
+rounds the pause, so transfers of more than 255 bytes end 2 to 4 master
+cycles apart; the wiki's rule is kept. An H/V IRQ with HTIME=0 comes 4 cycles
+earlier here (fullsnes' H=2.5).
+
+When the sound chip writes a word to its ports (`MOVW $F4,YA`), the 65816 sees
+the low byte one sound-chip cycle late: 3% of the reads in a loop that does
+nothing else.
+
+An older save state's debt to the sound chip is read in the new unit, which
+costs it at most a dozen cycles once.
+
+### What the enhancements saw of it (W43-04, W43-05)
+
+The `#[ignore]`d tests that play real games with an enhancement on were run
+on this branch and on 0.10.0, and the pictures they save were compared.
+Four rules came out of it:
+
+| Rule | Tests |
+|---|---|
+| A background line drawn in mosaic blocks (`$2106`) keeps its place on the level map and is never written into it. The map's own check looks at every fourth dot and row, which blocks of 2 and 4 pass | `rf_enhance::canvas::tests::a_mosaic_row_is_placed_but_never_remembered`, `w33_09_scenes_smw` |
+| A machine that has only been reset has run nothing, though its clock already stands at 186: the coverage recorder notes the reset entry | `coverage::arming_the_recorder_after_a_reset_notes_the_reset_entry`, `w36_09_naming_smw` |
+| HD Mode 7 rounds its products as the console does only at the console's own density. Finer rows all follow the exact transform: rounding only the ones that are console lines gave the track in F-Zero a fringe | `finer_rows_follow_one_exact_slope` |
+| A frame step sends the rows of its own picture and no others. A DMA can run from vblank into the next picture (43% of Star Fox's frames); the rows it passes there wait for the next step. Sent early they replaced the top of the picture, and the app, which takes the last row sent as the height, cut it to those few | `hdma::a_frame_step_sends_its_own_rows_only` |
+
+### What is still open (W43-03, W43-04)
+
+The library check covers the first 50 seconds of each game with only Start
+pressed, pictures only. Later levels and sound were not compared, and a fault
+too small for its limit would not be listed.
+
+- Top Gear 3000 needs the DSP-4, which is not emulated; the game is refused.
+- Writes to CGRAM and OAM while the picture is drawn, and VRAM reads then,
+  behave as in blanking. None of the listed games was traced to it.
+- `spc_mem_access_times`, `spc_smp` and `spc_dsp6` still report a failure.
+- Brightness follows fullsnes, which the reference does not (see above).
+- **Two ignored tests that passed on 0.10.0 fail now**:
+  `w35_05_mode_gate::rank_sm` and `sm_gate_is_shut_in_the_door`. Over their
+  recorded session the scout finder ranks `$0085 = $84` first for Super
+  Metroid, where it ranked `$0998 = 8`. Play is the same to the byte. What
+  changed is the intro: "1994" stands on black, as in the reference, where
+  the laboratory used to show through 155 frames early, and the scores leaned
+  on that extra scene. The settings the app's search writes are the same as
+  before, start gate included (`w35_02_super_metroid::sm_acceptance`).
+  Tried without success: handing frames with no background to the finder as
+  "no scene" (Super Mario World then loses its gate), and keeping 8 or 12
+  scenes apart instead of 6 (W43-08).
+- `w38_06_sm_lockstep` finds its recipe out of date: 62 rows without a match,
+  55 on 0.10.0. On the new timing the same pad script reaches 1,365 functions
+  instead of 1,400. The plain image runs its 27,182 frames without a
+  divergence on both. `w38_06_recipe` passes, but finds 13 data regions
+  instead of 374: it takes the word with the most different values for the
+  room number, and that is now an animation's counter (`$1A84`) and not
+  `$07BB`.
+
+Not faults, though the check may list them: Super Mario Kart and Michael
+Andretti's Indy Car Challenge stand still in the reference (it has no DSP-1
+program), and Rendering Ranger R2 goes black there. Toy Story takes Start one
+screen earlier or later, because the check changes the pad at another moment
+of the frame than the reference; with the pad changed at the same moment both
+run the same instructions.

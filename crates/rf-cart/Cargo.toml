@@ -21,4 +21,4 @@ crc32fast = "1.5"
 # that already depend on it (`retroforge`, `rf-harness`) so the workspace
 # resolves one copy; `deflate` only, matching their untrusted-archive
 # posture. Dev-only: nothing in the shipped crate reads an archive.
-zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }

@@ -118,6 +118,21 @@ pub trait CoreSink {
         self.video_scanline(y, pixels);
     }
 
+    /// A HI-RES scanline (ticket W43-02): `pixels` holds two half-dots for
+    /// each dot of the console's picture, the sub screen's on the left and
+    /// the main screen's on the right ([`crate::video::hires_main_dots`]).
+    /// `field` is `Some(0)` or `Some(1)` when the background also has twice
+    /// the lines and this frame shows the even or the odd ones.
+    ///
+    /// The default treats it as a plain [`Self::video_scanline`]. A sink
+    /// that keeps a frame at the console's own width overrides it, because
+    /// the first half of these pixels is only the left half of the picture.
+    /// A sink that WRAPS another must forward it explicitly.
+    fn video_scanline_hires(&mut self, y: u16, pixels: &[PpuPixel], field: Option<u8>) {
+        let _ = field;
+        self.video_scanline(y, pixels);
+    }
+
     /// One scanline's worth of overlay-only pixels (ticket W3-05a; see
     /// [`crate::video::OverlayPixel`]'s doc) — sprites the hardware
     /// per-scanline limit dropped, for a consumer that opted into drawing
@@ -189,6 +204,30 @@ pub trait CoreSink {
     /// its fixed palette, and every existing implementor compiles
     /// unchanged. A sink that WRAPS another must forward it explicitly.
     fn palette_scanline(&mut self, _y: u16, _palette: &[u16], _brightness: u8) {}
+
+    /// The dots of scanline `y` that name their colour directly instead of
+    /// an entry of the line's palette, sent before that line's
+    /// [`Self::video_scanline`] and only for a line that has any (ticket
+    /// W43-04).
+    ///
+    /// The SNES can read a 256-colour background's 8-bit pixel as
+    /// `BBGGGRRR` (fullsnes "Direct Color Mode"). That colour need not be
+    /// in CGRAM, so like [`Self::sub_scanline`]'s fixed colour it travels
+    /// as a BGR555 word beside the indexed pixels. `colors` is as long as
+    /// the line; `None` means the dot uses its palette index as usual.
+    ///
+    /// Defaulted to a no-op. A sink that WRAPS another must forward it
+    /// explicitly.
+    fn direct_color_scanline(&mut self, _y: u16, _colors: &[Option<u16>]) {}
+
+    /// The changes of scanline `y`'s brightness and fixed colour while it was
+    /// drawn, from left to right, sent before that line's
+    /// [`Self::video_scanline`] and only for a line that has any (ticket
+    /// W43-05). Games dim part of a line this way.
+    ///
+    /// Defaulted to a no-op. A sink that WRAPS another must forward it
+    /// explicitly.
+    fn color_changes(&mut self, _y: u16, _changes: &[crate::video::LineColorChange]) {}
 
     /// A block of interleaved audio samples produced since the last call.
     fn audio(&mut self, samples: &[i16]);

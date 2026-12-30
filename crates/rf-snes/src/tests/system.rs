@@ -96,10 +96,15 @@ fn stepping_accumulates_master_cycles_by_region() {
     rom[0x7FFD] = 0x80;
 
     let mut system = SnesSystem::load(&rom).expect("loads");
-    assert_eq!(system.master_cycles, 0, "reset starts the clock at zero");
+    assert_eq!(
+        system.master_cycles,
+        crate::timing::RESET_CYCLES,
+        "the first instruction comes a while after power-on"
+    );
     system.step().expect("implemented");
     assert_eq!(
-        system.master_cycles, 16,
+        system.master_cycles,
+        crate::timing::RESET_CYCLES + 16,
         "two SlowROM fetches at 8 master cycles each"
     );
     assert_eq!(system.cpu.a & 0xFF, 0x42);
@@ -201,15 +206,15 @@ fn unmapped_reads_return_open_bus() {
     );
 }
 
-/// FastROM comes from the header and reaches the cost model.
+/// The header only says that the ROM chips are fast enough: `$420D` bit 0
+/// is "0 on reset" (fullsnes "420Dh - MEMSEL"), and a game that never sets
+/// it runs at 2.68 MHz whatever its header says.
 #[test]
-fn fastrom_from_the_header_changes_the_access_cost() {
-    let slow = SnesSystem::load(&lorom_image(0x20, 0x00)).expect("loads");
-    let fast = SnesSystem::load(&lorom_image(0x30, 0x00)).expect("loads");
-    assert!(!slow.bus.fast_rom);
-    assert!(fast.bus.fast_rom);
-    assert_eq!(slow.access_cost(0x80_8000), 8);
-    assert_eq!(fast.access_cost(0x80_8000), 6);
+fn fast_rom_waits_for_the_game_to_switch_it_on() {
+    let mut system = SnesSystem::load(&lorom_image(0x30, 0x00)).expect("loads");
+    assert_eq!(system.access_cost(0x80_8000), 8);
+    system.bus.write(0x00_420D, 1);
+    assert_eq!(system.access_cost(0x80_8000), 6);
 }
 
 /// FR-CORE-035 names "SA-1, Super FX, DSP-1, …" — so test the family,
@@ -1258,7 +1263,8 @@ fn the_snes_cpu_takes_an_irq_raised_by_the_sa1_through_the_port_vector() {
     system.bus.write(0x00_220F, 0x90); // SIV: port IRQ vector $9000
     system.bus.write(0x00_2209, 0x40 | 0x80); // SCNT: select port vector, raise IRQ
 
-    system.step().expect("CLI"); // clears the I flag
+    system.step().expect("CLI"); // clears the I flag, too late for itself
+    system.step().expect("the NOP after it");
     system
         .step()
         .expect("IRQ delivered and its handler's first NOP run");
@@ -1445,7 +1451,7 @@ fn a_mid_frame_write_on_a_late_visible_line_survives_into_that_frames_own_compos
 
     // Run this same frame to completion and into the next one, so
     // `render_frame` composes the frame the write landed in — the exact
-    // call shape `SnesCore::step(Step::Frame)`'s `emit_frame` also uses.
+    // call shape `SnesCore::step(Step::Frame)` also uses.
     let frame = system.render_frame(2_000_000).expect("BRA is implemented");
 
     // Re-derive from the SAME picture `render_frame` returned, not a
@@ -1674,72 +1680,154 @@ fn nmi_dispatches_on_the_next_real_vblank_edge_once_enabled() {
         "enabling NMI while the flag is 0 must not dispatch by itself"
     );
 
-    // A genuine flag rise (the vblank edge) with NMI already enabled
-    // must still dispatch -- this is the ordinary, pre-W14-47,
-    // hundreds-of-titles-verified path, unaffected by any of the above.
-    // Driven through `Timing::advance` itself (one master cycle short of
-    // the vblank line), not by poking `nmi_flag` directly, so
-    // `events.vblank_started` -- what `SnesSystem::step` actually keys
-    // its dispatch on -- is set the same way a real vblank sets it.
-    system.bus.timing.line = system.bus.timing.vblank_start - 1;
-    system.bus.timing.line_cycles = crate::timing::MASTER_PER_LINE - 1;
-    system.step().expect("NOP is implemented");
-    assert!(
-        system.bus.timing.nmi_flag,
-        "the flag is readable the instant the edge lands"
-    );
-    assert_ne!(
-        system.cpu.pc, 0x8050,
-        "W14-38: the dispatch waits out the next opcode (fullsnes: `around \
-         after the next opcode`), so a `LDA $4210 / BPL` loop can read the flag"
-    );
-    system.step().expect("NOP is implemented");
-    assert_eq!(
-        system.cpu.pc, 0x8050,
-        "a real flag edge while NMI is enabled must still dispatch, one opcode later"
-    );
+    // A genuine flag rise (the vblank edge) with NMI already enabled must
+    // dispatch. Driven through `Timing::advance` itself, not by poking
+    // `nmi_flag`, so the edge is made the same way a real vblank makes it.
+    //
+    // The flag has to be up `INTERRUPT_SETUP` cycles before the last cycle
+    // of an instruction to be taken at its end; else it is taken after the
+    // next one (docs/TESTING.md, W43). A `NOP` from slow memory is 14 master
+    // cycles, the last 6 of them internal.
+    for into_the_nop in 1..=14 {
+        let mut system = SnesSystem::load(&rom).expect("loads");
+        system.bus.write(0x4200, 0x80);
+        park_before_the_nmi_flag(&mut system, into_the_nop);
+        system.step().expect("NOP is implemented");
+        assert!(system.bus.timing.nmi_flag, "readable as soon as it rises");
+        let in_time = into_the_nop <= 8 - crate::timing::INTERRUPT_SETUP;
+        assert_eq!(system.cpu.pc == 0x8050, in_time, "at {into_the_nop}");
+        if !in_time {
+            system.step().expect("NOP is implemented");
+            assert_eq!(system.cpu.pc, 0x8050, "one opcode later");
+        }
+    }
 }
 
-/// W14-38: the reason for the one-opcode delay, end to end. A wait loop
-/// `LDA $4210 / BPL` (Lagoon, Phalanx, Goal!, Zool) runs with NMI enabled
-/// while its handler also reads `$4210`; when the NMI took effect at the
-/// end of the very instruction that raised the flag, the flag was always
-/// consumed by the handler before the loop's next read and the loop never
-/// left. With the delay the LDA that follows the edge reads bit 7 set.
+/// Put the beam `clocks` master cycles before `$4210` bit 7 rises.
+fn park_before_the_nmi_flag(system: &mut SnesSystem, clocks: u64) {
+    system.bus.timing.line = system.bus.timing.vblank_start - 1;
+    system.bus.timing.line_cycles =
+        crate::timing::MASTER_PER_LINE + crate::timing::NMI_FLAG_AT - clocks;
+    if clocks <= crate::timing::NMI_FLAG_AT {
+        system.bus.timing.line += 1;
+        system.bus.timing.line_cycles -= crate::timing::MASTER_PER_LINE;
+    }
+}
+
+/// WDC W65C816S datasheet, table 5-7: a hardware interrupt is a discarded
+/// fetch, an internal cycle, three or four pushes and two vector bytes; all
+/// but one of them are accesses to slow memory here.
 #[test]
-fn a_4210_wait_loop_sees_the_vblank_flag_before_the_nmi_handler_eats_it() {
+fn entering_an_interrupt_takes_the_documented_cycles() {
+    for (emulation, entry) in [(true, 8 + 6 + 5 * 8), (false, 8 + 6 + 6 * 8)] {
+        let mut rom = lorom_image(0x20, 0x00);
+        rom[..2].copy_from_slice(&[0xA9, 0x42]); // LDA #$42
+        rom[0x7FFA] = 0x50;
+        rom[0x7FFB] = 0x80;
+        rom[0x7FEA] = 0x50;
+        rom[0x7FEB] = 0x80;
+        rom[0x7FFD] = 0x80;
+        rom[0x7FFC] = 0x00;
+        let mut system = SnesSystem::load(&rom).expect("loads");
+        system.cpu.set_emulation(emulation);
+        system.bus.write(0x4200, 0x80);
+        park_before_the_nmi_flag(&mut system, 1);
+        let before = system.master_cycles;
+        system.step().expect("implemented");
+        assert_eq!(system.cpu.pc, 0x8050);
+        assert_eq!(system.master_cycles - before, 16 + entry);
+    }
+}
+
+/// `WAI` goes on two cycles after the first one that finds an interrupt
+/// flag, which it does when the flag was up 4 master cycles before that
+/// cycle's end (docs/TESTING.md, W43).
+#[test]
+fn wai_wakes_two_or_three_cycles_after_the_flag() {
     let mut rom = lorom_image(0x20, 0x00);
-    // $8000: LDA $4210 ; BPL $8000 ; STP-ish marker: LDX #$55
-    rom[0x0000..0x0005].copy_from_slice(&[0xAD, 0x10, 0x42, 0x10, 0xFB]);
-    rom[0x0005..0x0007].copy_from_slice(&[0xA2, 0x55]);
-    // NMI handler at $8050: LDA $4210 (the usual acknowledge) ; RTI
-    rom[0x0050..0x0054].copy_from_slice(&[0xAD, 0x10, 0x42, 0x40]);
+    rom[0] = 0xCB; // WAI
     rom[0x7FFA] = 0x50;
     rom[0x7FFB] = 0x80;
     rom[0x7FFC] = 0x00;
     rom[0x7FFD] = 0x80;
-    let mut system = SnesSystem::load(&rom).expect("loads");
-    system.bus.write(0x4200, 0x80);
-    // Run the first LDA, then park the raster one master cycle before
-    // vblank: the edge lands at the end of the BPL, so the instruction
-    // after it is the LDA. (Were the edge to land on the LDA, the handler
-    // would eat the flag before the BPL -- the loop then catches the NEXT
-    // frame, as on hardware; this test pins the catching phase.)
-    system.step().expect("implemented");
-    system.bus.timing.line = system.bus.timing.vblank_start - 1;
-    system.bus.timing.line_cycles = crate::timing::MASTER_PER_LINE - 1;
-    let mut left_loop = false;
-    for _ in 0..8 {
-        system.step().expect("implemented");
-        if system.cpu.pc == 0x8005 {
-            left_loop = true;
-            break;
-        }
+    for clocks in 1..=6 {
+        let mut system = SnesSystem::load(&rom).expect("loads");
+        system.bus.write(0x4200, 0x80);
+        system.step().expect("WAI");
+        park_before_the_nmi_flag(&mut system, clocks);
+        let before = system.master_cycles;
+        system.step().expect("still waiting");
+        assert_eq!(system.cpu.pc, 0x8050);
+        let wake = if clocks <= 2 { 12 } else { 18 };
+        let entry = 8 + 6 + 5 * 8;
+        assert_eq!(system.master_cycles - before, 6 + wake + entry);
     }
-    assert!(
-        left_loop,
-        "the wait loop must leave when the flag rises with NMI enabled (pc={:#06x})",
-        system.cpu.pc
+}
+
+/// `CLI` and `SEI` change the I flag after the CPU has looked at it, so one
+/// more instruction runs under the old one (docs/TESTING.md, W43).
+#[test]
+fn cli_and_sei_count_from_the_next_instruction_on() {
+    let mut rom = lorom_image(0x20, 0x00);
+    rom[..3].copy_from_slice(&[0x58, 0xEA, 0x78]); // CLI : NOP : SEI
+    rom[0x7FFE] = 0x50; // IRQ, emulation mode
+    rom[0x7FFF] = 0x80;
+    rom[0x7FFC] = 0x00;
+    rom[0x7FFD] = 0x80;
+    let mut system = SnesSystem::load(&rom).expect("loads");
+    system.bus.irq.fired = true;
+    system.step().expect("CLI");
+    assert_eq!(system.cpu.pc, 0x8001, "still masked for the CPU");
+    system.step().expect("NOP");
+    assert_eq!(system.cpu.pc, 0x8050);
+
+    system.cpu.pc = 0x8002;
+    system.cpu.set_flag(crate::cpu::flags::I, false);
+    system.step().expect("SEI");
+    assert_eq!(system.cpu.pc, 0x8050, "still open for the CPU");
+}
+
+/// W14-38, W43-03: a wait loop `LDA $4210 / BPL` (Lagoon, Phalanx, Goal!,
+/// Zool) runs with NMI enabled while its handler also reads `$4210`. It
+/// leaves when the flag rises before the `LDA` reads it and too late for the
+/// NMI to come first: a read sees the flag at the master cycle it samples,
+/// and the NMI waits for the end of the instruction.
+#[test]
+fn a_4210_wait_loop_sees_the_vblank_flag_before_the_nmi_handler_eats_it() {
+    let mut rom = lorom_image(0x20, 0x00);
+    // $8000: LDA $4210 ; BPL $8000 ; LDX #$55 to mark the way out
+    rom[0x0000..0x0005].copy_from_slice(&[0xAD, 0x10, 0x42, 0x10, 0xFB]);
+    rom[0x0005..0x0007].copy_from_slice(&[0xA2, 0x55]);
+    // NMI handler at $8050: BIT $4210 (the usual acknowledge) ; RTI
+    rom[0x0050..0x0054].copy_from_slice(&[0x2C, 0x10, 0x42, 0x40]);
+    rom[0x7FFA] = 0x50;
+    rom[0x7FFB] = 0x80;
+    rom[0x7FFC] = 0x00;
+    rom[0x7FFD] = 0x80;
+    // One lap: LDA abs is 8 + 8 + 8 + 6, BPL taken 8 + 8 + 6.
+    let (lda, bpl) = (30, 22);
+    // The read samples 4 cycles before the end of its access.
+    let sample = lda - 4;
+    let leaves: Vec<u64> = (1..=lda + bpl)
+        .filter(|&clocks| {
+            let mut system = SnesSystem::load(&rom).expect("loads");
+            system.bus.write(0x4200, 0x80);
+            park_before_the_nmi_flag(&mut system, clocks);
+            for _ in 0..8 {
+                system.step().expect("implemented");
+                if system.cpu.pc == 0x8005 {
+                    return true;
+                }
+            }
+            false
+        })
+        .collect();
+    // From the last cycles of the BPL on, whose end is too early for the
+    // NMI, up to the sample.
+    let held = lda + bpl - 6 - crate::timing::INTERRUPT_SETUP + 1;
+    assert_eq!(
+        leaves,
+        (1..=sample).chain(held..=lda + bpl).collect::<Vec<_>>()
     );
 }
 
@@ -1770,9 +1858,7 @@ fn disable_then_reenable_does_not_redispatch_while_the_flag_is_still_set() {
     // directly is not equivalent), then acknowledge nothing so the flag
     // stays set (the precondition fullsnes's sentence needs).
     system.bus.write(0x4200, 0x80);
-    system.bus.timing.line = system.bus.timing.vblank_start - 1;
-    system.bus.timing.line_cycles = crate::timing::MASTER_PER_LINE - 1;
-    system.step().expect("NOP is implemented");
+    park_before_the_nmi_flag(&mut system, 1);
     system.step().expect("NOP is implemented");
     assert_eq!(system.cpu.pc, 0x8050, "the ordinary flag-edge dispatch");
     system.cpu.pc = 0x8001;
@@ -1896,4 +1982,40 @@ fn st010_cart_ram_and_command_protocol_is_visible_through_the_bus() {
     // the RAM: nothing documented is reachable through it.
     system.bus.write(0x60_0000, 0xFF);
     assert_eq!(system.bus.read(0x68_0000), 0x00);
+}
+
+/// fullsnes "2102h/2103h": the OAM address goes back to the value last
+/// written at the start of vblank, "but only if not in Forced Blank mode",
+/// and "when deactivating forced blank anytime during the first scanline
+/// of vblank".
+#[test]
+fn the_oam_address_reloads_at_vblank_unless_the_screen_is_off() {
+    let at_vblank = |blank: bool| {
+        let mut rom = lorom_image(0x20, 0x00);
+        rom[..2].copy_from_slice(&[0x80, 0xFE]); // BRA to itself
+        rom[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+        let mut s = SnesSystem::load(&rom).expect("loads");
+        s.bus.write(0x2100, if blank { 0x80 } else { 0x0F });
+        s.bus.write(0x2102, 0x10);
+        for v in 0..4 {
+            s.bus.write(0x2104, v);
+        }
+        assert_eq!(s.bus.ppu.oam_addr, 0x24);
+        s.bus.timing.line = s.bus.timing.vblank_start - 1;
+        s.bus.timing.line_cycles = crate::timing::MASTER_PER_LINE - 1;
+        s.step().expect("steps");
+        assert_eq!(s.bus.timing.line, s.bus.timing.vblank_start);
+        s
+    };
+    assert_eq!(at_vblank(false).bus.ppu.oam_addr, 0x20);
+
+    let mut off = at_vblank(true);
+    assert_eq!(off.bus.ppu.oam_addr, 0x24, "forced blank: no reload");
+    off.bus.write(0x2100, 0x0F);
+    assert_eq!(off.bus.ppu.oam_addr, 0x20, "screen on within the line");
+
+    let mut late = at_vblank(true);
+    late.bus.timing.line += 1;
+    late.bus.write(0x2100, 0x0F);
+    assert_eq!(late.bus.ppu.oam_addr, 0x24, "too late on the next line");
 }

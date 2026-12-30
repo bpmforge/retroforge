@@ -1,26 +1,13 @@
 //! `rf_core_api::EmulatorCore` for the SNES (ticket W11-11).
 //!
-//! ## The shape problem this file solves
+//! ## Rows go to the sink as the beam finishes them
 //!
-//! The two consoles produce a frame in opposite directions, and that —
-//! not the CPU, not the PPU — is why one shell could never drive both.
-//!
-//! `rf-nes` **pushes**: the PPU queues completed scanlines as the CPU
-//! runs, and `drain_video` hands them to a `CoreSink` mid-frame. That is
-//! what lets layer extraction, the compare view and the debugger watch a
-//! frame being built.
-//!
-//! `rf-snes` **pulls**: [`crate::SnesSystem::render_frame`] runs the CPU
-//! to a settled vblank and *then* asks the PPU for each visible line via
-//! `Ppu::render_scanline`. Composition on a settled frame is deliberate
-//! (ticket W7-06) — mid-frame register writes are the norm on this
-//! machine, and rendering as you go would compose half-written state.
-//!
-//! So this adapter runs the frame, then replays the settled picture into
-//! the sink line by line. The sink sees the same sequence it would from a
-//! pushing core; what it does not see is the *timing* of those lines,
-//! which for a settled-composition renderer does not exist to report.
-//! Recorded plainly because a future mid-frame-effects feature will care.
+//! Like `rf-nes`, this core pushes: after each instruction it composes the
+//! rows whose lines are done ([`SnesSystem::take_drawn_row`]) and sends
+//! them. Each row uses the registers latched for its line, and VRAM and OAM
+//! as they stand at that moment. Until W43-04 the whole picture was
+//! composed after the frame, from memories the game had already loaded for
+//! the next one.
 //!
 //! ## Visible lines are 224 **or 239**
 //!
@@ -140,7 +127,7 @@ pub struct SnesCore {
     /// Ticket W32-03: render the widened picture under the bsnes-hd
     /// widescreen convention (patched games that draw their own margins).
     /// Held here, like the overclocks, because a cartridge load or a state
-    /// restore rebuilds the PPU; `emit_frame` pushes it down every frame.
+    /// restore rebuilds the PPU; `emit_row` pushes it down with every row.
     wide_convention: bool,
     /// Ticket W30-01: the Super FX overclock, in percent of the
     /// cartridge's own clock. Held here rather than only on
@@ -644,6 +631,7 @@ impl SnesCore {
     /// it raised, delivered at this instruction boundary.
     fn step_system(&mut self, sink: &mut dyn CoreSink) -> Result<(), u8> {
         let result = self.system.step();
+        self.emit_drawn_rows(sink);
         if self.system.hooks_active() {
             self.deliver_function_events(sink);
         }
@@ -667,73 +655,100 @@ impl SnesCore {
         }
     }
 
-    /// Replay the settled frame into `sink`, line by line.
+    /// Send the rows the beam has finished since the last call to `sink`.
+    fn emit_drawn_rows(&mut self, sink: &mut dyn CoreSink) {
+        while let Some(y) = self.system.take_drawn_row() {
+            self.emit_row(y, sink);
+        }
+    }
+
+    /// Compose visible row `y` and send it to `sink`.
     ///
     /// Both the picture and the dropped-sprite overlay: `Scanline`
     /// carries `overlay` alongside `pixels`, and forwarding only the
     /// pixels would make the 32-per-line sprite suppression invisible to
     /// exactly the feature built to show it.
-    fn emit_frame(&mut self, sink: &mut dyn CoreSink) {
-        let visible = self.system.bus.ppu.setini.visible_lines();
+    fn emit_row(&mut self, y: u16, sink: &mut dyn CoreSink) {
         let (width, mask) = self.widescreen;
         self.system.bus.ppu.wide_convention = self.wide_convention;
-        // Ticket W33-01: asked once per frame; a sink that did not ask (every
-        // sink in Accuracy Mode) costs nothing here.
-        let want_lines = sink.wants_line_registers();
-        for y in 0..visible {
-            let line = if width > crate::ppu::WIDTH {
-                self.system.bus.ppu.render_scanline_masked(y, width, mask)
-            } else {
-                // The accuracy path, untouched. Not `render_scanline_masked`
-                // with a full mask — the point is that widescreen being off
-                // means this code is not reached at all (law 6).
-                self.system.bus.ppu.render_scanline(y)
-            };
-            // Ticket W7-20: the line's palette first, so a sink resolves
-            // this line's indices against the CGRAM the beam saw.
-            let (palette, brightness) = self.system.bus.ppu.line_palette(y);
-            sink.palette_scanline(y, &palette, brightness);
-            if want_lines {
-                sink.line_registers(y, &self.system.bus.ppu.line_registers(y));
-            }
-            // Ticket W7-21: the sub-screen, before the line it blends
-            // into, on lines whose colour math can act.
-            // Ticket W30-03 follow-up: a widescreen line carries its
-            // sub-screen at the same width (it is not hires, even when it
-            // is 512 dots long), or colour math silently drops on it.
-            let hires_line = self.system.bus.ppu.line_hires(y);
-            let wide_line = width > crate::ppu::WIDTH && !hires_line;
-            if hires_line
-                && line.pixels.len() == 2 * crate::ppu::WIDTH
-                && self.system.bus.ppu.line_color_math_active(y)
-            {
-                // A hires line carries its sub-screen as the even
-                // half-dots of `line`; math acts on both halves, so the
-                // sink gets one entry per half-dot.
-                let (sub, fixed_color) = self.system.bus.ppu.render_sub_scanline(y);
-                let halves = crate::ppu::Ppu::hires_sub_pixels(&line.pixels, &sub);
-                sink.sub_scanline(y, &halves, fixed_color);
-            } else if (line.pixels.len() == crate::ppu::WIDTH || wide_line)
-                && self.system.bus.ppu.line_color_math_active(y)
-            {
-                let (sub, fixed_color) = if wide_line {
-                    self.system
-                        .bus
-                        .ppu
-                        .render_sub_scanline_width(y, width, mask)
-                } else {
-                    self.system.bus.ppu.render_sub_scanline(y)
-                };
-                sink.sub_scanline(y, &sub, fixed_color);
-            }
-            if wide_line {
-                let pad = line.pixels.len().saturating_sub(crate::ppu::WIDTH) / 2;
-                sink.video_scanline_widened(y, &line.pixels, pad);
-            } else {
-                sink.video_scanline(y, &line.pixels);
-            }
-            sink.overlay_scanline(y, &line.overlay);
+        let line = if width > crate::ppu::WIDTH {
+            self.system.bus.ppu.render_scanline_masked(y, width, mask)
+        } else {
+            // The accuracy path, untouched. Not `render_scanline_masked`
+            // with a full mask — the point is that widescreen being off
+            // means this code is not reached at all (law 6).
+            self.system.bus.ppu.render_scanline(y)
+        };
+        // Ticket W7-20: the line's palette first, so a sink resolves
+        // this line's indices against the CGRAM the beam saw.
+        let (palette, brightness) = self.system.bus.ppu.line_palette(y);
+        sink.palette_scanline(y, &palette, brightness);
+        // Ticket W33-01: a sink that did not ask (every sink in Accuracy
+        // Mode) costs nothing here.
+        if sink.wants_line_registers() {
+            sink.line_registers(y, &self.system.bus.ppu.line_registers(y));
         }
+        // Ticket W7-21: the sub-screen, before the line it blends
+        // into, on lines whose colour math can act.
+        // Ticket W30-03 follow-up: a widescreen line carries its
+        // sub-screen at the same width (it is not hires, even when it
+        // is 512 dots long), or colour math silently drops on it.
+        let hires_line = self.system.bus.ppu.line_hires(y);
+        let wide_line = width > crate::ppu::WIDTH && hires_line.is_none();
+        // One dot of a hires line is two of the entries sent for it.
+        let (shown, scale) = match hires_line {
+            Some(_) => (crate::ppu::WIDTH, 2),
+            None => (width.clamp(crate::ppu::WIDTH, crate::ppu::MAX_WIDTH), 1),
+        };
+        let mut changes = self.system.bus.ppu.line_color_changes(y, shown);
+        if !changes.is_empty() {
+            changes.iter_mut().for_each(|change| change.x *= scale);
+            sink.color_changes(y, &changes);
+        }
+        if hires_line.is_some()
+            && line.pixels.len() == 2 * crate::ppu::WIDTH
+            && self.system.bus.ppu.line_color_math_active(y)
+        {
+            // A hires line carries its sub-screen as the even
+            // half-dots of `line`; math acts on both halves, so the
+            // sink gets one entry per half-dot.
+            let (sub, fixed_color) = self.system.bus.ppu.render_sub_scanline(y);
+            let halves = crate::ppu::Ppu::hires_sub_pixels(&line, &sub);
+            sink.sub_scanline(y, &halves, fixed_color);
+        } else if (line.pixels.len() == crate::ppu::WIDTH || wide_line)
+            && self.system.bus.ppu.line_color_math_active(y)
+        {
+            let (sub, fixed_color) = if wide_line {
+                self.system
+                    .bus
+                    .ppu
+                    .render_sub_scanline_width(y, width, mask)
+            } else {
+                self.system.bus.ppu.render_sub_scanline(y)
+            };
+            sink.sub_scanline(y, &sub, fixed_color);
+        }
+        if let Some(direct) = &line.direct {
+            sink.direct_color_scanline(y, direct);
+        }
+        if let Some(hires) = hires_line {
+            sink.video_scanline_hires(y, &line.pixels, hires.field);
+            // A dropped sprite is the main screen's: one entry per dot.
+            let dots: Vec<_> = line.overlay.iter().skip(1).step_by(2).copied().collect();
+            sink.overlay_scanline(y, &dots);
+            return;
+        }
+        if wide_line {
+            let pad = line.pixels.len().saturating_sub(crate::ppu::WIDTH) / 2;
+            sink.video_scanline_widened(y, &line.pixels, pad);
+        } else {
+            sink.video_scanline(y, &line.pixels);
+        }
+        sink.overlay_scanline(y, &line.overlay);
+    }
+
+    /// What follows a frame's last row.
+    fn finish_frame(&mut self, sink: &mut dyn CoreSink) {
         // Ticket W16-09: promote the Mode 7 matrix to the generic
         // CoreEvent path, pay-for-use like every other variant here --
         // constructed only when a subscriber asked AND the frame is
@@ -797,14 +812,14 @@ impl SnesCore {
         set(
             0x01,
             ((ppu.obj_size & 0x07) << 5)
-                | (((ppu.obj_name_select >> 13) as u8 & 0x03) << 3)
-                | ((ppu.obj_name_base >> 14) as u8 & 0x07),
+                | ((ppu.obj_name_select as u8 & 0x03) << 3)
+                | (ppu.obj_name_base as u8 & 0x07),
         );
         // $2102/$2103 OAMADDL/H — the word address, plus the rotation bit.
-        set(0x02, (ppu.oam_addr >> 1) as u8);
+        set(0x02, ppu.oam_reload as u8);
         set(
             0x03,
-            ((ppu.oam_addr >> 9) as u8 & 0x01) | (u8::from(ppu.oam_priority_rotation) << 7),
+            ((ppu.oam_reload >> 8) as u8 & 0x01) | (u8::from(ppu.oam_priority_rotation) << 7),
         );
         // $2105 BGMODE: tile sizes in bits 4-7, BG3 priority in 3, mode in 0-2.
         let mut bgmode = (ppu.bg_mode & 0x07) | (u8::from(ppu.bg3_priority) << 3);
@@ -881,6 +896,8 @@ impl SnesCore {
         self.system.sa1_clock_multiplier = u64::from(self.sa1_overclock_percent / 100);
         self.system.cpu_clock_multiplier = u64::from(self.cpu_overclock_percent / 100);
         self.system.bus.apu.dsp.interpolation = self.interpolation;
+        // The last step may have ended with rows of this frame drawn.
+        self.emit_drawn_rows(sink);
         let start_frame = self.system.bus.timing.frame;
         let mut instructions = 0u64;
         let frame_complete;
@@ -897,8 +914,13 @@ impl SnesCore {
             }
             Step::Scanline | Step::Frame => {
                 // Run to a settled vblank and out the other side, which
-                // is what makes composition safe on this machine.
-                while !self.system.bus.timing.in_vblank() && instructions < self.budget {
+                // is what makes composition safe on this machine. One
+                // instruction can start a DMA that lasts through the whole
+                // vblank, so the frame number ends the wait as well.
+                while !self.system.bus.timing.in_vblank()
+                    && self.system.bus.timing.frame == start_frame
+                    && instructions < self.budget
+                {
                     let stepped = self.step_system(sink);
                     each(self);
                     if stepped.is_err() {
@@ -919,7 +941,7 @@ impl SnesCore {
                 }
                 frame_complete = self.system.bus.timing.frame != start_frame;
                 if frame_complete {
-                    self.emit_frame(sink);
+                    self.finish_frame(sink);
                     // Ticket W7-22: the frame's sound, after its picture.
                     let pending = std::mem::take(&mut self.system.bus.apu.out_samples);
                     // Ticket W30-09: stereo only for a sink that asked; every
@@ -948,7 +970,7 @@ impl SnesCore {
         // Every step drains, not only a completed frame: an Instruction or
         // Scanline step that trips a watchpoint must report it at the step
         // that caused it, which is the whole point of single-stepping with
-        // one armed. `emit_frame` has already drained on a frame boundary,
+        // one armed. `finish_frame` has already drained on a frame boundary,
         // so this is empty in that case rather than a double delivery.
         self.drain_events(sink);
 

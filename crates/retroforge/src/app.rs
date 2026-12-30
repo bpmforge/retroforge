@@ -696,6 +696,10 @@ pub struct RetroForgeApp {
     /// merely that a command was sent. A core thread that accepted
     /// `SetDeflicker` and ignored it would pass any plumbing assertion.
     last_frame_rgba: Option<Vec<u8>>,
+    /// Ticket W43-02: `last_frame_rgba` is a hi-res frame at twice the
+    /// console's size. A recording cannot change size with it, so it takes
+    /// the console-sized picture of the same frame.
+    last_frame_hires: bool,
     /// Dimensions of `last_frame_rgba` (ticket W11-03).
     last_frame_size: Option<(usize, usize)>,
     /// Ticket W20-01: the CORE's frame size, before any HD-pack upscale —
@@ -1970,6 +1974,7 @@ impl RetroForgeApp {
             audio_fill: None,
             run_hovered: false,
             last_frame_rgba: None,
+            last_frame_hires: false,
             last_frame_size: None,
             core_frame_size: None,
             applied_vsync: None,
@@ -5412,6 +5417,7 @@ impl RetroForgeApp {
                 self.write_screenshots(ctx);
             }
             self.audio_fill = msg.audio_fill;
+            self.last_frame_hires = false;
             // Ticket W11-05: apply the HD pack, if one is loaded and the
             // core reported this frame's tiles. Done HERE rather than on
             // the core thread because the pack and its decoded tilesets
@@ -5435,9 +5441,14 @@ impl RetroForgeApp {
                 _ => {
                     // Ticket W21-08: only the rows the console drew.
                     let rows = crate::play_view::visible_rows(msg.height, msg.last_scanline);
-                    if let Some(hd) = &msg.hd_mode7 {
+                    // Ticket W43-02: a widened picture is built at the
+                    // console's own size, so it keeps the folded frame.
+                    let widened = self.widescreen_on || self.presentation_active();
+                    let hires = msg.hires.as_ref().filter(|_| !widened);
+                    if let Some(hd) = msg.hd_mode7.as_ref().or(hires) {
                         // Ticket W30-02: the HD Mode 7 composite (an HD
                         // pack, handled above, wins over it).
+                        self.last_frame_hires = msg.hd_mode7.is_none();
                         let (w, rows) = (hd.width * hd.scale, rows * hd.scale);
                         (
                             crate::play_view::crop_rows(&hd.rgba, w, rows).to_vec(),
@@ -5493,7 +5504,13 @@ impl RetroForgeApp {
             // Ticket W20-14: every resolved frame while recording. A frame
             // the recorder refuses (size change, or the size limit) ends
             // the recording and saves what it has.
-            let refused = self.recorder.as_mut().is_some_and(|r| !r.push(&rgba));
+            let console_rows = crate::play_view::visible_rows(msg.height, msg.last_scanline);
+            let recorded: &[u8] = if self.last_frame_hires {
+                crate::play_view::crop_rows(&msg.rgba, msg.width, console_rows)
+            } else {
+                &rgba
+            };
+            let refused = self.recorder.as_mut().is_some_and(|r| !r.push(recorded));
             self.last_frame_rgba = Some(rgba);
             self.last_frame_size = Some(size);
             if refused {
@@ -5504,10 +5521,7 @@ impl RetroForgeApp {
                 );
             }
             // The picture's own grid: what was drawn, before any HD scale.
-            self.core_frame_size = Some((
-                msg.width,
-                crate::play_view::visible_rows(msg.height, msg.last_scanline),
-            ));
+            self.core_frame_size = Some((msg.width, console_rows));
             self.rewind_status = msg.rewind;
             self.governors = msg.governors;
             self.loading_active.clone_from(&msg.loading);
@@ -16303,6 +16317,7 @@ changed = true;
             audio_fill: None,
             hd: None,
             hd_mode7: None,
+            hires: None,
             mode7_shown: false,
             gsu_poly_jobs: Vec::new(),
             rgba,
@@ -18900,6 +18915,7 @@ changed = true;
         let plain = self.frame_interp_sent == Some(true)
             && msg.hd.is_none()
             && msg.hd_mode7.is_none()
+            && msg.hires.is_none()
             && self.interp_picture_is_plain(fog);
         let layers = msg.interp.take().filter(|_| plain).and_then(|l| {
             let mut l = *l;
@@ -19405,7 +19421,12 @@ changed = true;
             self.stop_recording(ctx, "Recording");
             return;
         }
-        let (Some(_), Some((w, h))) = (&self.core, self.last_frame_size) else {
+        let size = if self.last_frame_hires {
+            self.core_frame_size
+        } else {
+            self.last_frame_size
+        };
+        let (Some(_), Some((w, h))) = (&self.core, size) else {
             self.osd
                 .push(crate::toast::ToastKind::Info, "Nothing to record yet", ctx);
             return;

@@ -69,12 +69,16 @@ Rules:
 - **Per-console payload versions.** A tag's registry `current_version` is the
   NES number; `rf_state::CONSOLE_VERSION_OVERRIDES` gives a console its own
   (the header's `console` byte selects it), and `MigrationRegistry::
-  register_for_console` scopes a migration the same way. SNES `PPU_` is **v5**
-  (v4 + `$212D` TS, previously not stored, so a restore kept the machine's old
-  TS); NES `PPU_` stays v4 and byte-identical. A v4 SNES state migrates with
-  TS = 0 (`rf_snes::ppu::migrate_ppu_payload`). `state_hash` includes the
-  version and payload, so SNES state hashes (and pinned SNES state digests)
-  changed once at this bump; NES hashes did not.
+  register_for_console` scopes a migration the same way. SNES `PPU_` is **v6**:
+  v5 added `$212D` TS, v6 (W43-01) the OAM reload address and the two PPU
+  open-bus bytes; v4 and v5 migrate through `rf_snes::ppu::migrate_ppu_payload`.
+  SNES `CART` is **v2** (W43-03): it ends with the bank behind the Super FX ROM
+  buffer, and v1 migrates through `rf_snes::state::migrate_cart_payload`. SNES
+  `APU_` is **v3** (W43-05): it ends with the port writes the sound processor
+  has not reached yet, and v2 migrates through
+  `rf_snes::state::migrate_apu_payload`. The NES chunks stay byte-identical.
+  `state_hash` includes the version and payload, so SNES state hashes (and
+  pinned SNES state digests) change at each bump; NES hashes do not.
 - Payload encoding: bincode **2** (`Encode`/`Decode` derives — NOT the 1.x
   serde API; see docs/research/rust-stack.md) wrapped by the hand-rolled
   envelope above, so the *container* is stable even if the codec changes.

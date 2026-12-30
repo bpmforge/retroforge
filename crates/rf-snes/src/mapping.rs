@@ -768,12 +768,17 @@ pub fn map(mode: SnesMapMode, bank: u8, offset: u16, rom_len: usize, sram_len: u
     }
 
     match mode {
-        SnesMapMode::LoRom => {
-            // LoROM save RAM lives in banks $70-$7D (and $F0-$FF) below
-            // $8000. Checked before the ROM arm, which would otherwise
-            // claim the whole bank.
-            if (0x70..0x7E).contains(&bank) && offset < 0x8000 && sram_len > 0 {
-                let index = ((usize::from(bank) - 0x70) << 15) | usize::from(offset);
+        // An S-DD1 cartridge's base memory map is plain LoROM (fullsnes
+        // "S-DD1 Memory Map": the whole window outside `$C0-$FF` is
+        // ordinary LoROM ROM/SRAM, ticket W19-03's module doc). `sdd1_target`
+        // is checked first for `$C0-$FF`.
+        SnesMapMode::LoRom | SnesMapMode::Sdd1 => {
+            // Save RAM, checked before the ROM arm, which would otherwise
+            // claim the whole bank. fullsnes "SNES Memory Map": "LoROM --->
+            // SRAM at 70h-7Dh,F0h-FFh:0000h-7FFFh".
+            let save_bank = matches!(bank, 0x70..=0x7D | 0xF0..=0xFF);
+            if save_bank && offset < 0x8000 && sram_len > 0 {
+                let index = (usize::from(bank & 0x0F) << 15) | usize::from(offset);
                 return Target::Sram(index % sram_len);
             }
             if rom_len == 0 {
@@ -803,22 +808,5 @@ pub fn map(mode: SnesMapMode, bank: u8, offset: u16, rom_len: usize, sram_len: u
         // never a plain-LoROM/HiROM guess through data that isn't really
         // shaped that way.
         SnesMapMode::Sa1 => Target::Open,
-        // An S-DD1 cartridge's base memory map is plain LoROM (fullsnes
-        // "S-DD1 Memory Map": the whole window outside `$C0-$FF` is
-        // ordinary LoROM ROM/SRAM, ticket W19-03's module doc). `sdd1_target`
-        // is checked first for `$C0-$FF`, so this arm only ever sees
-        // addresses plain LoROM already answers correctly — reuse it
-        // rather than duplicate the arithmetic.
-        SnesMapMode::Sdd1 => {
-            if (0x70..0x7E).contains(&bank) && offset < 0x8000 && sram_len > 0 {
-                let index = ((usize::from(bank) - 0x70) << 15) | usize::from(offset);
-                return Target::Sram(index % sram_len);
-            }
-            if rom_len == 0 {
-                return Target::Open;
-            }
-            let index = ((usize::from(bank) & 0x7F) << 15) | usize::from(offset & 0x7FFF);
-            Target::Rom(index % rom_len)
-        }
     }
 }

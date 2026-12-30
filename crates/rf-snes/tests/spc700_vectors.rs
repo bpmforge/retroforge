@@ -2,10 +2,10 @@
 //!
 //! 256 opcode files, 1000 cases each. Same shape as the 65816 suite in
 //! `rf-snes/src/cpu/tests/vectors.rs`, and the same two deliberate
-//! choices: registers and memory are compared, the cycle trace is not
-//! (that needs a cycle-accurate executor); and coverage is DISCOVERED
+//! choices: registers and memory are compared; and coverage is DISCOVERED
 //! from the run rather than assumed, so an unimplemented opcode reports
-//! itself instead of hiding.
+//! itself instead of hiding. The cycle trace has a test of its own,
+//! `spc700_accesses_land_on_their_cycles` (ticket W43-05).
 //!
 //! The bus here is flat, with no I/O decoding. Several vectors poke
 //! `$00F0-$00FF` as ordinary memory, so routing those to the timers —
@@ -180,6 +180,50 @@ struct Vector {
     name: String,
     initial: State,
     final_: State,
+    cycles: Vec<Access>,
+}
+
+/// What one cycle does on the bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read(u16),
+    Write(u16),
+    Wait,
+}
+
+/// `[address, value, "read" | "write" | "wait"]`, one for each cycle.
+fn parse_cycles(cur: &mut Cursor<'_>) -> Vec<Access> {
+    let mut out = Vec::new();
+    cur.expect(b'[');
+    if cur.eat(b']') {
+        return out;
+    }
+    loop {
+        cur.expect(b'[');
+        cur.skip_ws();
+        let addr = if cur.b[cur.i] == b'n' {
+            cur.skip_value();
+            0
+        } else {
+            cur.number() as u16
+        };
+        cur.expect(b',');
+        cur.skip_value();
+        cur.expect(b',');
+        cur.skip_ws();
+        out.push(match cur.b[cur.i + 1..cur.i + 3] {
+            [b'r', _] => Access::Read(addr),
+            [b'w', b'r'] => Access::Write(addr),
+            _ => Access::Wait,
+        });
+        cur.skip_value();
+        cur.expect(b']');
+        if !cur.eat(b',') {
+            break;
+        }
+    }
+    cur.expect(b']');
+    out
 }
 
 fn parse_file(b: &[u8]) -> Vec<Vector> {
@@ -193,6 +237,7 @@ fn parse_file(b: &[u8]) -> Vec<Vector> {
         cur.expect(b'{');
         let (mut name, mut initial, mut final_) =
             (String::new(), State::default(), State::default());
+        let mut cycles = Vec::new();
         loop {
             let k = cur.key();
             match k {
@@ -208,6 +253,7 @@ fn parse_file(b: &[u8]) -> Vec<Vector> {
                 }
                 "initial" => initial = parse_state(&mut cur),
                 "final" => final_ = parse_state(&mut cur),
+                "cycles" => cycles = parse_cycles(&mut cur),
                 _ => cur.skip_value(),
             }
             if !cur.eat(b',') {
@@ -219,6 +265,7 @@ fn parse_file(b: &[u8]) -> Vec<Vector> {
             name,
             initial,
             final_,
+            cycles,
         });
         if !cur.eat(b',') {
             break;
@@ -227,7 +274,8 @@ fn parse_file(b: &[u8]) -> Vec<Vector> {
     out
 }
 
-fn run_one(v: &Vector) -> Result<(), String> {
+/// The processor as the vector starts it.
+fn initial_cpu(v: &Vector) -> Spc700 {
     // Built through `new()` rather than a struct literal: ticket W7-08
     // added a crate-private `branch_taken` field, which an integration
     // test (a separate crate) cannot name. Assigning the architectural
@@ -241,6 +289,11 @@ fn run_one(v: &Vector) -> Result<(), String> {
     cpu.pc = v.initial.pc;
     cpu.psw = v.initial.psw;
     cpu.stopped = false;
+    cpu
+}
+
+fn run_one(v: &Vector) -> Result<(), String> {
+    let mut cpu = initial_cpu(v);
     let mut bus = FlatApuBus::new();
     for (a, val) in &v.initial.ram {
         bus.mem[*a as usize] = *val;
@@ -351,6 +404,92 @@ fn singlestep_spc700_vectors() {
         fail == 0 && unimplemented.is_empty(),
         "spc700 vectors failed"
     );
+}
+
+/// The flat bus, writing down what each cycle does.
+struct TraceBus {
+    flat: FlatApuBus,
+    seen: Vec<Access>,
+}
+
+impl ApuBus for TraceBus {
+    fn read(&mut self, addr: u16) -> u8 {
+        self.seen.push(Access::Read(addr));
+        self.flat.read(addr)
+    }
+    fn write(&mut self, addr: u16, value: u8) {
+        self.seen.push(Access::Write(addr));
+        self.flat.write(addr, value);
+    }
+    fn peek(&self, addr: u16) -> u8 {
+        self.flat.peek(addr)
+    }
+    fn idle(&mut self) {
+        self.seen.push(Access::Wait);
+    }
+}
+
+/// **Every access falls on the cycle the vectors have it on** (ticket
+/// W43-05). The other processor changes `$F4`-`$F7` at any moment, so a
+/// read one cycle off can see another value.
+///
+/// A cycle the vectors call `wait` may be a read here: Overload's hardware
+/// traces show the last address again on it (`Spc700::idle_reread`). Cycles
+/// left out at the end are waits.
+///
+/// Not compared: the `[dp]+Y` reads (`$17`-`$F7`), where those traces have
+/// the idle cycle after the pointer and the vectors before it, and SLEEP
+/// and STOP, which never end.
+#[test]
+#[ignore = "needs the fetched SPC700 vectors (NFR-006); run via scripts/local-gate.sh"]
+fn spc700_accesses_land_on_their_cycles() {
+    let Some(dir) = vectors_dir() else {
+        eprintln!("SKIP: run scripts/fetch-test-roms.sh singlestep-spc700");
+        return;
+    };
+    let mut wrong = Vec::new();
+    let mut checked = 0usize;
+    for opcode in 0u8..=255 {
+        if matches!(
+            opcode,
+            0x17 | 0x37 | 0x57 | 0x77 | 0x97 | 0xB7 | 0xF7 | 0xEF | 0xFF
+        ) {
+            continue;
+        }
+        let bytes = std::fs::read(dir.join(format!("{opcode:02x}.json"))).expect("readable");
+        for v in parse_file(&bytes) {
+            let mut cpu = initial_cpu(&v);
+            let mut bus = TraceBus {
+                flat: FlatApuBus::new(),
+                seen: Vec::new(),
+            };
+            for (a, val) in &v.initial.ram {
+                bus.flat.mem[*a as usize] = *val;
+            }
+            cpu.step(&mut bus).expect("implemented");
+            bus.seen
+                .resize(v.cycles.len().max(bus.seen.len()), Access::Wait);
+            let same = bus.seen.len() == v.cycles.len()
+                && bus.seen.iter().zip(&v.cycles).all(|(got, want)| {
+                    got == want || (*want == Access::Wait && matches!(got, Access::Read(_)))
+                });
+            checked += 1;
+            if !same {
+                wrong.push(format!(
+                    "{}: got {:X?}, want {:X?}",
+                    v.name, bus.seen, v.cycles
+                ));
+                break;
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} opcodes with an access on another cycle:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    assert_eq!(checked, 247 * 1000, "every case must be compared");
 }
 
 /// **The cycle table and its oracle must not disagree** (ticket W7-08).

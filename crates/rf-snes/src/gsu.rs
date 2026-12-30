@@ -94,36 +94,16 @@ fn master_cycles_per_gsu_cycle(clsr: u8) -> u64 {
     }
 }
 
-/// Convert a GSU-cycle cost (as [`Gsu::last_cost`]/[`GsuState::step_one`]
-/// compute it) to master cycles for [`GsuState::run_credited`]'s credit
-/// ledger.
-fn gsu_cycles_to_master(gsu_cycles: u32, clsr: u8) -> u64 {
-    u64::from(gsu_cycles) * master_cycles_per_gsu_cycle(clsr)
-}
-
-/// The code-cache's documented speed multiple over an uncached ROM/RAM
-/// opcode-byte fetch (fullsnes "SNES Cart GSU-n CPU Misc": "ROM/RAM
-/// Opcode-byte-read: 3 cycles at both 21MHz and 10MHz"; "SNES Cart GSU-n
-/// Code-Cache": "Cache-Code is 6 times faster than ROM/RAM... [or] only 3
-/// times faster... maybe 6 times refers to 21MHz mode, and 3 times to
-/// 10MHz mode"). This project's model (see [`GsuState::fetch_byte`]'s doc)
-/// treats every opcode's base [`Gsu::last_cost`] contribution as already
-/// assuming a 1-GSU-cycle cache-hit fetch for each opcode/operand byte it
-/// reads; a cache MISS upgrades that single byte's assumed 1 cycle to the
-/// documented uncached 3 cycles, i.e. `+2` extra cycles per missed byte —
-/// consistent with the "3x faster" reading fullsnes itself prefers as the
-/// less speculative of its two conflicting numbers.
-const CACHE_MISS_EXTRA_GSU_CYCLES: u32 = 2;
-
-/// GETxx's ROM-buffer-not-ready stall cost, fullsnes "SNES Cart GSU-n CPU
-/// Misc" "Uncached ROM/RAM-Read-Timings": "ROM Read: 5 cycles per byte at
-/// 21MHz, or 3 cycles per byte at 10MHz". Charged only when a GETxx opcode
-/// executes before the ROM-Read-Data Cache this project's
-/// [`Gsu::rom_buffer_ready_after`] models has finished its background load
-/// (fullsnes "Other Caches": "In some situations WAITs can occur: When the
-/// cache-load hasn't yet completed (ie. GETxx executed shortly after
-/// changing R14)").
-fn rom_buffer_stall_cycles(clsr: u8) -> u32 {
+/// GSU cycles to move one byte over the Game Pak ROM or RAM bus (fullsnes
+/// "SNES Cart GSU-n CPU Misc": "ROM Read: 5 cycles per byte at 21MHz, or 3
+/// cycles per byte at 10MHz", "RAM Write: 10 cycles per word at 21MHz", and
+/// "Possibly ROM/RAM-byte read/write are all having the same timing (3/5
+/// clks at 10/21MHz) (and RAM-word 6/10)"). The LDW and LDB clocks it lists
+/// (7 and 6) agree with it at 10 MHz, and a black-box run of Mesen charges
+/// these figures for opcode bytes and cache lines in both modes. For data it
+/// does not: a load is free there, and `STW` waits for its first byte even
+/// when RAM is idle, where fullsnes says 1 clock. fullsnes is followed.
+fn bus_byte_cycles(clsr: u8) -> u32 {
     if clsr & 1 != 0 {
         5
     } else {
@@ -131,32 +111,12 @@ fn rom_buffer_stall_cycles(clsr: u8) -> u32 {
     }
 }
 
-/// The RAM-Write-Data Cache's per-word drain cost, fullsnes "CPU Misc":
-/// "RAM Write: 10 cycles per word at 21MHz, or unknown at 10MHz?". fullsnes
-/// itself offers one guess for the missing 10MHz figure two lines later
-/// ("Possibly ROM/RAM-byte read/write are all having the same timing (3/5
-/// clks at 10/21MHz) (and RAM-word 6/10)?" — i.e. maybe 6 cycles at 10MHz,
-/// mirroring the ROM-read 3-at-10MHz/5-at-21MHz split), but flags it with
-/// its own "Possibly... ?". This project charges the flat, stated `10`
-/// regardless of CLSR rather than adopting fullsnes's own unconfirmed
-/// guess — one explicit, clearly-labelled assumption instead of layering a
-/// second speculative number on top of the first.
-fn ram_word_drain_cycles(_clsr: u8) -> u32 {
-    10
-}
+/// In a save state: the state is older than [`Gsu::rom_buffer_bank`].
+pub(crate) const ROM_BUFFER_BANK_UNKNOWN: u8 = 0xFF;
 
-/// A single RAM byte's drain cost — fullsnes "CPU Misc": "RAM Write:
-/// unknown number of cycles per byte?" is explicitly undocumented. This
-/// project's stated interpolation: half [`ram_word_drain_cycles`] (5,
-/// rounding up), on the reasoning that a word write is two adjacent bytes
-/// of the same bus transaction and fullsnes gives no reason to think a
-/// byte-granular write is cheaper per byte than a word write. Used by the
-/// pixel-cache flush ([`GsuState::flush_line_to_ram`]), which writes
-/// individual bitplane bytes, and by the RAM-buffer stall's `STB`
-/// (byte-store) case.
-fn ram_byte_drain_cycles(clsr: u8) -> u32 {
-    ram_word_drain_cycles(clsr).div_ceil(2)
-}
+/// Bytes in one code-cache line (fullsnes "Code-Cache": "32 lines of
+/// 16-bytes").
+const CACHE_LINE: usize = 16;
 
 /// The Super FX (GSU) SNES-side register file (ticket W18-01).
 ///
@@ -292,15 +252,11 @@ pub struct Gsu {
     // this crate's own behaviour depends on them.
     /// [`GsuState::fetch_byte`] code-cache hits.
     pub cache_hits: u64,
-    /// [`GsuState::fetch_byte`] code-cache misses (each one also carries
-    /// the [`CACHE_MISS_EXTRA_GSU_CYCLES`] surcharge already counted in
-    /// [`Self::last_cost`]).
+    /// Code bytes [`GsuState::fetch_uncached`] read from ROM or RAM.
     pub cache_misses: u64,
-    /// Times a GETxx/GETC opcode paid [`rom_buffer_stall_cycles`] (ticket
-    /// W18-04's ROM-buffer stall).
+    /// Times an opcode had to wait for the ROM-Read-Data Cache's load.
     pub rom_stall_events: u64,
-    /// Times a store opcode paid the RAM-buffer stall (ticket W18-04's
-    /// [`ram_word_drain_cycles`]/[`ram_byte_drain_cycles`]).
+    /// Times an opcode had to wait for an earlier store to reach RAM.
     pub ram_stall_events: u64,
     /// Times GO transitioned `0` -> `1` (an SNES-side `$301F` write with
     /// GO already used to be `0`, or an SNES-side `$3030` SFR write with
@@ -346,31 +302,22 @@ pub struct Gsu {
     /// the SNES can pre-load through `$3100-$32FF` (fullsnes gives no
     /// second, separate array for GSU-side-loaded code).
     cache_valid: Box<[bool; CACHE_LEN]>,
-    /// The ROM-Read-Data Cache's "not ready until this instruction count"
-    /// watermark (fullsnes "Other Caches", "ROM-Read-Data Cache (1-byte
-    /// read-ahead)": "Loading the cache is invoked by any opcodes that do
-    /// change R14... In some situations WAITs can occur: When the
-    /// cache-load hasn't yet completed (ie. GETxx executed shortly after
-    /// changing R14)"). Set to `instructions_executed + 2` whenever R14 or
-    /// ROMBR changes (see [`Self::commit_to`] and the `ROMB` opcode);
-    /// [`GsuState::rom_data_byte`]'s caller stalls
-    /// ([`rom_buffer_stall_cycles`]) iff `instructions_executed` (read
-    /// BEFORE this instruction's own count bumps, i.e. the instruction
-    /// immediately following the R14/ROMBR change) is still less than this
-    /// watermark. A generation counter rather than a plain bool so a
-    /// second R14 change mid-stall correctly re-arms the watermark instead
-    /// of a same-instruction bool toggle racing itself.
-    rom_buffer_ready_after: u64,
-    /// The RAM-Write-Data Cache's equivalent watermark (fullsnes "Other
-    /// Caches", "RAM-Write-Data Cache (1-byte/1-word write queue)": "In
-    /// some situations WAITs can occur: When cache already contained data
-    /// (ie. when executing two store opcodes shortly after each other)...
-    /// when the RAMBR register is changed"). Set to
-    /// `instructions_executed + 2` by every STB/STW/SBK/SM/SMS store
-    /// opcode; the next store opcode stalls
-    /// ([`ram_byte_drain_cycles`]/[`ram_word_drain_cycles`]) iff it runs
-    /// before that watermark, i.e. immediately after the previous store.
-    ram_buffer_ready_after: u64,
+    /// GSU cycles until the ROM-Read-Data Cache holds `[ROMBR:R14]`
+    /// (fullsnes "Other Caches": "Loading the cache is invoked by any
+    /// opcodes that do change R14"). The load runs beside other opcodes;
+    /// GETxx, `ROMB` and opcode fetches from ROM wait for it.
+    rom_busy: u32,
+    /// The bank the ROM-Read-Data Cache was last filled from. Only a change
+    /// of R14 fills it, so a GETxx after `ROMB` alone still answers from
+    /// the old bank: fullsnes "Other Caches", "following GETxx will receive
+    /// [OldROMBR:R14] rather than [NewROMBR:R14]". ROM never changes, so
+    /// remembering the bank is the same as remembering the byte.
+    pub(crate) rom_buffer_bank: u8,
+    /// GSU cycles until the last store or pixel strip has reached Game Pak
+    /// RAM (fullsnes "Other Caches": stores are "memorized in the cache,
+    /// and further opcodes can be fetched ... simultaneously with the
+    /// cached value being forwarded to RAM"). The next RAM access waits.
+    ram_busy: u32,
 }
 
 impl Gsu {
@@ -422,8 +369,9 @@ impl Gsu {
             primary_cache: PixelCacheLine::EMPTY,
             secondary_cache: PixelCacheLine::EMPTY,
             cache_valid: Box::new([false; CACHE_LEN]),
-            rom_buffer_ready_after: 0,
-            ram_buffer_ready_after: 0,
+            rom_busy: 0,
+            rom_buffer_bank: 0,
+            ram_busy: 0,
         }
     }
 
@@ -728,6 +676,12 @@ impl Gsu {
             self.latch = value;
         } else {
             self.regs[idx] = u16::from_le_bytes([self.latch, value]);
+            if idx == 14 {
+                // fullsnes leaves open whether a CPU write refills the ROM
+                // buffer; answering from the bank in force is what a read
+                // that never cached would do.
+                self.rom_buffer_bank = self.rombr;
+            }
             if idx == 15 {
                 if self.sfr & 0x0020 == 0 {
                     self.go_set_events += 1;
@@ -850,8 +804,8 @@ impl Gsu {
         for v in self.cache_valid.iter() {
             o.bool(*v)?;
         }
-        o.u64(self.rom_buffer_ready_after)?;
-        o.u64(self.ram_buffer_ready_after)
+        o.u64(u64::from(self.rom_busy))?;
+        o.u64(u64::from(self.ram_busy))
     }
 
     pub(crate) fn load(&mut self, i: &mut StateIn) -> Result<(), StateError> {
@@ -893,8 +847,11 @@ impl Gsu {
         for v in self.cache_valid.iter_mut() {
             *v = i.bool()?;
         }
-        self.rom_buffer_ready_after = i.u64()?;
-        self.ram_buffer_ready_after = i.u64()?;
+        // `CART` version 1 held an instruction count here instead of a
+        // wait, so anything longer than the longest wait is cut to it.
+        let max_wait = u64::from(2 * 8 * bus_byte_cycles(1));
+        self.rom_busy = i.u64()?.min(max_wait) as u32;
+        self.ram_busy = i.u64()?.min(max_wait) as u32;
         Ok(())
     }
 }
@@ -988,16 +945,21 @@ impl Gsu {
             self.pending_jump = Some((self.pbr, v));
         } else {
             self.regs[usize::from(n)] = v;
-            // Ticket W18-04: any write to R14 restarts the ROM-Read-Data
-            // Cache's background load — see `Self::rom_buffer_ready_after`'s
-            // doc. `+2` (not `+1`): `instructions_executed` still holds
-            // THIS instruction's own count when this runs (it increments
-            // after `exec_opcode` returns), so the watermark must clear
-            // the instruction after next, not this one.
+            // Any write to R14 starts the ROM-Read-Data Cache's load; see
+            // `Self::rom_busy`.
             if n == 14 {
-                self.rom_buffer_ready_after = self.instructions_executed + 2;
+                self.rom_busy = bus_byte_cycles(self.clsr);
+                self.rom_buffer_bank = self.rombr;
             }
         }
+    }
+    /// Set [`Self::rom_buffer_bank`] from a save state, after ROMBR.
+    pub(crate) fn restore_rom_buffer_bank(&mut self, bank: u8) {
+        self.rom_buffer_bank = if bank == ROM_BUFFER_BANK_UNKNOWN {
+            self.rombr
+        } else {
+            bank
+        };
     }
     /// Commit `v` to the current destination register (Dreg) — the common
     /// case for MOV/ALU opcodes whose destination the TO/WITH prefix (or
@@ -1113,13 +1075,6 @@ pub struct GsuState {
     /// exactly the class of divergence the replay determinism test exists
     /// to catch.
     pub credit: u64,
-    /// This-instruction-only accumulator for [`Self::fetch_byte`]'s
-    /// code-cache-miss surcharge (ticket W18-04) — reset to `0` at the
-    /// start of every [`Self::step_one`], read back at its end. Not part
-    /// of save state: it never holds a value outside the span of one
-    /// `step_one` call, the same reasoning [`Gsu::last_cost`] itself
-    /// already documents for values that only matter mid-instruction.
-    fetch_extra_cost: u32,
     /// Ticket W31-02: the polygon-stream observer, `None` unless a profile
     /// asked for it. Read-only (law 4) and not part of save state.
     pub(crate) poly: Option<Box<crate::gsu_observer::GsuPolyObserver>>,
@@ -1135,7 +1090,6 @@ impl GsuState {
             rom_len,
             ram_len,
             credit: 0,
-            fetch_extra_cost: 0,
             poly: None,
         }
     }
@@ -1155,15 +1109,9 @@ impl GsuState {
 
 // ============================================================================
 // Ticket W18-02 (D-014, slice 2 of 5): the instruction core. Ticket W18-04
-// (slice 4 of 5) replaced the flat per-`SnesSystem::step` opcode budget
-// this banner used to describe with the credit-based master-clock
-// interleave [`GsuState::run_credited`] documents, and gave the
-// code-cache, ROM buffer and RAM buffer real cost/stall models (see the
-// module-level constants above [`CACHE_MISS_EXTRA_GSU_CYCLES`] etc., and
-// [`GsuState::fetch_byte`]/[`GsuState::rom_data_byte`]/the store opcodes'
-// own doc comments). The pixel cache's flush-to-RAM cost is charged the
-// same way (fullsnes "Pixel-Cache"/"Other Caches") — see
-// [`GsuState::flush_line_to_ram`].
+// (slice 4 of 5) added the credit-based master-clock interleave
+// [`GsuState::run_credited`] documents, and the code-cache, ROM buffer and
+// RAM buffer waits; see [`GsuState::step_one`] for how a cost adds up.
 // ============================================================================
 impl GsuState {
     /// Run the GSU interleaved with the 65C816 on the master clock (ticket
@@ -1172,7 +1120,7 @@ impl GsuState {
     /// `master_cycles` (the 65C816 instruction, its MDMA and HDMA, all
     /// folded together — the same `master_this_step` value SA-1's own
     /// interleave uses) is banked, then GSU opcodes run one at a time,
-    /// each one's [`gsu_cycles_to_master`]-converted cost debited from the
+    /// each one's cost ([`Self::step_one`]) converted and debited from the
     /// balance, until the balance cannot cover another opcode or GO
     /// clears.
     ///
@@ -1188,20 +1136,23 @@ impl GsuState {
     ///
     /// Law 8: the `while` condition's own `credit > 0` bound, combined
     /// with every [`Self::step_one`] call costing at least 1 GSU cycle
-    /// (`gsu_cycles_to_master` of which is at least 1, since
-    /// [`master_cycles_per_gsu_cycle`] is never `0`), proves this loop
-    /// terminates — `credit` strictly decreases by at least 1 every
-    /// iteration from a finite starting value, the same termination
+    /// (its opcode fetch, and [`master_cycles_per_gsu_cycle`] is never
+    /// `0`), proves this loop terminates — `credit` strictly decreases by
+    /// at least 1 every iteration from a finite starting value, the same
+    /// termination
     /// argument SA-1's own credit loop in `SnesSystem::step` relies on.
     pub fn run_credited(&mut self, rom: &[u8], master_cycles: u64) {
         if !self.regs.go() {
             self.credit = 0;
+            // A load or store still under way finishes while the chip rests.
+            self.regs.rom_busy = 0;
+            self.regs.ram_busy = 0;
             return;
         }
         self.credit += master_cycles;
         while self.credit > 0 && self.regs.go() {
             let gsu_cycles = self.step_one(rom);
-            let spent = gsu_cycles_to_master(gsu_cycles, self.regs.clsr);
+            let spent = u64::from(gsu_cycles) * master_cycles_per_gsu_cycle(self.regs.clsr);
             self.credit = self.credit.saturating_sub(spent);
         }
         if !self.regs.go() {
@@ -1211,18 +1162,31 @@ impl GsuState {
 
     /// Run exactly one GSU opcode (including applying a control-flow
     /// redirect the PREVIOUS opcode set up but deferred one instruction —
-    /// see [`Gsu::pending_jump`]'s doc), returning its total documented
-    /// cost in GSU cycles: [`Self::exec_opcode`]'s own returned base cost
-    /// (which assumes every opcode/operand byte it fetched was a
-    /// code-cache hit) plus [`Self::fetch_byte`]'s per-call code-cache-miss
-    /// surcharge for this instruction (ticket W18-04).
+    /// see [`Gsu::pending_jump`]'s doc), returning its cost in GSU cycles.
+    ///
+    /// The cost adds up as the opcode runs: [`Self::fetch_byte`] charges
+    /// each opcode and operand byte, and [`Self::spend`],
+    /// [`Self::wait_rom`] and [`Self::wait_ram`] charge the rest. That gives
+    /// the clocks fullsnes lists per opcode, which count prefixes and
+    /// operand bytes and assume a filled code cache.
     fn step_one(&mut self, rom: &[u8]) -> u32 {
         let had_pending = self.regs.pending_jump.take();
-        self.fetch_extra_cost = 0;
+        self.regs.last_cost = 0;
         if let Some(obs) = self.poly.as_deref_mut() {
             obs.set_pc(self.regs.pbr, self.regs.regs[15]);
         }
-        let opcode = self.fetch_byte(rom);
+        let opcode = match had_pending {
+            // LJMP has already emptied the code cache and moved CBR for
+            // the new bank, but this delay-slot byte still comes from the
+            // old one. Caching it would leave a wrong byte for the new
+            // bank to run into later.
+            Some((bank, _)) if bank != self.regs.pbr => {
+                let pc = self.regs.regs[15];
+                self.regs.regs[15] = pc.wrapping_add(1);
+                self.fetch_uncached(rom, pc)
+            }
+            _ => self.fetch_byte(rom),
+        };
         self.regs.last_opcode = opcode;
         // Ticket W30-00: the jump takes effect right after the delay-slot
         // OPCODE byte is fetched, before that opcode runs. fullsnes "GSU
@@ -1237,11 +1201,56 @@ impl GsuState {
             self.regs.pbr = bank;
             self.regs.regs[15] = pc;
         }
-        let base_cost = self.exec_opcode(rom, opcode);
-        let total_cost = base_cost + self.fetch_extra_cost;
-        self.regs.last_cost = total_cost;
+        self.exec_opcode(rom, opcode);
         self.regs.instructions_executed += 1;
-        total_cost
+        self.regs.last_cost
+    }
+
+    /// Let `cycles` GSU cycles pass for the current opcode; the ROM load
+    /// and RAM store running beside it move on by as much.
+    fn spend(&mut self, cycles: u32) {
+        self.regs.last_cost += cycles;
+        self.regs.rom_busy = self.regs.rom_busy.saturating_sub(cycles);
+        self.regs.ram_busy = self.regs.ram_busy.saturating_sub(cycles);
+    }
+
+    /// Wait until the ROM-Read-Data Cache's load is finished.
+    fn wait_rom(&mut self) {
+        if self.regs.rom_busy > 0 {
+            self.regs.rom_stall_events += 1;
+            self.spend(self.regs.rom_busy);
+        }
+    }
+
+    /// Wait until the previous store has reached RAM.
+    fn wait_ram(&mut self) {
+        if self.regs.ram_busy > 0 {
+            self.regs.ram_stall_events += 1;
+            self.spend(self.regs.ram_busy);
+        }
+    }
+
+    /// Queue a store of `bytes` bytes, after the previous one is done.
+    fn queue_ram_store(&mut self, bytes: u32) {
+        self.wait_ram();
+        self.regs.ram_busy = bytes * bus_byte_cycles(self.regs.clsr);
+    }
+
+    /// Read `bytes` data bytes from RAM: the opcode needs the value, so it
+    /// waits for the whole read (fullsnes: LDB 6 clocks, LDW 7).
+    fn charge_ram_load(&mut self, bytes: u32) {
+        self.wait_ram();
+        self.spend(bytes * bus_byte_cycles(self.regs.clsr));
+    }
+
+    /// The multiplier's clocks beyond the opcode byte: CFGR bit 5 picks
+    /// high speed (fullsnes lists 1 or 2 for MULT, 4 or 8 for FMULT).
+    fn charge_multiply(&mut self, standard: u32, high_speed: u32) {
+        self.spend(if self.regs.cfgr & 0x20 != 0 {
+            high_speed
+        } else {
+            standard
+        });
     }
 
     // --- Fetch/memory -------------------------------------------------
@@ -1293,93 +1302,57 @@ impl GsuState {
     /// — fullsnes's own caution that a title must clear the cache by
     /// writing GO=0 "if... code in GamePak RAM has changed" only makes
     /// sense if RAM-resident code is cached exactly like ROM-resident
-    /// code). A byte inside that window is read from (and, on first
-    /// touch, filled into) [`Gsu::cache`]/[`Gsu::cache_valid`] at cost `0`
-    /// extra (the base per-opcode cost already assumes a 1-cycle cache-hit
-    /// fetch — see [`CACHE_MISS_EXTRA_GSU_CYCLES`]'s doc) on a hit, or
-    /// [`CACHE_MISS_EXTRA_GSU_CYCLES`] on a miss (which also fills the
-    /// line, matching "Code-Cache Loading Notes": bytes load "alongside
-    /// while executing opcodes", not as a separate bulk-load stage). A
-    /// byte outside the window is never cached at all — same surcharge,
-    /// but the underlying byte always comes from ROM/RAM directly, never
-    /// from `Gsu::cache`.
+    /// code). A byte inside that window costs one cycle once its 16-byte
+    /// line is loaded; the first touch loads the line. fullsnes says the
+    /// chip runs opcodes while the line loads, "slightly" faster than this
+    /// load-then-run order, which is what a black-box run of Mesen charges.
+    /// A byte outside the window is never cached at all.
     fn fetch_byte(&mut self, rom: &[u8]) -> u8 {
         let pc = self.regs.regs[15];
         self.regs.regs[15] = pc.wrapping_add(1);
-        let bank = self.regs.pbr;
-        let offset = pc.wrapping_sub(self.regs.cbr);
-        if (offset as usize) < CACHE_LEN {
-            let idx = offset as usize;
-            if self.regs.cache_valid[idx] {
-                self.regs.cache_hits += 1;
-                return self.regs.cache[idx];
-            }
-            let byte = if bank == 0x70 || bank == 0x71 {
-                match self.gsu_ram_index(bank, pc) {
-                    Some(i) => self.ram[i],
-                    None => 0,
-                }
-            } else {
-                Self::rom_byte(rom, bank, pc)
-            };
-            self.regs.cache[idx] = byte;
-            self.regs.cache_valid[idx] = true;
-            self.regs.cache_misses += 1;
-            self.fetch_extra_cost += CACHE_MISS_EXTRA_GSU_CYCLES;
-            return byte;
+        let idx = usize::from(pc.wrapping_sub(self.regs.cbr));
+        if idx >= CACHE_LEN {
+            return self.fetch_uncached(rom, pc);
         }
-        self.regs.cache_misses += 1;
-        self.fetch_extra_cost += CACHE_MISS_EXTRA_GSU_CYCLES;
-        if bank == 0x70 || bank == 0x71 {
-            match self.gsu_ram_index(bank, pc) {
-                Some(i) => self.ram[i],
-                None => 0,
+        if self.regs.cache_valid[idx] {
+            self.regs.cache_hits += 1;
+        } else {
+            let start = idx & !(CACHE_LINE - 1);
+            for i in start..start + CACHE_LINE {
+                self.regs.cache[i] = self.fetch_uncached(rom, self.regs.cbr.wrapping_add(i as u16));
+                self.regs.cache_valid[i] = true;
             }
+        }
+        self.spend(1);
+        self.regs.cache[idx]
+    }
+
+    /// The code byte at `(PBR, pc)` straight from ROM or GSU RAM, once
+    /// that bus is free.
+    fn fetch_uncached(&mut self, rom: &[u8], pc: u16) -> u8 {
+        self.regs.cache_misses += 1;
+        let bank = self.regs.pbr;
+        let from_ram = bank == 0x70 || bank == 0x71;
+        if from_ram {
+            self.wait_ram();
+        } else {
+            self.wait_rom();
+        }
+        self.spend(bus_byte_cycles(self.regs.clsr));
+        if from_ram {
+            self.gsu_ram_index(bank, pc).map_or(0, |i| self.ram[i])
         } else {
             Self::rom_byte(rom, bank, pc)
         }
     }
 
     /// GETB/GETBH/GETBL/GETBS/GETC's data source: `[ROMBR:R14]` (fullsnes
-    /// "GSU MOV Opcodes (Load BYTE from ROM)"). A direct, uncached read —
-    /// this section's banner comment explains why that is this slice's
-    /// accepted simplification.
-    fn rom_data_byte(&self, rom: &[u8]) -> u8 {
-        Self::rom_byte(rom, self.regs.rombr, self.regs.r14())
-    }
-
-    /// GETxx/GETC's ROM-Read-Data Cache stall (ticket W18-04): non-zero
-    /// exactly when this instruction runs before
-    /// [`Gsu::rom_buffer_ready_after`]'s watermark, i.e. immediately after
-    /// R14 or ROMBR changed — see that field's doc.
-    fn rom_buffer_stall_cost(&mut self) -> u32 {
-        if self.regs.instructions_executed < self.regs.rom_buffer_ready_after {
-            self.regs.rom_stall_events += 1;
-            rom_buffer_stall_cycles(self.regs.clsr)
-        } else {
-            0
-        }
-    }
-
-    /// STB/STW/SBK/SM/SMS's RAM-Write-Data Cache stall (ticket W18-04):
-    /// non-zero when this store runs before
-    /// [`Gsu::ram_buffer_ready_after`]'s watermark, i.e. immediately after
-    /// a previous store — see that field's doc. Every caller that reads
-    /// this must also re-arm the watermark for the NEXT store, which this
-    /// method does not do itself (each call site already computes its own
-    /// `instructions_executed + 2`, since some stores need that value
-    /// before the write and some after).
-    fn ram_buffer_stall_cost(&mut self, word: bool) -> u32 {
-        if self.regs.instructions_executed < self.regs.ram_buffer_ready_after {
-            self.regs.ram_stall_events += 1;
-            if word {
-                ram_word_drain_cycles(self.regs.clsr)
-            } else {
-                ram_byte_drain_cycles(self.regs.clsr)
-            }
-        } else {
-            0
-        }
+    /// "GSU MOV Opcodes (Load BYTE from ROM)"), with ROMBR as it was when
+    /// R14 last changed; see [`Gsu::rom_buffer_bank`]. Waits for the load
+    /// that change started.
+    fn rom_data_byte(&mut self, rom: &[u8]) -> u8 {
+        self.wait_rom();
+        Self::rom_byte(rom, self.regs.rom_buffer_bank, self.regs.r14())
     }
 
     /// `[RAMBR:addr]` byte, `0` if there is no GSU RAM (fullsnes "GSU MOV
@@ -1570,71 +1543,46 @@ impl GsuState {
     /// Flush one cache line's pending pixels into the RAM bitmap,
     /// read-modify-write per fullsnes: untouched pixels (`pending` bit
     /// clear) keep whatever value RAM already had, since
-    /// [`Self::plot_pixel_bits`] is only called for set bits. Returns the
-    /// GSU-cycle cost of the RAM bytes this flush actually wrote (ticket
-    /// W18-04: [`ram_byte_drain_cycles`] per written bitplane byte —
-    /// fullsnes "Pixel-Cache"/"Other Caches" give the pixel-cache flush no
-    /// cost of its own beyond "it happens through the RAM-Write-Data
-    /// Cache", so this project charges it exactly like any other RAM byte
-    /// write).
-    fn flush_line_to_ram(&mut self, line: PixelCacheLine) -> u32 {
+    /// [`Self::plot_pixel_bits`] is only called for set bits.
+    ///
+    /// The strip leaves through the RAM bus: one byte per bitplane, and
+    /// twice that when it must merge with old data (fullsnes "Pixel Cache":
+    /// "if less than 8 flags are set, data is merged with old RAM data").
+    fn flush_line_to_ram(&mut self, line: PixelCacheLine) {
         if !line.valid || line.pending == 0 {
-            return 0;
+            return;
         }
         let bpp = Self::bpp_for_scmr(self.regs.scmr);
         let row_addr = self.bitmap_row_addr(line.x_base, line.y);
-        let mut bytes_written = 0u32;
         for i in 0..8u8 {
             if line.pending & (1 << i) != 0 {
                 self.plot_pixel_bits(row_addr, bpp, i, line.colors[usize::from(i)]);
-                bytes_written += u32::from(bpp);
             }
         }
-        bytes_written * ram_byte_drain_cycles(self.regs.clsr)
+        let passes = if line.pending == 0xFF { 1 } else { 2 };
+        self.queue_ram_store(passes * u32::from(bpp));
     }
 
-    /// Flush the primary cache: fullsnes "Pixel-Cache" describes a
-    /// two-stage hand-off (primary -> secondary -> RAM), the secondary
-    /// stage existing so PLOT can keep filling a *new* primary line while
-    /// the old one is still draining to RAM. This project does not model
-    /// that overlap as separate pipeline stages spanning multiple opcodes
-    /// — it performs both hand-offs synchronously within the ONE PLOT/RPIX
-    /// call that triggered them, so `secondary_cache` is always empty
-    /// again immediately after this call returns. Ticket W18-04 gives that
-    /// synchronous flush a real cost instead of a free one: the caller
-    /// (PLOT/RPIX) is charged the summed RAM-write cost of everything
-    /// drained here, which is exactly fullsnes's documented "a PLOT that
-    /// needs the secondary cache while it is still flushing stalls" —
-    /// since nothing here overlaps with a later instruction, the PLOT that
-    /// triggers the flush pays for the whole flush up front rather than a
-    /// later PLOT paying for it piecemeal. Called on flush condition 1) (a
-    /// PLOT to a different 8-aligned segment) and 3) (cache full — all 8
-    /// pending bits set); condition 2) (RPIX) calls this too, then reads
-    /// RAM directly (fullsnes: "RPIX isn't cached, it does always read
-    /// data from RAM").
-    fn flush_primary(&mut self) -> u32 {
-        if !self.regs.primary_cache.valid {
-            return 0;
+    /// Hand the primary cache's strip on to RAM: fullsnes "Pixel-Cache"
+    /// describes primary -> secondary -> RAM, the second stage existing so
+    /// PLOT can fill a new strip while the old one drains, and PLOT waits
+    /// only if that drain is still running. The bytes are written here at
+    /// once; [`Gsu::ram_busy`] stands for the drain, so `secondary_cache`
+    /// is always empty between opcodes. Called when PLOT moves to another
+    /// 8-aligned segment, when all 8 pixels are set, and by RPIX.
+    fn flush_primary(&mut self) {
+        for cache in [&mut self.regs.secondary_cache, &mut self.regs.primary_cache]
+            .map(|c| std::mem::replace(c, PixelCacheLine::EMPTY))
+        {
+            self.flush_line_to_ram(cache);
         }
-        // If the secondary still held an (in this model, always-already-
-        // flushed) line, drain it first — real hardware would WAIT here.
-        let stale_secondary =
-            std::mem::replace(&mut self.regs.secondary_cache, PixelCacheLine::EMPTY);
-        let mut cost = self.flush_line_to_ram(stale_secondary);
-        let primary = std::mem::replace(&mut self.regs.primary_cache, PixelCacheLine::EMPTY);
-        self.regs.secondary_cache = primary;
-        let secondary = std::mem::replace(&mut self.regs.secondary_cache, PixelCacheLine::EMPTY);
-        cost += self.flush_line_to_ram(secondary);
-        cost
     }
 
     /// PLOT (fullsnes "GSU Bitmap Opcodes": `plot [r1,r2],color ;Pixel=COLR,
     /// R1=R1+1`), given the real pixel cache. `por`/`colr`/`scmr` are read
     /// fresh from `self.regs` each call — a title can legally change POR
-    /// (CMODE) between PLOTs. Returns the GSU-cycle cost of any flush this
-    /// PLOT triggered (ticket W18-04; `0` if it only filled the cache).
-    fn exec_plot(&mut self) -> u32 {
-        let mut flush_cost = 0u32;
+    /// (CMODE) between PLOTs.
+    fn exec_plot(&mut self) {
         let x = self.regs.reg(1) as u8;
         let y = self.regs.reg(2) as u8;
         let seg_x = x & 0xF8;
@@ -1645,7 +1593,7 @@ impl GsuState {
         if self.regs.primary_cache.valid
             && (self.regs.primary_cache.x_base != seg_x || self.regs.primary_cache.y != y)
         {
-            flush_cost += self.flush_primary();
+            self.flush_primary();
         }
         if !self.regs.primary_cache.valid {
             self.regs.primary_cache = PixelCacheLine {
@@ -1675,28 +1623,24 @@ impl GsuState {
 
         // Flush condition 3): all 8 cache flags set.
         if self.regs.primary_cache.pending == 0xFF {
-            flush_cost += self.flush_primary();
+            self.flush_primary();
         }
-        flush_cost
     }
 
     /// RPIX (fullsnes "GSU Bitmap Opcodes": `rpix Rd,[r1,r2] ;Rd=Pixel?
     /// FlushPixCache`): force both caches to RAM, then read the pixel at
     /// `(R1,R2)` back from RAM (never from cache — see this method's
-    /// module-doc citation). Returns the reassembled colour and the
-    /// GSU-cycle cost of the force-flush (ticket W18-04) — the caller
-    /// commits the colour to Dreg and sets Z/S, and adds the cost to
-    /// RPIX's own base cost.
-    fn exec_rpix(&mut self) -> (u16, u32) {
-        let flush_cost = self.flush_primary();
+    /// module-doc citation). Returns the colour; the caller commits it to
+    /// Dreg and sets Z/S. The read waits for the flush to finish (fullsnes:
+    /// "this does also WAIT until it is flushed").
+    fn exec_rpix(&mut self) -> u16 {
+        self.flush_primary();
         let x = self.regs.reg(1) as u8;
         let y = self.regs.reg(2) as u8;
         let bpp = Self::bpp_for_scmr(self.regs.scmr);
         let row_addr = self.bitmap_row_addr(x, y);
-        (
-            u16::from(self.read_pixel_bits(row_addr, bpp, x & 7)),
-            flush_cost,
-        )
+        self.charge_ram_load(u32::from(bpp));
+        u16::from(self.read_pixel_bits(row_addr, bpp, x & 7))
     }
 
     /// COLOR/GETC's shared "incoming byte -> COLR" transform (fullsnes
@@ -1724,13 +1668,10 @@ impl GsuState {
     // --- Opcode dispatch ------------------------------------------------
 
     /// Execute one already-fetched opcode byte, fetching any of its own
-    /// operand bytes from `rom`/RAM as needed, and return its documented
-    /// clock count (fullsnes "SNES Cart GSU-n CPU Misc" — recorded per
-    /// ticket W18-02 acceptance #1, not charged; see [`Self::STEP_BUDGET`]'s
-    /// doc). Cited section for every opcode family is given at its match
-    /// arm below.
+    /// operand bytes from `rom`/RAM as needed. The section cited at each
+    /// match arm describes that opcode family.
     #[allow(clippy::too_many_lines)]
-    fn exec_opcode(&mut self, rom: &[u8], op: u8) -> u32 {
+    fn exec_opcode(&mut self, rom: &[u8], op: u8) {
         let alt1 = self.regs.alt1;
         let alt2 = self.regs.alt2;
         let alt3 = self.regs.alt3();
@@ -1739,7 +1680,6 @@ impl GsuState {
             0x00 => self.exec_stop(rom),
             0x01 => {
                 self.regs.reset_prefix_state();
-                1
             }
             0x02 => {
                 // CACHE: fullsnes "Code-Cache Loading Notes": "CACHE sets
@@ -1750,7 +1690,6 @@ impl GsuState {
                 self.regs.cbr = self.regs.regs[15] & 0xFFF0;
                 self.regs.invalidate_code_cache();
                 self.regs.reset_prefix_state();
-                1
             }
 
             // --- Rotate/Shift/Inc/Dec (no ALT variants) ---------------
@@ -1765,7 +1704,6 @@ impl GsuState {
                 self.regs.set_z(result);
                 self.regs.commit_dest(result);
                 self.regs.reset_prefix_state();
-                1
             }
             0x04 => {
                 // ROL: rotate left through carry.
@@ -1777,7 +1715,6 @@ impl GsuState {
                 self.regs.set_zs(result);
                 self.regs.commit_dest(result);
                 self.regs.reset_prefix_state();
-                1
             }
 
             // --- Branches (0x05-0x0F): flags/prefix state UNCHANGED ---
@@ -1795,10 +1732,8 @@ impl GsuState {
                     let v = self.regs.reg(self.regs.sreg);
                     self.regs.commit_to(n, v);
                     self.regs.reset_prefix_state();
-                    2
                 } else {
                     self.regs.dreg = n;
-                    1
                 }
             }
             // --- WITH Rn (prefix): Sreg=Dreg=Rn, B=1 ------------------
@@ -1807,31 +1742,23 @@ impl GsuState {
                 self.regs.sreg = n;
                 self.regs.dreg = n;
                 self.regs.b_flag = true;
-                1
             }
             // --- STW (Rn) / ALT1: STB (Rn) -----------------------------
             0x30..=0x3B => {
                 let n = op & 0x0F;
                 let addr = self.regs.reg(n);
-                // Ticket W18-04: the RAM-Write-Data Cache's stall — see
-                // `Self::ram_buffer_stall_cost`'s doc — read BEFORE this
-                // store re-arms the watermark for the next one.
                 if alt1 {
-                    let stall = self.ram_buffer_stall_cost(false);
+                    self.queue_ram_store(1);
                     let v = self.regs.src() as u8;
                     self.ram_write_byte(addr, v);
                     self.regs.last_ram_addr = addr;
-                    self.regs.ram_buffer_ready_after = self.regs.instructions_executed + 2;
                     self.regs.reset_prefix_state();
-                    2 + stall
                 } else {
-                    let stall = self.ram_buffer_stall_cost(true);
+                    self.queue_ram_store(2);
                     let v = self.regs.src();
                     self.ram_write_word(addr, v);
                     self.regs.last_ram_addr = addr;
-                    self.regs.ram_buffer_ready_after = self.regs.instructions_executed + 2;
                     self.regs.reset_prefix_state();
-                    1 + stall
                 }
             }
             0x3C => {
@@ -1845,20 +1772,16 @@ impl GsuState {
                     self.regs.pending_jump = Some((self.regs.pbr, target));
                 }
                 self.regs.reset_prefix_state();
-                1
             }
             0x3D => {
                 self.regs.alt1 = true;
-                1
             }
             0x3E => {
                 self.regs.alt2 = true;
-                1
             }
             0x3F => {
                 self.regs.alt1 = true;
                 self.regs.alt2 = true;
-                1
             }
 
             // --- LDW (Rn) / ALT1: LDB (Rn) -----------------------------
@@ -1866,37 +1789,34 @@ impl GsuState {
                 let n = op & 0x0F;
                 let addr = self.regs.reg(n);
                 self.observe_ram_read(addr, !alt1);
-                let (v, cost) = if alt1 {
-                    (u16::from(self.ram_read_byte(addr)), 2)
+                let v = if alt1 {
+                    self.charge_ram_load(1);
+                    u16::from(self.ram_read_byte(addr))
                 } else {
-                    (self.ram_read_word(addr), 2)
+                    self.charge_ram_load(2);
+                    self.ram_read_word(addr)
                 };
                 self.regs.commit_dest(v);
                 self.regs.last_ram_addr = addr;
                 self.regs.reset_prefix_state();
-                cost
             }
             // --- PLOT / ALT1(mirrors to ALT3 too): RPIX ---------------
             0x4C => {
-                let cost = if alt1 || alt3 {
+                if alt1 || alt3 {
                     // RPIX: force-flush both pixel caches, then read the
                     // pixel back from RAM (fullsnes: "RPIX isn't cached,
                     // it does always read data from RAM").
                     self.regs.rpix_calls += 1;
-                    let (v, flush_cost) = self.exec_rpix();
+                    let v = self.exec_rpix();
                     self.regs.commit_dest(v);
                     self.regs.set_zs(v);
-                    20 + flush_cost
                 } else {
                     // PLOT: fullsnes "Pixel=COLR, R1=R1+1", through the
-                    // real pixel cache (ticket W18-03), plus ticket
-                    // W18-04's flush cost if this PLOT triggered one.
+                    // real pixel cache (ticket W18-03).
                     self.regs.plot_calls += 1;
-                    let flush_cost = self.exec_plot();
-                    2 + flush_cost
-                };
+                    self.exec_plot();
+                }
                 self.regs.reset_prefix_state();
-                cost
             }
             0x4D => {
                 // SWAP: Rd = Rs ROR 8.
@@ -1905,41 +1825,36 @@ impl GsuState {
                 self.regs.set_zs(result);
                 self.regs.commit_dest(result);
                 self.regs.reset_prefix_state();
-                1
             }
             // --- COLOR / ALT1(mirrors ALT3): CMODE --------------------
             0x4E => {
-                let cost = if alt1 || alt3 {
+                if alt1 || alt3 {
                     self.regs.por = (self.regs.src() as u8) & 0x1F;
-                    2
                 } else {
                     let incoming = self.regs.src() as u8;
                     self.write_colr(incoming);
-                    1
-                };
+                }
                 self.regs.reset_prefix_state();
-                cost
             }
             0x4F => {
                 let result = !self.regs.src();
                 self.regs.set_zs(result);
                 self.regs.commit_dest(result);
                 self.regs.reset_prefix_state();
-                1
             }
 
             // --- ADD/ADC family ----------------------------------------
             0x50..=0x5F => {
                 let n = op & 0x0F;
                 let rs = self.regs.src();
-                let (operand, cin, cost) = if alt3 {
-                    (u16::from(n), u16::from(self.regs.cy_flag()), 2)
+                let (operand, cin) = if alt3 {
+                    (u16::from(n), u16::from(self.regs.cy_flag()))
                 } else if alt1 {
-                    (self.regs.reg(n), u16::from(self.regs.cy_flag()), 2)
+                    (self.regs.reg(n), u16::from(self.regs.cy_flag()))
                 } else if alt2 {
-                    (u16::from(n), 0, 2)
+                    (u16::from(n), 0)
                 } else {
-                    (self.regs.reg(n), 0, 1)
+                    (self.regs.reg(n), 0)
                 };
                 let sum = u32::from(rs) + u32::from(operand) + u32::from(cin);
                 let result = sum as u16;
@@ -1948,20 +1863,19 @@ impl GsuState {
                 self.regs.set_zs(result);
                 self.regs.commit_dest(result);
                 self.regs.reset_prefix_state();
-                cost
             }
             // --- SUB/SBC/CMP family --------------------------------------
             0x60..=0x6F => {
                 let n = op & 0x0F;
                 let rs = self.regs.src();
-                let (operand, borrow_in, cost, is_cmp) = if alt3 {
-                    (self.regs.reg(n), 0u16, 2, true)
+                let (operand, borrow_in, is_cmp) = if alt3 {
+                    (self.regs.reg(n), 0u16, true)
                 } else if alt1 {
-                    (self.regs.reg(n), u16::from(!self.regs.cy_flag()), 2, false)
+                    (self.regs.reg(n), u16::from(!self.regs.cy_flag()), false)
                 } else if alt2 {
-                    (u16::from(n), 0, 2, false)
+                    (u16::from(n), 0, false)
                 } else {
-                    (self.regs.reg(n), 0, 1, false)
+                    (self.regs.reg(n), 0, false)
                 };
                 let result = rs.wrapping_sub(operand).wrapping_sub(borrow_in);
                 let no_borrow = u32::from(rs) >= u32::from(operand) + u32::from(borrow_in);
@@ -1972,7 +1886,6 @@ impl GsuState {
                     self.regs.commit_dest(result);
                 }
                 self.regs.reset_prefix_state();
-                cost
             }
 
             // --- MERGE --------------------------------------------------
@@ -1986,64 +1899,60 @@ impl GsuState {
                 self.regs.set_flag_bit(0x0002, result & 0xF0F0 != 0); // Z (sic — set when NONzero)
                 self.regs.commit_dest(result);
                 self.regs.reset_prefix_state();
-                1
             }
             // --- AND/BIC family (n=1..15) -------------------------------
             0x71..=0x7F => {
                 let n = op & 0x0F;
                 let rs = self.regs.src();
-                let (result, cost) = match (alt1, alt2) {
-                    (false, false) => (rs & self.regs.reg(n), 1),
-                    (true, false) => (rs & !self.regs.reg(n), 2),
-                    (false, true) => (rs & u16::from(n), 2),
-                    (true, true) => (rs & !u16::from(n), 2),
+                let result = match (alt1, alt2) {
+                    (false, false) => rs & self.regs.reg(n),
+                    (true, false) => rs & !self.regs.reg(n),
+                    (false, true) => rs & u16::from(n),
+                    (true, true) => rs & !u16::from(n),
                 };
                 self.regs.set_zs(result);
                 self.regs.commit_dest(result);
                 self.regs.reset_prefix_state();
-                cost
             }
 
             // --- MULT/UMULT family ---------------------------------------
             0x80..=0x8F => {
+                self.charge_multiply(1, 0);
                 let n = op & 0x0F;
                 let rs_lsb = (self.regs.src() as u8) as i32;
                 let rs_lsb_u = i32::from(self.regs.src() as u8);
-                let (result, cost) = match (alt1, alt2) {
+                let result = match (alt1, alt2) {
                     (false, false) => {
                         let rn = i32::from((self.regs.reg(n) as u8) as i8);
-                        (((rs_lsb as i8 as i32) * rn) as i16 as u16, 1)
+                        ((rs_lsb as i8 as i32) * rn) as i16 as u16
                     }
                     (true, false) => {
                         let rn = i32::from(self.regs.reg(n) as u8);
-                        ((rs_lsb_u * rn) as u16, 2)
+                        (rs_lsb_u * rn) as u16
                     }
                     (false, true) => {
                         let rn = i32::from(n);
-                        (((rs_lsb as i8 as i32) * rn) as i16 as u16, 2)
+                        ((rs_lsb as i8 as i32) * rn) as i16 as u16
                     }
                     (true, true) => {
                         let rn = i32::from(n);
-                        ((rs_lsb_u * rn) as u16, 2)
+                        (rs_lsb_u * rn) as u16
                     }
                 };
                 self.regs.set_zs(result);
                 self.regs.commit_dest(result);
                 self.regs.reset_prefix_state();
-                cost
             }
 
             // --- SBK / LINK / SEX / ASR / ROR / JMP / LOB / FMULT ------
             0x90 => {
                 // SBK: writeback to the RAM-Address-Cache's memorized
                 // address — same RAM-Write-Data Cache stall as STW/STB.
-                let stall = self.ram_buffer_stall_cost(true);
+                self.queue_ram_store(2);
                 let addr = self.regs.last_ram_addr;
                 let v = self.regs.src();
                 self.ram_write_word(addr, v);
-                self.regs.ram_buffer_ready_after = self.regs.instructions_executed + 2;
                 self.regs.reset_prefix_state();
-                2 + stall
             }
             0x91..=0x94 => {
                 // LINK #n: R11 = R15 + n. `regs[15]` already points at the
@@ -2054,33 +1963,30 @@ impl GsuState {
                 let target = self.regs.regs[15].wrapping_add(n);
                 self.regs.commit_to(11, target);
                 self.regs.reset_prefix_state();
-                1
             }
             0x95 => {
                 let v = ((self.regs.src() as u8) as i8) as i16 as u16;
                 self.regs.set_zs(v);
                 self.regs.commit_dest(v);
                 self.regs.reset_prefix_state();
-                1
             }
             0x96 => {
                 let rs = self.regs.src() as i16;
                 let cy = rs & 1 != 0;
-                let (result, cost) = if alt1 || alt3 {
+                let result = if alt1 || alt3 {
                     // DIV2: fullsnes "Rd=Rs SAR 1, Rd=0 if Rs=-1".
                     if rs == -1 {
-                        (0u16, 2)
+                        0u16
                     } else {
-                        ((rs >> 1) as u16, 2)
+                        (rs >> 1) as u16
                     }
                 } else {
-                    ((rs >> 1) as u16, 1)
+                    (rs >> 1) as u16
                 };
                 self.regs.set_cy(cy);
                 self.regs.set_zs(result);
                 self.regs.commit_dest(result);
                 self.regs.reset_prefix_state();
-                cost
             }
             0x97 => {
                 let rs = self.regs.src();
@@ -2091,11 +1997,10 @@ impl GsuState {
                 self.regs.set_zs(result);
                 self.regs.commit_dest(result);
                 self.regs.reset_prefix_state();
-                1
             }
             0x98..=0x9D => {
                 let n = op & 0x0F;
-                let cost = if alt1 || alt3 {
+                if alt1 || alt3 {
                     // LJMP Rn: fullsnes "jmp Rn:Rs ;R15=Rs, PBR=Rn". Ticket
                     // W18-04: "LJMP sets CBR to R15 AND FFF0h (whereas
                     // R15=jump target address)" and empties every cache
@@ -2110,14 +2015,11 @@ impl GsuState {
                     self.regs.pending_jump = Some((new_pbr, new_pc));
                     self.regs.cbr = new_pc & 0xFFF0;
                     self.regs.invalidate_code_cache();
-                    2
                 } else {
                     let new_pc = self.regs.reg(n);
                     self.regs.pending_jump = Some((self.regs.pbr, new_pc));
-                    1
-                };
+                }
                 self.regs.reset_prefix_state();
-                cost
             }
             0x9E => {
                 // LOB: Rd=Rs AND FFh, but SF is bit7 of the BYTE result
@@ -2127,17 +2029,16 @@ impl GsuState {
                 self.regs.set_z(result);
                 self.regs.commit_dest(result);
                 self.regs.reset_prefix_state();
-                1
             }
             0x9F => {
+                self.charge_multiply(7, 3);
                 let rs = i32::from(self.regs.src() as i16);
                 let r6 = i32::from(self.regs.reg(6) as i16);
                 let product = rs * r6;
                 let high = (product >> 16) as u16;
-                let cost = if alt1 || alt3 {
+                if alt1 || alt3 {
                     // LMULT: Rd:R4 = full 32-bit product.
                     self.regs.commit_to(4, product as u16);
-                    2
                 } else {
                     // FMULT: fullsnes warns Dreg=R4 misbehaves on real
                     // hardware ("this will reportedly leave R4
@@ -2146,13 +2047,15 @@ impl GsuState {
                     // to rely on that erratum, and doing so would make an
                     // ordinary FMULT into R4 silently wrong for everyone
                     // else.
-                    1
                 };
                 self.regs.commit_dest(high);
-                self.regs.set_cy(false); // undocumented; see module notes
+                // fullsnes marks C as changed but not how; a black-box trace
+                // of Mesen shows product bit 15 (0F20h * 9400h =
+                // F99E8000h sets it), so `FMULT; ROL` keeps the first
+                // fraction bit.
+                self.regs.set_cy(product & 0x8000 != 0);
                 self.regs.set_zs(high);
                 self.regs.reset_prefix_state();
-                cost
             }
 
             // --- IBT Rn,#pp / ALT1: LMS Rn,(kk) --------------------------
@@ -2164,32 +2067,28 @@ impl GsuState {
             // from RAM)": "3D An kk LMS Rn,(yy)" vs "3E An kk SMS (yy),Rn").
             0xA0..=0xAF => {
                 let n = op & 0x0F;
-                let cost = if alt2 && !alt1 {
+                if alt2 && !alt1 {
                     let kk = self.fetch_byte(rom);
                     let addr = u16::from(kk) * 2;
-                    let stall = self.ram_buffer_stall_cost(true);
+                    self.queue_ram_store(2);
                     // SMS's data register is `Rn` (the opcode nibble
                     // itself), not Sreg — fullsnes "mov [ramb:kk*2],Rn".
                     self.ram_write_word(addr, self.regs.reg(n));
                     self.regs.last_ram_addr = addr;
-                    self.regs.ram_buffer_ready_after = self.regs.instructions_executed + 2;
-                    8 + stall
                 } else if alt1 || alt3 {
                     let kk = self.fetch_byte(rom);
                     let addr = u16::from(kk) * 2;
                     self.observe_ram_read(addr, true);
+                    self.charge_ram_load(2);
                     let v = self.ram_read_word(addr);
                     self.regs.commit_to(n, v);
                     self.regs.last_ram_addr = addr;
-                    10
                 } else {
                     let pp = self.fetch_byte(rom);
                     let v = (pp as i8) as i16 as u16;
                     self.regs.commit_to(n, v);
-                    2
-                };
+                }
                 self.regs.reset_prefix_state();
-                cost
             }
 
             // --- FROM Rn (prefix) / MOVES Rd,Rs (if B set) --------------
@@ -2208,10 +2107,8 @@ impl GsuState {
                     self.regs.set_zs(v);
                     self.regs.commit_to(self.regs.dreg, v);
                     self.regs.reset_prefix_state();
-                    2
                 } else {
                     self.regs.sreg = n;
-                    1
                 }
             }
             0xC0 => {
@@ -2221,23 +2118,21 @@ impl GsuState {
                 self.regs.set_z(result);
                 self.regs.commit_dest(result);
                 self.regs.reset_prefix_state();
-                1
             }
             // --- OR/XOR family (n=1..15; XOR is fullsnes's documented-
             // undocumented pair, "GSU Undoc opcodes") ---------------------
             0xC1..=0xCF => {
                 let n = op & 0x0F;
                 let rs = self.regs.src();
-                let (result, cost) = match (alt1, alt2) {
-                    (false, false) => (rs | self.regs.reg(n), 1),
-                    (true, false) => (rs ^ self.regs.reg(n), 2),
-                    (false, true) => (rs | u16::from(n), 2),
-                    (true, true) => (rs ^ u16::from(n), 2),
+                let result = match (alt1, alt2) {
+                    (false, false) => rs | self.regs.reg(n),
+                    (true, false) => rs ^ self.regs.reg(n),
+                    (false, true) => rs | u16::from(n),
+                    (true, true) => rs ^ u16::from(n),
                 };
                 self.regs.set_zs(result);
                 self.regs.commit_dest(result);
                 self.regs.reset_prefix_state();
-                cost
             }
             // --- INC Rn (n=0..14) / GETC / ALT2: RAMB / ALT3: ROMB ------
             0xD0..=0xDE => {
@@ -2246,30 +2141,24 @@ impl GsuState {
                 self.regs.set_zs(v);
                 self.regs.commit_to(n, v);
                 self.regs.reset_prefix_state();
-                1
             }
             0xDF => {
-                let cost = if alt3 {
-                    // ROMB: fullsnes "Other Caches" lists "ROMBR is
-                    // changed" among the ROM-Read-Data Cache's documented
-                    // WAIT triggers (ticket W18-04) — same watermark bump
-                    // as an R14 write.
+                if alt3 {
+                    // ROMB and RAMB wait for a transfer under way: fullsnes
+                    // "Other Caches" lists both registers' changes among
+                    // the documented WAITs.
+                    self.wait_rom();
                     self.regs.rombr = self.regs.src() as u8;
-                    self.regs.rom_buffer_ready_after = self.regs.instructions_executed + 2;
-                    2
                 } else if alt2 {
+                    self.wait_ram();
                     self.regs.rambr = (self.regs.src() as u8) & 0x01;
-                    2
                 } else {
                     // GETC (ALT1 has no documented form, so it falls back
                     // to base per fullsnes's "ignored prefixes" rule).
                     let incoming = self.rom_data_byte(rom);
-                    let stall = self.rom_buffer_stall_cost();
                     self.write_colr(incoming);
-                    2 + stall
-                };
+                }
                 self.regs.reset_prefix_state();
-                cost
             }
             // --- DEC Rn (n=0..14) / GETB family --------------------------
             0xE0..=0xEE => {
@@ -2278,53 +2167,51 @@ impl GsuState {
                 self.regs.set_zs(v);
                 self.regs.commit_to(n, v);
                 self.regs.reset_prefix_state();
-                1
             }
             0xEF => {
                 let byte = self.rom_data_byte(rom);
-                let stall = self.rom_buffer_stall_cost();
-                let cur = self.regs.reg(self.regs.dreg);
+                // The byte GETBH/GETBL keep comes from Sreg, not Dreg:
+                // fullsnes writes "movb Rd.hi,[romb:r14] ;lo=unchanged",
+                // which only holds after WITH (Sreg = Dreg). With
+                // `GETB; TO R9; GETBH` a black-box run of Mesen puts R0's
+                // low byte in R9.
+                let kept = self.regs.src();
                 let v = match (alt1, alt2) {
                     (false, false) => u16::from(byte), // GETB: zero-expand
-                    (true, false) => (cur & 0x00FF) | (u16::from(byte) << 8), // GETBH
-                    (false, true) => (cur & 0xFF00) | u16::from(byte), // GETBL
+                    (true, false) => (kept & 0x00FF) | (u16::from(byte) << 8), // GETBH
+                    (false, true) => (kept & 0xFF00) | u16::from(byte), // GETBL
                     (true, true) => (byte as i8) as i16 as u16, // GETBS
                 };
                 self.regs.commit_dest(v);
                 self.regs.reset_prefix_state();
-                2 + stall
             }
             // --- IWT Rn,#yyxx / ALT1: LM Rn,(hilo) / ALT2: SM (hilo),Rn --
             0xF0..=0xFF => {
                 let n = op & 0x0F;
-                let cost = if alt2 && !alt1 {
+                if alt2 && !alt1 {
                     let lo = self.fetch_byte(rom);
                     let hi = self.fetch_byte(rom);
                     let addr = u16::from_le_bytes([lo, hi]);
-                    let stall = self.ram_buffer_stall_cost(true);
+                    self.queue_ram_store(2);
                     // SM's data register is `Rn`, not Sreg — same as SMS.
                     self.ram_write_word(addr, self.regs.reg(n));
                     self.regs.last_ram_addr = addr;
-                    self.regs.ram_buffer_ready_after = self.regs.instructions_executed + 2;
-                    9 + stall
                 } else if alt1 || alt3 {
                     let lo = self.fetch_byte(rom);
                     let hi = self.fetch_byte(rom);
                     let addr = u16::from_le_bytes([lo, hi]);
                     self.observe_ram_read(addr, true);
+                    self.charge_ram_load(2);
                     let v = self.ram_read_word(addr);
                     self.regs.commit_to(n, v);
                     self.regs.last_ram_addr = addr;
-                    11
                 } else {
                     let xx = self.fetch_byte(rom);
                     let yy = self.fetch_byte(rom);
                     let v = u16::from_le_bytes([xx, yy]);
                     self.regs.commit_to(n, v);
-                    3
-                };
+                }
                 self.regs.reset_prefix_state();
-                cost
             }
         }
     }
@@ -2338,7 +2225,7 @@ impl GsuState {
     /// as documented. The MC1/GSU1 "STOP after a RAM write hangs" erratum
     /// is not modelled — no cycle-accurate bus state exists this slice to
     /// detect it.
-    fn exec_stop(&mut self, rom: &[u8]) -> u32 {
+    fn exec_stop(&mut self, rom: &[u8]) {
         let _prefetched = self.fetch_byte(rom);
         if self.regs.sfr & 0x0020 != 0 {
             self.regs.go_clear_events += 1;
@@ -2348,7 +2235,6 @@ impl GsuState {
         self.regs.sfr |= 0x8000; // IRQ=1, unconditionally (see `irq_pending`'s doc)
         self.regs.reset_prefix_state();
         self.observe_stop();
-        1
     }
 
     /// The eleven `Bxx` branch opcodes (`$05`-`$0F`): fetch the signed
@@ -2361,7 +2247,7 @@ impl GsuState {
     /// JMP/LJMP/Dreg=R15. Prefix state (Sreg/Dreg/ALT1/ALT2/B) is
     /// deliberately left untouched — fullsnes "GSU Prefix Opcodes": "Bxx
     /// addr...branch opcodes (no change)".
-    fn exec_branch(&mut self, rom: &[u8], op: u8) -> u32 {
+    fn exec_branch(&mut self, rom: &[u8], op: u8) {
         let disp = self.fetch_byte(rom) as i8;
         let taken = match op {
             0x05 => true,                                      // BRA
@@ -2381,7 +2267,6 @@ impl GsuState {
             let target = self.regs.regs[15].wrapping_add_signed(i16::from(disp));
             self.regs.pending_jump = Some((self.regs.pbr, target));
         }
-        2
     }
 }
 
@@ -2573,17 +2458,39 @@ mod exec_tests {
         bytes.resize(0x101, 0);
         bytes[0x100] = 0x80; // the byte GETxx will read: sign bit set
         let (mut g, rom) = program(&bytes);
-        g.regs.regs[1] = 0x00FF; // GETBH must preserve the low byte
-        g.regs.regs[2] = 0xFF00; // GETBL must preserve the high byte
+        // GETBH/GETBL keep the other byte of Sreg (R0 here), not of Dreg.
+        g.regs.regs[1] = 0x00FF;
+        g.regs.regs[2] = 0xFF00;
         step_n(&mut g, &rom, 1); // IWT R14,#0100h (self-contained: 1 opcode)
         step_n(&mut g, &rom, 2); // TO R0; GETB
         assert_eq!(g.regs.reg(0), 0x0080, "GETB zero-expands");
+        g.regs.regs[0] = 0x1234;
         step_n(&mut g, &rom, 3); // TO R1; ALT1; GETBH
-        assert_eq!(g.regs.reg(1), 0x80FF, "GETBH keeps R1.lo");
+        assert_eq!(g.regs.reg(1), 0x8034, "GETBH keeps R0.lo");
         step_n(&mut g, &rom, 3); // TO R2; ALT2; GETBL
-        assert_eq!(g.regs.reg(2), 0xFF80, "GETBL keeps R2.hi");
+        assert_eq!(g.regs.reg(2), 0x1280, "GETBL keeps R0.hi");
         step_n(&mut g, &rom, 3); // TO R3; ALT3; GETBS
         assert_eq!(g.regs.reg(3), 0xFF80, "GETBS sign-expands");
+    }
+
+    /// fullsnes "Other Caches": after `ROMB` alone, "following GETxx will
+    /// receive [OldROMBR:R14] rather than [NewROMBR:R14]"; the next change
+    /// of R14 fetches from the new bank. Wall-column renderers rely on it.
+    #[test]
+    fn getb_right_after_romb_still_reads_the_old_bank() {
+        // IWT R14,#0100h; ALT3; ROMB; GETB; INC R14; GETB
+        let mut bytes = vec![0xFE, 0x00, 0x01, 0x3F, 0xDF, 0xEF, 0xDE, 0xEF];
+        bytes.resize(0x8102, 0);
+        bytes[0x0100] = 0x11;
+        bytes[0x8100] = 0x22;
+        bytes[0x8101] = 0x33;
+        let (mut g, rom) = program(&bytes);
+        g.regs.regs[0] = 1; // ROMB's source: bank 1
+        step_n(&mut g, &rom, 4);
+        assert_eq!(g.regs.rombr, 1);
+        assert_eq!(g.regs.reg(0), 0x11);
+        step_n(&mut g, &rom, 2);
+        assert_eq!(g.regs.reg(0), 0x33);
     }
 
     #[test]
@@ -2909,6 +2816,22 @@ mod exec_tests {
         step_n(&mut g, &rom, 3); // LMULT: Rd:R4 = 20000 = 0x4E20
         assert_eq!(g.regs.reg(1), 0x0000);
         assert_eq!(g.regs.reg(4), 0x4E20);
+        assert!(!g.regs.cy_flag(), "product bit 15 is clear");
+    }
+
+    /// FMULT leaves product bit 15 in the carry, so `FMULT; ROL` yields the
+    /// high word doubled with that bit shifted in (values from a trace of
+    /// a game doing exactly this).
+    #[test]
+    fn fmult_puts_product_bit_15_in_the_carry() {
+        let (mut g, rom) = program(&[0x9F, 0x04]); // FMULT; ROL
+        g.regs.regs[0] = 0x0F20;
+        g.regs.regs[6] = 0x9400;
+        step_n(&mut g, &rom, 1);
+        assert_eq!(g.regs.reg(0), 0xF99E);
+        assert!(g.regs.cy_flag());
+        step_n(&mut g, &rom, 1);
+        assert_eq!(g.regs.reg(0), 0xF33D);
     }
 
     // --- JMP/Prefix opcodes (fullsnes "CPU JMP and Prefix Opcodes") -----
@@ -2965,6 +2888,22 @@ mod exec_tests {
             0x1234,
             "pending jump overwrites R15 with the target verbatim"
         );
+    }
+
+    /// LJMP empties the code cache, but its delay slot is still the old
+    /// bank's byte. The new bank's byte at the same address must not be
+    /// shadowed by it (a title that hops between banks hangs when it is).
+    #[test]
+    fn an_ljmp_delay_slot_does_not_enter_the_new_banks_code_cache() {
+        let mut bytes = vec![0x21, 0x3D, 0x98, 0x01]; // WITH R1; LJMP R8; NOP
+        bytes.resize(0x8000, 0);
+        bytes.extend([0x01, 0x01, 0x01, 0xD3]); // 01:0000 NOP x3; INC R3
+        let (mut g, rom) = program(&bytes);
+        g.regs.regs[8] = 0x01;
+        step_n(&mut g, &rom, 4);
+        assert_eq!((g.regs.pbr, g.regs.reg(15)), (1, 0));
+        step_n(&mut g, &rom, 4);
+        assert_eq!(g.regs.reg(3), 1);
     }
 
     /// Ticket W30-00: a multi-byte opcode in a delay slot takes only its
@@ -3146,7 +3085,6 @@ mod exec_tests {
             rom_len: g.rom_len,
             ram_len: g.ram_len,
             credit: g.credit,
-            fetch_extra_cost: 0,
             poly: None,
         };
         step_n(&mut g, &rom, 3);
@@ -3224,7 +3162,7 @@ mod exec_tests {
         // immediately (a real title re-reads via decrementing R1, or via
         // GETC-style bookkeeping — this test just wants the same address).
         g.regs.regs[1] = 5;
-        let (v, _) = g.exec_rpix();
+        let v = g.exec_rpix();
         assert_eq!(v, 2, "RPIX reassembled the 2bpp colour PLOT wrote");
     }
 
@@ -3246,9 +3184,9 @@ mod exec_tests {
         g.regs.colr = 0b11; // non-zero -> must be plotted
         g.exec_plot();
         g.regs.regs[1] = 0;
-        assert_eq!(g.exec_rpix().0, 0, "color-0 PLOT never touched RAM");
+        assert_eq!(g.exec_rpix(), 0, "color-0 PLOT never touched RAM");
         g.regs.regs[1] = 1;
-        assert_eq!(g.exec_rpix().0, 0b11, "the neighbour still plotted fine");
+        assert_eq!(g.exec_rpix(), 0b11, "the neighbour still plotted fine");
     }
 
     /// POR bit1 (Dither): fullsnes "if (r1.bit0 XOR r2.bit0)=1 then
@@ -3267,10 +3205,10 @@ mod exec_tests {
         g.regs.regs[1] = 1; // X=1, Y=0 -> parity 1 -> dithered (high nibble)
         g.exec_plot();
         g.regs.regs[1] = 0;
-        assert_eq!(g.exec_rpix().0, 0x4, "even parity: COLR's low nibble");
+        assert_eq!(g.exec_rpix(), 0x4, "even parity: COLR's low nibble");
         g.regs.regs[1] = 1;
         assert_eq!(
-            g.exec_rpix().0,
+            g.exec_rpix(),
             0xB,
             "odd parity: COLR's high nibble (dithered)"
         );
@@ -3294,12 +3232,12 @@ mod exec_tests {
         g.exec_plot();
         g.regs.regs[1] = 0;
         assert_eq!(
-            g.exec_rpix().0,
+            g.exec_rpix(),
             0,
             "freeze-high made 0xA0 read as transparent"
         );
         g.regs.regs[1] = 1;
-        assert_eq!(g.exec_rpix().0, 0xA1);
+        assert_eq!(g.exec_rpix(), 0xA1);
     }
 
     /// COLOR/GETC's POR bit2 (High-Nibble)/bit3 (Freeze-High) transform
@@ -3354,7 +3292,7 @@ mod exec_tests {
         // The new segment (tile 1, x=8) is still only cached.
         g.regs.regs[1] = 8;
         assert_eq!(
-            g.exec_rpix().0,
+            g.exec_rpix(),
             0b01,
             "RPIX flushes+reads the new segment too"
         );
@@ -3386,7 +3324,7 @@ mod exec_tests {
             g.regs.regs[1] = x;
             g.regs.regs[2] = y;
             assert_eq!(
-                g.exec_rpix().0,
+                g.exec_rpix(),
                 u16::from(expected),
                 "scmr={scmr:#04x} x={x} y={y}"
             );
@@ -3410,7 +3348,7 @@ mod exec_tests {
             g.exec_plot();
             g.regs.regs[1] = 130;
             g.regs.regs[2] = 200;
-            assert_eq!(g.exec_rpix().0, 0b10, "scmr={scmr:#04x}");
+            assert_eq!(g.exec_rpix(), 0b10, "scmr={scmr:#04x}");
         }
     }
 
@@ -3473,7 +3411,6 @@ mod exec_tests {
             rom_len: a.rom_len,
             ram_len: a.ram_len,
             credit: a.credit,
-            fetch_extra_cost: 0,
             poly: None,
         };
 
@@ -3501,10 +3438,8 @@ mod exec_tests {
     /// Mark `rom[0..len]` (bank `$00`, `PBR=0`, default `CBR=0`) as already
     /// code-cached, bypassing [`GsuState::fetch_byte`]'s normal fill path.
     /// The ROM-buffer/RAM-buffer stall tests below use this so their
-    /// programs' OWN opcode/operand bytes are cache hits throughout (cost
-    /// `0` surcharge), isolating exactly the documented stall cost this
-    /// project's [`CACHE_MISS_EXTRA_GSU_CYCLES`] surcharge would otherwise
-    /// mix in on every byte's first fetch.
+    /// programs' OWN opcode/operand bytes are cache hits throughout,
+    /// isolating the cost under test from the cache-line loads.
     fn prime_cache(g: &mut GsuState, rom: &[u8], len: usize) {
         g.regs.cache[..len].copy_from_slice(&rom[..len]);
         g.regs.cache_valid[..len].fill(true);
@@ -3523,10 +3458,8 @@ mod exec_tests {
         let miss_cost = g.regs.last_cost();
         assert_eq!(
             miss_cost,
-            1 + CACHE_MISS_EXTRA_GSU_CYCLES,
-            "NOP's base cost (1, cache-hit-assumed) plus the documented \
-             cache-miss surcharge (fullsnes CPU Misc: uncached opcode-byte \
-             read is 3 cycles vs a cached 1)"
+            1 + 16 * 3,
+            "a whole 16-byte line at 3 cycles a byte, then NOP's own cycle"
         );
         g.regs.regs[15] = 1; // re-fetch the exact same byte
         step_n(&mut g, &rom, 1);
@@ -3549,17 +3482,12 @@ mod exec_tests {
         step_n(&mut g, &rom, 1); // GETB immediately after -> stalls
         assert_eq!(
             g.regs.last_cost(),
-            2 + 3,
-            "GETB's base cost (2) plus the documented 3-cycle-at-10MHz \
-             ROM-buffer stall (fullsnes CPU Misc \"Uncached ROM/RAM-Read- \
-             Timings\": \"ROM Read: ...3 cycles per byte at 10MHz\")"
+            3,
+            "the ROM read takes 3 cycles at 10 MHz (fullsnes CPU Misc); \
+             GETB's own cycle overlaps the first"
         );
-        step_n(&mut g, &rom, 1); // GETB one instruction later -> ready
-        assert_eq!(
-            g.regs.last_cost(),
-            2,
-            "the background load had a full instruction to finish"
-        );
+        step_n(&mut g, &rom, 1); // GETB again: the byte is there
+        assert_eq!(g.regs.last_cost(), 1);
     }
 
     #[test]
@@ -3577,10 +3505,60 @@ mod exec_tests {
         step_n(&mut g, &rom, 1); // STW (R1) again, immediately
         assert_eq!(
             g.regs.last_cost(),
-            1 + 10,
-            "documented 10-cycle-per-word RAM write stall (fullsnes CPU \
-             Misc: \"RAM Write: 10 cycles per word at 21MHz\")"
+            6,
+            "a word needs two 3-cycle byte writes at 10 MHz; the second \
+             store's own cycle overlaps the first"
         );
+    }
+
+    /// The clocks fullsnes lists, prefix and operand bytes included.
+    #[test]
+    fn documented_opcode_clocks_from_a_filled_cache() {
+        let cost = |bytes: &[u8], opcodes: usize, high_speed: bool| {
+            let (mut g, rom) = program(bytes);
+            prime_cache(&mut g, &rom, bytes.len());
+            if high_speed {
+                g.regs.write(0x3037, 0x20);
+            }
+            (0..opcodes)
+                .map(|_| {
+                    step_n(&mut g, &rom, 1);
+                    g.regs.last_cost()
+                })
+                .sum::<u32>()
+        };
+        assert_eq!(cost(&[0x51], 1, false), 1, "ADD R1");
+        assert_eq!(cost(&[0x3E, 0x51], 2, false), 2, "ADD #1");
+        assert_eq!(cost(&[0xF1, 0, 0], 1, false), 3, "IWT");
+        assert_eq!(cost(&[0x41], 1, false), 7, "LDW (R1)");
+        assert_eq!(cost(&[0x81], 1, false), 2, "MULT, standard speed");
+        assert_eq!(cost(&[0x81], 1, true), 1, "MULT, high speed");
+        assert_eq!(cost(&[0x9F], 1, false), 8, "FMULT, standard speed");
+        assert_eq!(cost(&[0x3D, 0x9F], 2, true), 5, "LMULT, high speed");
+    }
+
+    /// A finished strip of 8 pixels leaves as one byte per bitplane while
+    /// the chip runs on; a partial strip needs a read and a write.
+    #[test]
+    fn a_pixel_strip_drains_in_the_background() {
+        let bytes = [0x4C; 16];
+        for (x, busy) in [(0u16, 2 * 3), (4, 0)] {
+            let (mut g, rom) = program(&bytes);
+            prime_cache(&mut g, &rom, bytes.len());
+            g.regs.colr = 1;
+            g.regs.regs[1] = x;
+            step_n(&mut g, &rom, 8);
+            assert_eq!(g.regs.last_cost(), 1, "PLOT itself does not wait");
+            if busy > 0 {
+                assert_eq!(g.regs.ram_busy, busy, "2 bitplanes, 3 cycles each");
+            }
+        }
+        let (mut g, rom) = program(&[0x4C, 0x4C, 0x4C]);
+        prime_cache(&mut g, &rom, 3);
+        g.regs.colr = 1;
+        g.regs.regs[1] = 7;
+        step_n(&mut g, &rom, 2); // the second PLOT starts a new strip
+        assert_eq!(g.regs.ram_busy, 2 * 2 * 3);
     }
 
     #[test]
@@ -3659,7 +3637,6 @@ mod exec_tests {
             rom_len: a.rom_len,
             ram_len: a.ram_len,
             credit: a.credit,
-            fetch_extra_cost: 0,
             poly: None,
         };
 
@@ -3688,17 +3665,13 @@ mod exec_tests {
         a.regs.save(&mut StateOut::new(&mut stream)).expect("save");
         let mut restored = Gsu::new(rf_cart::SuperFxVersion::Gsu2);
         restored.load(&mut StateIn::new(&mut stream)).expect("load");
-        assert_eq!(
-            restored.rom_buffer_ready_after,
-            a.regs.rom_buffer_ready_after
-        );
+        assert_eq!(restored.rom_busy, a.regs.rom_busy);
         let mut b = GsuState {
             regs: restored,
             ram: a.ram.clone(),
             rom_len: a.rom_len,
             ram_len: a.ram_len,
             credit: a.credit,
-            fetch_extra_cost: 0,
             poly: None,
         };
 
@@ -3708,13 +3681,6 @@ mod exec_tests {
             a.regs.last_cost(),
             b.regs.last_cost(),
             "restored copy stalls exactly like the uninterrupted run"
-        );
-        assert_eq!(
-            a.regs.last_cost(),
-            2 + 3 + CACHE_MISS_EXTRA_GSU_CYCLES,
-            "GETB's base cost, the documented ROM-buffer stall, and this \
-             GETB opcode byte's own first-touch code-cache miss (offset 3 \
-             was never executed before this step in either copy)"
         );
     }
 

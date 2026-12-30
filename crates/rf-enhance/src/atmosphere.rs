@@ -718,6 +718,7 @@ mod tests {
             op: ColorMathOp::None,
             fixed: false,
             main_black: false,
+            direct: None,
         }
     }
 
@@ -776,6 +777,7 @@ mod tests {
                     op: this_op,
                     fixed: false,
                     main_black: false,
+                    direct: None,
                 });
             }
         }

@@ -5385,3 +5385,34 @@ stories, 10 decisions).
   debugger panel yet. Documented losses: cheat compare bytes, mirrored
   addresses fold, non-plain RA refs refused. Workspace: **4059 passing**,
   gate green.
+- **W43-02** (2026-12-29): a SNES hi-res line reaches the app whole. The
+  core sends it through its own sink call; the frame buffer keeps the
+  console-size picture (each pair of half-dots averaged) and a doubled one
+  that weaves both fields of an interlaced screen, which the app shows
+  whenever a frame has such a line. Also fixed on the way: the sub screen
+  of a hi-res line came from the row below, and every SNES sprite was drawn
+  one row too high. Checked dot for dot against Mesen on six interlaced
+  test programs (0 dots differ) and by eye on 15 games. `$213F` bit 7 is
+  the field. Workspace: **4109 passing**, gate green.
+- **W43-01** (2026-12-30): five gaps in the SNES core that caused most of the
+  wrong pictures: manual pad reads, tile map and tile bases latched per line,
+  `$2138`/`$213B`, the `$2115` address translation, the OAM address reload.
+  `PPU_` states are at v6 with migrations; states of 12 games made with
+  0.10.0 load and play on.
+- **W43-03** (2026-12-30): SNES games that stood still. Interrupts, DMA and
+  HDMA pauses, the WRAM refresh, flag reads and the controller read fall on
+  the master cycle where the console has them; the sound chip runs at the
+  speed measured on consoles; the CX4 runs its cartridge's own program.
+- **W43-04** (2026-12-30): what was still wrong after that: rows drawn from
+  the memory as the beam finds it, offset-per-tile, sprite limits, HDMA
+  switched on mid-frame, the S-DD1, sample ends and noise. Mosaic lines stay
+  out of the level map, and the coverage recorder sees the reset entry again.
+  A frame step sends its own rows only: a DMA into the next picture had cut
+  43% of Star Fox's frames in the app.
+- **W43-05** (2026-12-30): `snes_library_check` plays a folder of games here
+  and in a reference emulator and lists what differs. 804 US releases were
+  compared; the 123 over the limit were looked at one by one and none is
+  garbled or stands still. What is not covered is listed in docs/TESTING.md.
+- **W43-06** (2026-12-30): outdated dependencies updated. wasmtime goes from
+  47 to 36, the long-term line that still gets fixes and builds with Rust
+  1.94. Workspace after all of W43: **4180 passing**, gate green.

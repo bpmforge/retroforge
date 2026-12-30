@@ -15,6 +15,11 @@
 //!   slivers, so they blow this budget while passing the count entirely.
 //!   Sets `time_over` (`$213E` bit 7).
 //!
+//! Both count what is on the screen: a sprite beside it costs nothing, and
+//! one hanging over an edge costs its visible slivers. The exception is X
+//! -256, which counts in full (nesdev "Sprites", "Rendering"; checked on
+//! hardware by undisbeliever).
+//!
 //! Because a 64-wide sprite costs 8× what an 8-wide one does, a single
 //! test that trips both limits at once would pass with either implemented
 //! alone. They are tested separately.
@@ -26,13 +31,15 @@
 //! survive the limits depends on where the walk began, which is exactly
 //! how games spread flicker around instead of always dropping the same
 //! sprite. Sliver accounting then runs over the kept set in **reverse**,
-//! so it is the earliest-evaluated (highest-priority) sprites that
-//! survive a sliver overflow.
+//! so an overflow costs the earliest-evaluated (frontmost) sprites first,
+//! and within one sprite the slivers are taken from the left "even if
+//! flipped", so its rightmost go.
 //!
 //! ## Dropped sprites are reported, never drawn
 //!
 //! [`ObjScanline::dropped`] carries what the limits suppressed, for the
-//! enhancement layer. It is deliberately a separate array from
+//! enhancement layer, when [`Ppu::sprite_overlay`] asks for it. It is
+//! deliberately a separate array from
 //! [`ObjScanline::pixels`]: writing a dropped sprite into the real pixel
 //! stream would displace what the CRT actually showed. See the `ppu`
 //! module doc.
@@ -142,9 +149,9 @@ pub struct ObjScanline {
     /// render are meaningful.
     pub pixels: [Option<(u8, u8)>; MAX_WIDTH],
     pub priority: [u8; MAX_WIDTH],
-    /// Palette index per x for sprites the limits DROPPED. Never merged
-    /// into `pixels` — see the module doc.
-    pub dropped: [Option<u8>; MAX_WIDTH],
+    /// `(palette index, priority)` per x for sprites the limits DROPPED.
+    /// Never merged into `pixels` — see the module doc.
+    pub dropped: [Option<(u8, u8)>; MAX_WIDTH],
     pub range_over: bool,
     pub time_over: bool,
 }
@@ -173,71 +180,104 @@ pub fn render_objects(ppu: &Ppu, y: u16, width: usize, widen: bool) -> ObjScanli
     let span = crate::ppu::bg::Span { width, widen };
     let convention = ppu.wide_convention && width > WIDTH;
     let mut out = ObjScanline::default();
-    if !ppu.obj_enabled {
-        return out;
-    }
 
-    // Priority rotation: evaluation starts at the sprite OAMADDR selects.
+    // Priority rotation: evaluation starts at the sprite OAMADDR selects
+    // (the value written, bits 7-1: fullsnes "2102h/2103h").
     let first = if ppu.oam_priority_rotation {
-        ((ppu.oam_addr >> 1) & 0x7F) as u8
+        ((ppu.oam_reload >> 1) & 0x7F) as u8
     } else {
         0
     };
 
     // --- range evaluation: at most 32 sprites intersect the line -------
-    let mut in_range: Vec<Sprite> = Vec::with_capacity(MAX_SPRITES_PER_LINE);
-    let mut range_dropped: Vec<Sprite> = Vec::new();
+    let mut in_range: Vec<(Sprite, Slivers)> = Vec::with_capacity(MAX_SPRITES_PER_LINE);
+    let mut count = 0usize;
+    // `$2133` bit 1: "THE OBJ SEEMS REDUCED HALF VERTICALLY IN APPEARANCE"
+    // in the interlace mode (fullsnes "2133h"); each field shows every
+    // other row of it.
+    let half = ppu.setini.interlace && ppu.setini.obj_interlace;
     for step in 0..128u16 {
         let index = ((u16::from(first) + step) % 128) as u8;
         let mut s = decode_sprite(ppu, index);
+        if !intersects(&s, y, half) {
+            continue;
+        }
+        let mut slivers = Slivers::on_screen(&s);
         if convention {
             s.x = convention_sprite_x(s.x);
         }
-        if !intersects(&s, y) {
-            continue;
-        }
-        if in_range.len() < MAX_SPRITES_PER_LINE {
-            in_range.push(s);
+        if slivers.counted == 0 {
+            // Beside the screen: only a widened picture can show it.
+            if width == WIDTH {
+                continue;
+            }
+        } else if count < MAX_SPRITES_PER_LINE {
+            count += 1;
         } else {
             out.range_over = true;
-            range_dropped.push(s);
+            slivers = Slivers {
+                counted: 0,
+                lost: u8::MAX,
+            };
         }
+        in_range.push((s, slivers));
     }
 
     // --- sliver budget: at most 34 eight-pixel columns ------------------
     //
-    // Counted over the kept set in REVERSE, so the earliest-evaluated
-    // (highest-priority) sprites are the ones that survive an overflow.
-    let mut slivers = 0usize;
-    let mut drawable: Vec<Sprite> = Vec::with_capacity(in_range.len());
-    let mut sliver_dropped: Vec<Sprite> = Vec::new();
-    for s in in_range.iter().rev() {
-        let cost = usize::from(s.width / 8);
-        if slivers + cost <= MAX_SLIVERS_PER_LINE {
-            slivers += cost;
-            drawable.push(*s);
-        } else {
-            out.time_over = true;
-            sliver_dropped.push(*s);
+    // Taken over the kept set in REVERSE, leftmost sliver first.
+    let mut budget = MAX_SLIVERS_PER_LINE;
+    for (_, slivers) in in_range.iter_mut().rev() {
+        for column in 0..8 {
+            if slivers.counted & (1 << column) == 0 {
+                continue;
+            }
+            if budget == 0 {
+                out.time_over = true;
+                slivers.lost |= 1 << column;
+            } else {
+                budget -= 1;
+            }
         }
     }
 
-    // Draw survivors lowest-priority first so the earliest-evaluated
-    // sprite ends up on top.
-    for s in &drawable {
-        draw_sprite(ppu, s, y, &mut out, false, span);
-    }
-    for s in range_dropped.iter().chain(sliver_dropped.iter()) {
-        draw_sprite(ppu, s, y, &mut out, true, span);
+    // "The overflow flags are set (regardless of OBJ enable/disable in
+    // 212Ch)" (fullsnes "213Eh"), so only the drawing depends on it.
+    if ppu.obj_enabled {
+        // Backmost first, so the earliest-evaluated sprite ends up on top.
+        for (s, slivers) in in_range.iter().rev() {
+            draw_sprite(ppu, s, y, &mut out, *slivers, span);
+        }
     }
     out
 }
 
-fn intersects(s: &Sprite, y: u16) -> bool {
+/// A sprite's 8-dot columns as bits, leftmost on the screen in bit 0.
+#[derive(Debug, Clone, Copy)]
+struct Slivers {
+    /// Those that count toward the limits.
+    counted: u8,
+    /// Those the limits dropped.
+    lost: u8,
+}
+
+impl Slivers {
+    fn on_screen(s: &Sprite) -> Self {
+        let counted = (0..s.width / 8)
+            .filter(|&column| {
+                let x = s.x + column as i16 * 8;
+                s.x == -256 || (-7..WIDTH as i16).contains(&x)
+            })
+            .fold(0, |bits, column| bits | 1 << column);
+        Self { counted, lost: 0 }
+    }
+}
+
+fn intersects(s: &Sprite, y: u16, half: bool) -> bool {
     // Sprite Y wraps at 256, so one near the bottom reappears at the top.
     let top = u16::from(s.y);
     let dy = y.wrapping_sub(top) & 0xFF;
-    dy < s.height
+    dy < s.height >> u16::from(half)
 }
 
 fn draw_sprite(
@@ -245,14 +285,17 @@ fn draw_sprite(
     s: &Sprite,
     y: u16,
     out: &mut ObjScanline,
-    dropped: bool,
+    slivers: Slivers,
     span: crate::ppu::bg::Span,
 ) {
     let width = span.width;
     let pad = span.pad() as i16;
     let widen = span.widen;
     let row = {
-        let dy = y.wrapping_sub(u16::from(s.y)) & 0xFF;
+        let mut dy = y.wrapping_sub(u16::from(s.y)) & 0xFF;
+        if ppu.setini.interlace && ppu.setini.obj_interlace {
+            dy = dy * 2 + u16::from(ppu.field);
+        }
         if s.flip_y {
             s.height - 1 - dy
         } else {
@@ -272,18 +315,17 @@ fn draw_sprite(
             continue;
         }
         let x = x as usize;
+        let dropped = slivers.lost & (1 << (dx / 8)) != 0;
+        if dropped && !ppu.sprite_overlay {
+            continue;
+        }
         let col = if s.flip_x { s.width - 1 - dx } else { dx };
 
         // OBJ character data is a 16×16 grid of 8×8 tiles, so moving down
         // one tile row advances the character number by 16, not by the
         // sprite's width in tiles.
         let character = (s.tile + (row / 8) * 16 + (col / 8)) & 0x01FF;
-        let base = ppu.obj_name_base << 13
-            | if s.second_page {
-                (ppu.obj_name_select + 1) << 12
-            } else {
-                0
-            };
+        let base = ppu.obj_char_base(s.second_page);
         let colour = super::bg::fetch_pixel(ppu, base, character, col % 8, row % 8, 4);
         if colour == 0 {
             continue;
@@ -292,12 +334,9 @@ fn draw_sprite(
         let index = 128 + s.palette * 16 + colour;
 
         if dropped {
-            if out.dropped[x].is_none() {
-                out.dropped[x] = Some(index);
-            }
+            out.dropped[x] = Some((index, s.priority));
         } else {
-            // Unconditional overwrite is deliberate: `drawable` is
-            // ordered lowest-priority-first (it was built by walking the
+            // Unconditional overwrite is deliberate: the callers' order is lowest-priority-first (it was built by walking the
             // kept set in reverse), so the LAST write at each x comes
             // from the earliest-evaluated sprite — which is the one
             // hardware shows.

@@ -47,6 +47,16 @@ pub struct PpuPixel {
     pub priority: u8,
 }
 
+impl PpuPixel {
+    /// A dot nothing was drawn on.
+    pub const BACKDROP: Self = Self {
+        palette_index: 0,
+        layer: PixelLayer::Backdrop,
+        sprite_id: None,
+        priority: 0,
+    };
+}
+
 /// How colour math combines a [`SubPixel`] with the main-screen
 /// [`PpuPixel`] at the same x (ticket W7-16).
 ///
@@ -112,6 +122,23 @@ pub struct SubPixel {
     /// index 0 resolves to CGRAM[0], which need not be black — so the
     /// renderer is told rather than left to guess.
     pub main_black: bool,
+    /// The BGR555 colour itself, for a pixel that does not look one up:
+    /// SNES direct color, where a 256-colour background's 8-bit pixel IS
+    /// the colour (see [`crate::CoreSink::direct_color_scanline`]).
+    /// `palette_index` still holds the raw pixel.
+    pub direct: Option<u16>,
+}
+
+/// What a scanline has one of, but a program changed while the line was being
+/// drawn: from dot `x` on, `brightness` stands for the one
+/// [`crate::CoreSink::palette_scanline`] gave and `fixed_color` for the one
+/// of [`crate::CoreSink::sub_scanline`] (ticket W43-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineColorChange {
+    /// The first dot, counted in the line the core sends.
+    pub x: u16,
+    pub brightness: u8,
+    pub fixed_color: u16,
 }
 
 /// One scanline's sub-screen, as [`crate::CoreSink::sub_scanline`] delivered
@@ -166,6 +193,10 @@ pub struct LineRegisters {
     /// `$2130` bits 6-7 (0 never, 1 outside, 2 inside, 3 always): when the
     /// main screen is forced to black before math.
     pub clip_mode: u8,
+    /// `$2106`: the backgrounds the line drew in blocks larger than one dot
+    /// (BG1 = bit 0). Their pixels are not the layer's own dots, so nothing
+    /// may remember them as such (W43-05).
+    pub mosaic: u8,
     /// `$2132` fixed colour, BGR555.
     pub fixed_color: u16,
     /// CGRAM entry 0 (the backdrop colour) as the line was drawn, BGR555.
@@ -260,4 +291,13 @@ pub struct OverlayPixel {
     /// claims it, or an opaque background pixel outranks a
     /// behind-background dropped sprite) — never a sentinel palette index.
     pub opaque: bool,
+}
+
+/// The main screen's dots of a hi-res line
+/// ([`crate::CoreSink::video_scanline_hires`]): the right half of each
+/// pair. They line up with the 256-dot picture, so they stand for the line
+/// wherever a sink records one entry per dot.
+#[must_use]
+pub fn hires_main_dots(pixels: &[PpuPixel]) -> Vec<PpuPixel> {
+    pixels.iter().skip(1).step_by(2).copied().collect()
 }

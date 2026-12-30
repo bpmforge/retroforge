@@ -57,6 +57,22 @@ pub struct BgScanline {
     pub pixels: [Option<u8>; MAX_WIDTH],
     /// The tilemap priority bit of whatever produced that pixel.
     pub priority: [u8; MAX_WIDTH],
+    /// The tilemap's 3-bit palette number behind that pixel. A 256-colour
+    /// layer only uses it in direct color mode ([`direct_color`]).
+    pub palette: [u8; MAX_WIDTH],
+}
+
+/// The BGR555 colour of `pixel` in direct color mode (fullsnes "Direct
+/// Color Mode": the pixel is `BBGGGRRR` and the tile's palette number
+/// supplies one lower bit each as `bgr`, "together they are forming a 15bit
+/// color BBb00:GGGg0:RRRr0"). Mode 7 has no palette numbers: pass 0.
+#[must_use]
+pub fn direct_color(pixel: u8, palette: u8) -> u16 {
+    let (c, p) = (u16::from(pixel), u16::from(palette));
+    let red = (c & 0x07) << 2 | (p & 1) << 1;
+    let green = (c >> 3 & 0x07) << 2 | (p >> 1 & 1) << 1;
+    let blue = (c >> 6) << 3 | (p >> 2 & 1) << 2;
+    red | green << 5 | blue << 10
 }
 
 impl Default for BgScanline {
@@ -64,6 +80,7 @@ impl Default for BgScanline {
         Self {
             pixels: [None; MAX_WIDTH],
             priority: [0; MAX_WIDTH],
+            palette: [0; MAX_WIDTH],
         }
     }
 }
@@ -185,6 +202,9 @@ pub fn render_backgrounds(
     width: usize,
     widen: [bool; 4],
 ) -> BgScanlines {
+    if ppu.bg_mode == 7 {
+        return render_mode7(ppu, y, width);
+    }
     let mut out = BgScanlines::default();
     let depths = bit_depths(ppu.bg_mode);
     for (bg, &depth) in depths.iter().enumerate() {
@@ -203,6 +223,39 @@ pub fn render_backgrounds(
                 widen: widen[bg],
             },
         );
+    }
+    out
+}
+
+/// Mode 7's layers: BG1 is the transformed plane, and with `$2133` bit 6
+/// (EXTBG) BG2 is the same plane "with bit7 treated as priority bit (and
+/// only lower 7bit used as BG2 pixel color)" (fullsnes "EXTBG").
+///
+/// Density 1 — hardware. Law 6: HD Mode 7 is an opt-in overlay, so nothing
+/// on this path can reach for a higher density. The widen mask is not
+/// consulted: a wider line only projects more of the same plane.
+fn render_mode7(ppu: &Ppu, y: u16, width: usize) -> BgScanlines {
+    let mut out = BgScanlines::default();
+    let pad = width.saturating_sub(WIDTH) / 2;
+    for bg in 0..=usize::from(ppu.setini.extbg) {
+        if !ppu.bgs[bg].enabled {
+            continue;
+        }
+        let line = super::mode7::render_scanline(ppu, ppu.mosaic.snap_line(bg, y), 1, width);
+        let layer = &mut out.layers[bg];
+        for x in 0..width {
+            // Mosaic blocks count from the left edge of the 256-dot picture.
+            let block = (x + MAX_WIDTH - pad) % ppu.mosaic.block(bg);
+            let Some(pixel) = line[x.saturating_sub(block)] else {
+                continue;
+            };
+            if bg == 0 {
+                layer.pixels[x] = Some(pixel);
+            } else if pixel & 0x7F != 0 {
+                layer.pixels[x] = Some(pixel & 0x7F);
+                layer.priority[x] = pixel >> 7;
+            }
+        }
     }
     out
 }
@@ -257,50 +310,46 @@ fn render_layer(
         if !widen && !(0..WIDTH as i32).contains(&sx) {
             continue;
         }
-        // Offset-per-tile replaces this column's scroll wholesale rather
-        // than adding to it (modes 2/4/6 only; a no-op elsewhere).
-        //
-        // **The OPT column stays in 256-space and an OPT-supplied scroll
-        // is NOT doubled**, while `bg.hofs` is. That is deliberate and it
-        // is the one asymmetry here: the OPT fetch happens once per eight
-        // DOTS at the dot rate, and `offset_per_tile` masks its index to
-        // the 32 columns that implies, so handing it a 512-space column
-        // would wrap it. Mode 6 is the only mode that is hires AND
-        // offset-per-tile, and no ROM in this suite uses it — so this
-        // pairing is UNVERIFIED and is written to leave the 256-space
-        // behaviour exactly as it was rather than to guess at hires.
-        let column = (sx.rem_euclid(256) / 8) as u16;
+        // Offset-per-tile replaces this column's scroll rather than adding
+        // to it (modes 2/4/6 only; a no-op elsewhere).
+        let column = (sx + i32::from(bg.hofs & 7)).div_euclid(8);
         let offsets = offset_per_tile(ppu, bg_index, column);
-        let hofs = offsets.h.unwrap_or_else(|| bg.hofs.wrapping_mul(scale));
+        let hofs = offsets.h.unwrap_or(bg.hofs).wrapping_mul(scale);
         let vofs = offsets.v.unwrap_or(bg.vofs);
 
         // Mosaic snaps the SOURCE coordinate, so a block of pixels all
         // fetch the same texel. Snapping the output instead would blur
         // rather than blockify.
         //
-        // **The snap is taken in the SAME space the fetch walks** — 512
-        // on a true-hires line, 256 otherwise — so a size-N block is N
-        // half-dots of one colour.
-        //
-        // The alternative (snap the dot, then scale) was tried and is
-        // wrong, which MosaicMode5 shows directly: it makes both
-        // half-dots of a block resolve to the same *pair* of source
-        // pixels rather than the same pixel, so every block fills with a
-        // two-colour vertical stripe instead of a flat colour. That is a
-        // mosaic that does not mosaic. Checked by rendering both and
-        // looking at them, not by argument — the reasoning for the wrong
-        // one was perfectly plausible.
+        // "Mosaic is always counted in full-pixels; so a mosaic size of 1x1
+        // (which is normally same as mosaic disabled) acts as 2x1
+        // half-pixels in true h-hires mode (and as 2x2 half-pixels in true
+        // hv-hires mode, reportedly?)" (fullsnes "Hires Notes"; the
+        // reference emulator does both). So a block's half-dots, and its
+        // two fields, all show the first one.
         // `sx as u16` truncates a negative column to the top of the
         // 16-bit range, which is exactly the wrap the tilemap addressing
         // wants: column -1 fetches the tile at 65535, and `world_x`
         // masks down to the map's own size. So the left-hand extra
         // columns show the scenery that is genuinely to the left.
-        let mx = ppu.mosaic.snap(
-            bg_index,
-            (sx as u16).wrapping_mul(scale).wrapping_add(half_dot),
-        );
-        let my = ppu.mosaic.snap(bg_index, y);
+        let (half_dot, field) = if ppu.mosaic.covers(bg_index) {
+            (0, 0)
+        } else {
+            (half_dot, u16::from(ppu.field))
+        };
+        let mx = ppu.mosaic.snap(bg_index, sx as u16).wrapping_mul(scale);
+        let mx = mx.wrapping_add(half_dot);
+        let my = ppu.mosaic.snap_line(bg_index, y);
         let world_x = mx.wrapping_add(hofs);
+        // Interlace gives a true-hires background twice the lines, each
+        // field showing every other one, and "vertical BG scrolling is
+        // counted in half-pixels" then (fullsnes "Hires Notes"; nesdev
+        // "PPU registers", SETINI).
+        let my = if hires && ppu.setini.interlace {
+            my * 2 + field
+        } else {
+            my
+        };
         let world_y = my.wrapping_add(vofs);
 
         let entry = tilemap_entry(ppu, bg, world_x, world_y, tile_w, tile_h);
@@ -341,6 +390,7 @@ fn render_layer(
             };
             out.pixels[x] = Some(index);
             out.priority[x] = priority;
+            out.palette[x] = palette;
         }
     }
     out
@@ -414,51 +464,58 @@ pub fn fetch_pixel(ppu: &Ppu, char_base: u16, character: u16, px: u16, py: u16, 
 /// * bit 15 — **mode 4 only**: 0 = this entry is horizontal, 1 = vertical
 ///
 /// Modes 2 and 6 read TWO entries per column — horizontal first, then
-/// vertical 32 entries later — because their format has no bit-15
+/// vertical from the row below — because their format has no bit-15
 /// selector. Mode 4 reads one and lets bit 15 choose. Getting that
 /// difference wrong is the classic offset-per-tile bug: the picture
 /// looks almost right, with the vertical offsets applied horizontally.
+///
+/// BG3's map is read "following most of the same logic" as a visible
+/// layer (nesdev "Offset-per-tile"): its scroll picks the entry, so a game
+/// can keep several rows of offsets and switch between them down the
+/// screen with `$2112`; its size and tile size count too; and the vertical
+/// row is found by adding 8 to its vertical scroll.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ColumnOffset {
     pub h: Option<u16>,
     pub v: Option<u16>,
 }
 
-/// Resolve the offset entry covering screen column `column` for layer
+/// Resolve the offset entries for visible tile column `column` of layer
 /// `bg` (0 = BG1, 1 = BG2).
+///
+/// Columns are the layer's own tiles, so a fine-scrolled layer has a
+/// 33rd; the leftmost one "is not affected by the offsets" and entry 0
+/// belongs to the second. A horizontal value replaces the scroll "except
+/// for the low 3 bits" (nesdev "Offset-per-tile").
 #[must_use]
-pub fn offset_per_tile(ppu: &Ppu, bg: usize, column: u16) -> ColumnOffset {
+pub fn offset_per_tile(ppu: &Ppu, bg: usize, column: i32) -> ColumnOffset {
     let mut out = ColumnOffset::default();
     if !uses_offset_per_tile(ppu.bg_mode) || column == 0 {
-        // The first column has no preceding entry to read, so hardware
-        // leaves it on the layer's ordinary scroll.
         return out;
     }
-    let offset_layer = &ppu.bgs[2];
-    // BG3's own scroll selects which part of the offset table this
-    // column reads — the offsets scroll with it.
-    let index = (column - 1).wrapping_add(offset_layer.hofs / 8) & 0x1F;
-    let base = offset_layer.tilemap_base;
-    let applies = |entry: u16| entry & (0x2000 << bg) != 0;
+    let map = &ppu.bgs[2];
+    // Mode 6 doubles the dots and the tile width together, so a column is
+    // still one entry there.
+    let tall = if map.tile_size_16 { 16 } else { 8 };
+    let wide = if ppu.bg_mode == 6 { 8 } else { tall };
+    let x = ((column - 1) as u16)
+        .wrapping_mul(8)
+        .wrapping_add(map.hofs & !7);
+    let entry = |down: u16| {
+        let entry = tilemap_entry(ppu, map, x, map.vofs.wrapping_add(down), wide, tall);
+        (entry & (0x2000 << bg) != 0).then_some(entry)
+    };
+    let h = |entry: u16| (entry & 0x03F8) | (ppu.bgs[bg].hofs & 7);
+    let v = |entry: u16| entry & 0x03FF;
 
     if ppu.bg_mode == 4 {
-        let entry = ppu.vram_word(base.wrapping_add(index));
-        if applies(entry) {
-            if entry & 0x8000 == 0 {
-                out.h = Some(entry & 0x03FF);
-            } else {
-                out.v = Some(entry & 0x03FF);
-            }
+        match entry(0) {
+            Some(e) if e & 0x8000 != 0 => out.v = Some(v(e)),
+            e => out.h = e.map(h),
         }
     } else {
-        let h_entry = ppu.vram_word(base.wrapping_add(index));
-        let v_entry = ppu.vram_word(base.wrapping_add(index).wrapping_add(32));
-        if applies(h_entry) {
-            out.h = Some(h_entry & 0x03FF);
-        }
-        if applies(v_entry) {
-            out.v = Some(v_entry & 0x03FF);
-        }
+        out.h = entry(0).map(h);
+        out.v = entry(8).map(v);
     }
     out
 }

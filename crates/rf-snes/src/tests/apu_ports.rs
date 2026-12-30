@@ -1,10 +1,7 @@
 //! CPU<->APU ports, the boot handshake, and the S-DSP skeleton
 //! (ticket W6-04b).
 
-use crate::apu::boot::{
-    BootAction, BootState, IplBoot, BYTE_HANDSHAKE_CYCLES, IPL_INIT_CYCLES,
-    RUN_HANDOFF_AFTER_TRANSFER_CYCLES, RUN_HANDOFF_IMMEDIATE_CYCLES,
-};
+use crate::apu::boot::IPL_INIT_CYCLES;
 use crate::apu::dsp::{decode_brr, Dsp};
 use crate::apu::Apu;
 // `read`/`write` are ApuBus methods; the trait must be in scope to call them.
@@ -12,6 +9,17 @@ use crate::apu::spc700::ApuBus;
 use crate::cpu::CpuBus;
 use crate::system::SnesSystem;
 use rf_cart::SnesMapMode;
+
+/// More SPC cycles than the boot ROM ever needs to notice a port write and
+/// act on it: a turn of its polling loop and then, at most, the way to the
+/// echo of a new block's counter and on to the jump.
+const SETTLE: u32 = 60;
+
+fn settle(apu: &mut Apu) {
+    for _ in 0..SETTLE {
+        apu.poll_boot();
+    }
+}
 
 /// Write a port, then let the APU look.
 ///
@@ -23,40 +31,91 @@ use rf_cart::SnesMapMode;
 /// evaluated half-done, which is what broke blargg's entire SPC suite.
 fn write_port(apu: &mut Apu, index: usize, value: u8) {
     apu.cpu_write_port(index, value);
-    apu.poll_boot();
-    // W14-37: a `Store`/`Run` the protocol just decided on is held back
-    // for the boot ROM's own documented instruction cost (see
-    // `IplBoot::poll`'s `pending`) before it becomes observable on the
-    // ports/ARAM/PC. `RUN_HANDOFF_AFTER_TRANSFER_CYCLES` (45) is the
-    // largest of the delays this can ever queue, so draining that many
-    // more polls always settles whatever this write just queued —
-    // matching this helper's own documented "assert against a machine
-    // that has run" contract, now extended to the new delay.
-    for _ in 0..RUN_HANDOFF_AFTER_TRANSFER_CYCLES {
+    settle(apu);
+}
+
+/// Run the boot ROM until it waits for an upload.
+fn until_ready(apu: &mut Apu) {
+    for _ in 0..=IPL_INIT_CYCLES + 4 {
         apu.poll_boot();
     }
+    assert!(apu.boot.is_ready());
+}
+
+/// An APU whose boot ROM is waiting for an upload.
+fn ready() -> Apu {
+    let mut apu = Apu::new();
+    until_ready(&mut apu);
+    apu
+}
+
+/// Start a transfer to `address`, up to the echo of its `$CC`.
+fn start_block(apu: &mut Apu, address: u16) {
+    let [low, high] = address.to_le_bytes();
+    apu.cpu_write_port(1, 0x01);
+    apu.cpu_write_port(2, low);
+    apu.cpu_write_port(3, high);
+    write_port(apu, 0, 0xCC);
+    assert_eq!(apu.cpu_read_port(0), 0xCC, "the APU echoes $CC");
+}
+
+/// Poll until port 0 shows `value`; returns how many cycles that took.
+fn cycles_until_echo(apu: &mut Apu, value: u8) -> u32 {
+    (1..=SETTLE)
+        .find(|_| {
+            apu.poll_boot();
+            apu.cpu_read_port(0) == value
+        })
+        .expect("the echo never came")
 }
 
 // ---------------------------------------------------------------------
 // The handshake
 // ---------------------------------------------------------------------
 
-/// Step 1: the APU publishes `$AA`/`$BB` before anything else.
+/// Step 1: the APU publishes `$AA`/`$BB` once it has cleared its zero page,
+/// and not before (ticket W43-03).
 ///
-/// A CPU that never sees this pair concludes there is no APU, so this is
-/// the one part of the protocol that must be true at reset with no
-/// prompting.
+/// A CPU that never sees this pair concludes there is no APU. One that sees
+/// it at once is 2.3 ms ahead of the console: NBA Live 95 polls for it in
+/// its first instructions.
 #[test]
-fn the_apu_publishes_aa_bb_at_reset() {
-    let apu = Apu::new();
-    assert_eq!(apu.cpu_read_port(0), 0xAA);
-    assert_eq!(apu.cpu_read_port(1), 0xBB);
+fn the_apu_publishes_aa_bb_after_clearing_its_zero_page() {
+    let mut apu = Apu::new();
+    apu.aram[0x00..0x100].fill(0x55);
+    for _ in 0..IPL_INIT_CYCLES - 6 {
+        apu.poll_boot();
+        assert_eq!(apu.ports_out, [0; 4], "nothing is published yet");
+    }
+    apu.poll_boot();
+    assert_eq!(apu.ports_out, [0xAA, 0, 0, 0], "port 0 comes first");
+    for _ in 0..5 {
+        apu.poll_boot();
+    }
+    assert_eq!(apu.ports_out, [0xAA, 0xBB, 0, 0]);
+    assert_eq!(apu.aram[0x01], 0, "$01-$EF are cleared");
+    assert_eq!(apu.aram[0xEF], 0);
+    assert_eq!(apu.aram[0xF0], 0x55, "and nothing above them");
+}
+
+/// `IPL_INIT_CYCLES` against this crate's own vector-verified table, for
+/// the opcodes fullsnes' "Boot ROM Disassembly" names at each address.
+#[test]
+fn the_boot_roms_start_takes_the_listings_cycles() {
+    use crate::apu::spc700::timing::cycles;
+    let set_up = cycles(0xCD, false) + cycles(0xBD, false) + cycles(0xE8, false);
+    let lap = |again| u16::from(cycles(0xC6, false) + cycles(0x1D, false) + cycles(0xD0, again));
+    let publish = 2 * cycles(0x8F, false);
+    assert_eq!(
+        u16::from(set_up) + 0xEE * lap(true) + lap(false) + u16::from(publish),
+        IPL_INIT_CYCLES
+    );
 }
 
 /// Drive the documented sequence directly and assert the upload lands.
 #[test]
 fn the_handshake_transfers_a_block_and_runs_it() {
-    let mut apu = Apu::new();
+    let mut apu = ready();
     let program: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
     let dest: u16 = 0x0200;
 
@@ -111,11 +170,8 @@ fn the_handshake_transfers_a_block_and_runs_it() {
 /// for `$CC`, would.
 #[test]
 fn a_jump_to_ffc0_re_enters_the_boot_handshake() {
-    let mut apu = Apu::new();
-    write_port(&mut apu, 1, 0x01);
-    write_port(&mut apu, 2, 0x00);
-    write_port(&mut apu, 3, 0x02);
-    write_port(&mut apu, 0, 0xCC);
+    let mut apu = ready();
+    start_block(&mut apu, 0x0200);
     write_port(&mut apu, 1, 0x5A);
     write_port(&mut apu, 0, 0x00); // one byte to $0200
                                    // Kind 0, entry $FFC0, counter skip: "run" — at the boot ROM.
@@ -144,10 +200,7 @@ fn a_jump_to_ffc0_re_enters_the_boot_handshake() {
         0x02,
         "and is still there 100 cycles in"
     );
-    for _ in 0..IPL_INIT_CYCLES {
-        apu.poll_boot();
-    }
-    assert_eq!(apu.boot.state, BootState::Ready);
+    until_ready(&mut apu);
     assert_eq!(apu.cpu_read_port(0), 0xAA);
     assert_eq!(apu.cpu_read_port(1), 0xBB);
 }
@@ -156,37 +209,22 @@ fn a_jump_to_ffc0_re_enters_the_boot_handshake() {
 /// the single easiest part of this protocol to get wrong.
 #[test]
 fn the_counter_distinguishes_the_next_byte_from_a_new_block() {
-    let mut boot = IplBoot::new();
-    // Start a transfer to $0300.
-    let p = [0u8, 0x01, 0x00, 0x03];
-    assert_eq!(boot.cpu_wrote(0, 0xCC, p), BootAction::Echo(0xCC));
-
-    // Counter 0 = store the first byte.
-    let p = [0u8, 0xAB, 0x00, 0x03];
-    assert_eq!(
-        boot.cpu_wrote(0, 0, p),
-        BootAction::Store {
-            address: 0x0300,
-            value: 0xAB,
-            echo: 0
-        }
-    );
-
-    // Counter 1 = the NEXT byte, not a new block.
-    assert_eq!(
-        boot.cpu_wrote(0, 1, p),
-        BootAction::Store {
-            address: 0x0301,
-            value: 0xAB,
-            echo: 1
-        }
-    );
+    let mut apu = ready();
+    start_block(&mut apu, 0x0300);
+    write_port(&mut apu, 1, 0xAB);
+    write_port(&mut apu, 0, 0);
+    write_port(&mut apu, 0, 1);
+    assert_eq!(apu.aram[0x0300..0x0303], [0xAB, 0xAB, 0]);
 
     // Counter skipping to 3 (expected is 2) = a new block at ports 2/3.
-    let p = [0u8, 0x01, 0x00, 0x08];
-    assert_eq!(boot.cpu_wrote(0, 3, p), BootAction::Echo(3));
-    assert_eq!(boot.state, BootState::AwaitingBlock(3));
-    assert_eq!(boot.address, 0x0800, "the new block's address was taken");
+    apu.cpu_write_port(1, 0x01);
+    apu.cpu_write_port(3, 0x08);
+    write_port(&mut apu, 0, 3);
+    assert_eq!(apu.cpu_read_port(0), 3, "the jump is echoed");
+    assert_eq!(apu.boot.transferred, 2, "but nothing is stored");
+    write_port(&mut apu, 1, 0xCD);
+    write_port(&mut apu, 0, 0);
+    assert_eq!(apu.aram[0x0800], 0xCD, "the new block's address was taken");
 }
 
 /// Ticket W14-06: the skip is a MISMATCH, not a particular distance, and
@@ -198,80 +236,75 @@ fn the_counter_distinguishes_the_next_byte_from_a_new_block() {
 /// wrote the next block's address to ports 2-3 and a non-zero kind to
 /// port 1, and then wrote **`$41`** — four past the last acknowledgement.
 /// That matched neither arm, so the handler did nothing and the game spun
-/// on `CMP $2140 / BNE` for ever, screen still in forced blank. The IPL
-/// does not check for a distance; it checks that the value is not the one
-/// it expects.
+/// on `CMP $2140 / BNE` for ever, screen still in forced blank.
 #[test]
 fn any_counter_jump_starts_a_new_block_not_only_a_jump_of_one() {
     for jump in [2u8, 3, 4, 9, 64] {
-        let mut boot = IplBoot::new();
-        let p = [0u8, 0x01, 0x00, 0x03];
-        assert_eq!(boot.cpu_wrote(0, 0xCC, p), BootAction::Echo(0xCC));
-        let p = [0u8, 0xAB, 0x00, 0x03];
-        assert!(matches!(boot.cpu_wrote(0, 0, p), BootAction::Store { .. }));
-        assert_eq!(boot.state, BootState::Transferring(1));
+        let mut apu = ready();
+        start_block(&mut apu, 0x0300);
+        write_port(&mut apu, 1, 0xAB);
+        write_port(&mut apu, 0, 0);
 
-        // Expected is 1; anything else that is not a re-read ends the block.
-        let p = [0u8, 0x01, 0x70, 0x55];
+        // Expected is 1; anything further on ends the block.
+        apu.cpu_write_port(1, 0x01);
+        apu.cpu_write_port(2, 0x70);
+        apu.cpu_write_port(3, 0x55);
+        write_port(&mut apu, 0, jump);
         assert_eq!(
-            boot.cpu_wrote(0, jump, p),
-            BootAction::Echo(jump),
+            apu.cpu_read_port(0),
+            jump,
             "a jump to {jump} must start a new block"
         );
-        assert_eq!(boot.state, BootState::AwaitingBlock(jump));
-        assert_eq!(boot.address, 0x5570);
 
-        // ...and the new block's first byte arrives under whatever counter
-        // the uploader is now using, which need not be `jump + 1` either.
-        let p = [0u8, 0xCD, 0x70, 0x55];
-        assert!(matches!(
-            boot.cpu_wrote(0, jump.wrapping_add(7), p),
-            BootAction::Store {
-                address: 0x5570,
-                value: 0xCD,
-                ..
-            }
-        ));
+        // The new block's counter starts from 0 again: the ROM waits for it
+        // (`mov y,[F4]` / `jnz`).
+        write_port(&mut apu, 1, 0xCD);
+        write_port(&mut apu, 0, jump.wrapping_add(7));
+        assert_eq!(apu.boot.transferred, 1, "only 0 starts the bytes");
+        write_port(&mut apu, 0, 0);
+        assert_eq!(apu.aram[0x5570], 0xCD);
     }
 }
 
 /// The other half of the same rule, and the reason the old one was written
-/// too narrowly: `poll` feeds the CURRENT port-0 value in on a timer, so
-/// the value just consumed arrives again and again until the CPU writes
-/// the next one. Seeing it is "nothing new" — treating it as a mismatch
-/// would end every block after its first byte.
+/// too narrowly: the ROM looks at port 0 again and again, so the value just
+/// consumed arrives many times until the CPU writes the next one. Seeing it
+/// is "nothing new" — treating it as a mismatch would end every block after
+/// its first byte.
 #[test]
 fn re_reading_the_last_acknowledged_counter_is_not_a_block_boundary() {
-    let mut boot = IplBoot::new();
-    let p = [0u8, 0x01, 0x00, 0x03];
-    assert_eq!(boot.cpu_wrote(0, 0xCC, p), BootAction::Echo(0xCC));
-    let p = [0u8, 0xAB, 0x00, 0x03];
-    assert!(matches!(boot.cpu_wrote(0, 0, p), BootAction::Store { .. }));
-
-    // The same counter again, as `poll` will deliver it many times over.
+    let mut apu = ready();
+    start_block(&mut apu, 0x0300);
+    write_port(&mut apu, 1, 0xAB);
+    write_port(&mut apu, 0, 0);
     for _ in 0..5 {
-        assert_eq!(boot.cpu_wrote(0, 0, p), BootAction::None);
-        assert_eq!(
-            boot.state,
-            BootState::Transferring(1),
-            "a re-read must not advance or end anything"
-        );
+        settle(&mut apu);
+        assert_eq!(apu.boot.transferred, 1);
     }
     // And the real next byte still lands.
-    assert!(matches!(
-        boot.cpu_wrote(0, 1, p),
-        BootAction::Store {
-            address: 0x0301,
-            ..
-        }
-    ));
+    write_port(&mut apu, 0, 1);
+    assert_eq!(apu.aram[0x0301], 0xAB);
+}
+
+/// A block longer than 256 bytes: the counter wraps and the ROM carries
+/// into the pointer's high byte, which it keeps in ARAM at `$01`.
+#[test]
+fn a_block_carries_into_the_next_page() {
+    let mut apu = ready();
+    start_block(&mut apu, 0x02FF);
+    for n in 0..=0x101u16 {
+        write_port(&mut apu, 1, (n % 251) as u8);
+        write_port(&mut apu, 0, n as u8);
+        assert_eq!(apu.cpu_read_port(0), n as u8);
+        assert_eq!(apu.aram[usize::from(0x02FF + n)], (n % 251) as u8);
+    }
 }
 
 /// A zero "kind" byte with the very first `$CC` means run immediately,
 /// with nothing transferred.
 #[test]
 fn a_zero_kind_byte_runs_without_transferring() {
-    let mut apu = Apu::new();
+    let mut apu = ready();
     write_port(&mut apu, 1, 0x00);
     write_port(&mut apu, 2, 0x00);
     write_port(&mut apu, 3, 0x04);
@@ -279,13 +312,19 @@ fn a_zero_kind_byte_runs_without_transferring() {
     assert!(apu.boot.is_running());
     assert_eq!(apu.cpu.pc, 0x0400);
     assert_eq!(apu.boot.transferred, 0);
+    // fullsnes, at the ROM's last jump: "in: A=0, X=0, Y=0, SP=EFh, PSW=02h".
+    let cpu = apu.cpu;
+    assert_eq!(
+        (cpu.a, cpu.x, cpu.y, cpu.sp, cpu.psw),
+        (0, 0, 0, 0xEF, 0x02)
+    );
 }
 
 /// Once the handshake hands over, port writes are plain data — the boot
 /// state machine must not keep interpreting them.
 #[test]
 fn port_writes_after_boot_are_not_reinterpreted_as_protocol() {
-    let mut apu = Apu::new();
+    let mut apu = ready();
     write_port(&mut apu, 1, 0x00);
     write_port(&mut apu, 0, 0xCC);
     assert!(apu.boot.is_running());
@@ -299,6 +338,9 @@ fn port_writes_after_boot_are_not_reinterpreted_as_protocol() {
 // Catch-up sync
 // ---------------------------------------------------------------------
 
+/// One SPC700 cycle in the units of `SnesBus::apu_debt`.
+const CYCLE: u64 = crate::timing::Region::Ntsc.master_clock_hz() as u64;
+
 fn system() -> SnesSystem {
     SnesSystem::from_rom(vec![0xEA; 32 * 1024], SnesMapMode::LoRom, 0)
 }
@@ -308,10 +350,10 @@ fn system() -> SnesSystem {
 #[test]
 fn a_port_access_catches_the_apu_up_first() {
     let mut s = system();
-    s.bus.apu_debt = 21 * 40;
+    s.bus.owe_apu(21 * 40);
     let _ = s.bus.read(0x00_2140);
     assert!(
-        s.bus.apu_debt < 21,
+        s.bus.apu_debt < CYCLE,
         "the debt must be settled by the access, leaving only a partial cycle"
     );
 }
@@ -321,10 +363,172 @@ fn a_port_access_catches_the_apu_up_first() {
 #[test]
 fn peeking_a_port_does_not_advance_the_apu() {
     let mut s = system();
-    s.bus.apu_debt = 21 * 40;
+    s.bus.owe_apu(21 * 40);
     let before = s.bus.apu_debt;
     let _ = s.bus.peek(0x00_2140);
     assert_eq!(s.bus.apu_debt, before);
+}
+
+/// fullsnes "SNES APU Ports": the four ports "mirror across $2140-$217F".
+/// NBA Live 95 and 96 talk to them at `$2160`.
+#[test]
+fn the_ports_mirror_up_to_217f() {
+    let mut s = system();
+    s.bus.apu.ports_out = [0x11, 0x22, 0x33, 0x44];
+    for offset in 0x2140..=0x217Fu32 {
+        let port = (offset & 3) as usize;
+        assert_eq!(s.bus.peek(offset), s.bus.apu.ports_out[port]);
+        assert_eq!(s.bus.read(0x80_0000 | offset), s.bus.apu.ports_out[port]);
+        s.bus.write(offset, offset as u8);
+        s.bus.apu.pass_port_time(2);
+        assert_eq!(s.bus.apu.ports_in[port], offset as u8);
+    }
+}
+
+/// The sound chip has a crystal of its own, so it does not slow down with
+/// the PAL console's master clock.
+#[test]
+fn the_sound_chip_runs_at_its_own_speed_in_both_regions() {
+    for region in [crate::timing::Region::Ntsc, crate::timing::Region::Pal] {
+        let mut s = system();
+        s.set_region(region);
+        s.bus.apu_debt = 0;
+        let second = u64::from(region.master_clock_hz());
+        s.bus.owe_apu(second);
+        assert_eq!(s.bus.apu_debt / second, 1_025_280);
+    }
+}
+
+/// A `LDA $2140` from slow memory takes 8 + 8 + 8 + 6 master cycles and
+/// samples the port 4 before its end: what the sound chip writes up to
+/// there is seen (ticket W43-03).
+#[test]
+fn a_port_read_sees_what_was_written_during_its_own_instruction() {
+    for (due, seen) in [(1, 0xAA), (26, 0xAA), (27, 0), (30, 0)] {
+        let mut rom = vec![0xEA; 32 * 1024];
+        rom[..3].copy_from_slice(&[0xAD, 0x40, 0x21]);
+        rom[0x7FFD] = 0x80;
+        rom[0x7FFC] = 0x00;
+        let mut s = SnesSystem::from_rom(rom, SnesMapMode::LoRom, 0);
+        // The cycle that writes `$AA` is over `due` master cycles from now.
+        let ahead = due * crate::apu::SPC_HZ;
+        let cycles = ahead.div_ceil(CYCLE);
+        for _ in 0..u64::from(IPL_INIT_CYCLES) - 5 - cycles {
+            s.bus.apu.poll_boot();
+        }
+        s.bus.apu_debt = cycles * CYCLE - ahead;
+        s.step().expect("implemented");
+        assert_eq!(s.cpu.a & 0xFF, seen, "due in {due}");
+    }
+}
+
+/// A sound program that calls the boot ROM at `$FFC9`, past the lines that
+/// set the stack pointer and clear the memory, gets both back: the upload
+/// ends with the address of a `RET` (ticket W43-05).
+#[test]
+fn a_program_can_call_the_boot_rom_and_be_returned_to() {
+    let mut apu = ready();
+    let program = [
+        0xCD, 0xFF, 0xBD, // MOV X,#$FF : MOV SP,X
+        0x3F, 0xC9, 0xFF, // CALL !$FFC9
+        0x8F, 0x5A, 0x20, // MOV $20,#$5A
+        0x2F, 0xFE, // BRA itself
+    ];
+    apu.aram[0x0200..0x0200 + program.len()].copy_from_slice(&program);
+    apu.aram[0x0300] = 0x6F; // RET
+    apu.aram[0x80] = 0x77;
+    for entry in [0x02, 0x03] {
+        assert!(apu.boot.is_ready());
+        apu.cpu_write_port(1, 0);
+        apu.cpu_write_port(3, entry);
+        write_port(&mut apu, 0, 0xCC);
+        apu.cpu_write_port(0, 0);
+        for _ in 0..100 {
+            apu.step().expect("implemented");
+        }
+    }
+    assert_eq!(apu.aram[0x20], 0x5A, "the program went on after its call");
+    assert_eq!(apu.aram[0x80], 0x77, "and its memory is as it was");
+    assert_eq!(apu.cpu.sp, 0xFF);
+}
+
+/// Have `apu`, waiting for an upload, run `program` from `$0200`.
+fn run_program(apu: &mut Apu, program: &[u8]) {
+    apu.aram[0x0200..0x0200 + program.len()].copy_from_slice(program);
+    apu.cpu_write_port(1, 0);
+    apu.cpu_write_port(2, 0x00);
+    apu.cpu_write_port(3, 0x02);
+    write_port(apu, 0, 0xCC);
+    assert!(apu.boot.is_running());
+    assert_eq!(apu.cpu.pc, 0x0200);
+}
+
+/// `MOVW YA,$F4` reads its bytes on cycles 2 and 4, counted from 0, and
+/// each sees what the 65816 had written by then (ticket W43-05). Wolverine:
+/// Adamantium Rage writes both a few clocks apart and stays black if its
+/// sound program gets the new low byte with the old high one.
+#[test]
+fn each_byte_of_a_word_sees_the_writes_up_to_its_own_cycle() {
+    for (low_at, high_at, seen) in [
+        (2, 4, [0x71, 0x01]),
+        (3, 4, [0xF2, 0x01]),
+        (3, 5, [0xF2, 0x00]),
+        (2, 5, [0x71, 0x00]),
+    ] {
+        let mut apu = ready();
+        run_program(&mut apu, &[0xBA, 0xF4, 0xEB, 0xF5]);
+        apu.ports_in[..2].copy_from_slice(&[0xF2, 0x00]);
+        apu.cpu_write_port_at(0, 0x71, low_at);
+        apu.cpu_write_port_at(1, 0x01, high_at);
+        assert_eq!(apu.step_counted(), Ok(5));
+        assert_eq!([apu.cpu.a, apu.cpu.y], seen, "at {low_at} and {high_at}");
+        // Both have arrived by the instruction after it.
+        apu.step().expect("implemented");
+        assert_eq!(apu.ports_in[..2], [0x71, 0x01]);
+        assert_eq!(apu.cpu.y, 0x01);
+    }
+}
+
+/// `$F1` bit 4 clears what was written before it, and not what comes after.
+#[test]
+fn clearing_the_ports_leaves_a_later_write() {
+    let mut apu = ready();
+    run_program(&mut apu, &[0x8F, 0x10, 0xF1]); // MOV $F1,#$10
+    apu.cpu_write_port_at(0, 0x11, 4);
+    apu.cpu_write_port_at(1, 0x22, 5);
+    apu.step().expect("implemented");
+    assert_eq!(apu.ports_in[..2], [0, 0]);
+    apu.step().expect("implemented");
+    assert_eq!(apu.ports_in[..2], [0, 0x22]);
+}
+
+/// A write counts from the cycle going on, or from its middle on for the
+/// next one; and the refresh, which stops the 65816 in the middle of its
+/// instruction, does not stop the sound chip (ticket W43-05).
+#[test]
+fn a_port_write_lands_on_the_cycle_it_is_made_in() {
+    use crate::timing::REFRESH_CYCLES;
+    let cycle = CYCLE / crate::apu::SPC_HZ;
+    for (master, refresh, cycles) in [
+        (2 * cycle + 5, 0, 2),
+        (2 * cycle + 15, 0, 3),
+        (2 * cycle + 5, REFRESH_CYCLES, 4),
+    ] {
+        let mut s = system();
+        until_ready(&mut s.bus.apu);
+        run_program(&mut s.bus.apu, &[0xCF]); // MUL YA, nine cycles
+        s.bus.apu.ports_in[1] = 0;
+        s.bus.apu_debt = 0;
+        s.bus.apu_overspent = 0;
+        let to_refresh = if refresh == 0 { 0 } else { 8 };
+        s.bus.timing.line_cycles = crate::timing::REFRESH_AT - to_refresh;
+        CpuBus::elapsed(&mut s.bus, master);
+        s.bus.write(0x00_2141, 0x5A);
+        s.bus.apu.pass_port_time(cycles);
+        assert_eq!(s.bus.apu.ports_in[1], 0, "not before cycle {cycles}");
+        s.bus.apu.pass_port_time(1);
+        assert_eq!(s.bus.apu.ports_in[1], 0x5A, "on cycle {cycles}");
+    }
 }
 
 /// Real 65816 code performing a commercial-style init must complete the
@@ -343,15 +547,17 @@ fn real_65816_code_completes_the_boot_handshake() {
         0xA9, 0x01, 0x8D, 0x41, 0x21, // LDA #$00 : STA $2142      (dest low)
         0xA9, 0x00, 0x8D, 0x42, 0x21, // LDA #$02 : STA $2143      (dest high -> $0200)
         0xA9, 0x02, 0x8D, 0x43, 0x21, // LDA #$CC : STA $2140      (start)
-        0xA9, 0xCC, 0x8D, 0x40, 0x21, // LDA #$5A : STA $2141      (data)
+        // wait: LDA $2140 : CMP #$CC : BNE wait
+        0xA9, 0xCC, 0x8D, 0x40, 0x21, 0xAD, 0x40, 0x21, 0xC9, 0xCC, 0xD0, 0xF9,
+        // LDA #$5A : STA $2141      (data)
         0xA9, 0x5A, 0x8D, 0x41, 0x21, // LDA #$00 : STA $2140      (counter 0 -> store)
         0xA9, 0x00, 0x8D, 0x40, 0x21,
         // wait for the echo: LDA $2140 : CMP #$00 : BNE wait
         //
         // Real uploaders spin here, and it matters: the boot ROM reads
         // the data byte from $F5 five SPC cycles after it sees the
-        // counter (`BYTE_DATA_FETCH_CYCLES`), so overwriting $2141 with
-        // the next value before the echo races the fetch on hardware too.
+        // counter, so overwriting $2141 with the next value before the
+        // echo races the fetch on hardware too.
         0xAD, 0x40, 0x21, 0xC9, 0x00, 0xD0, 0xF9,
         // LDA #$00 : STA $2141      (kind 0 = finish)
         0xA9, 0x00, 0x8D, 0x41, 0x21, // LDA #$02 : STA $2143      (entry high -> $0200)
@@ -379,33 +585,19 @@ fn real_65816_code_completes_the_boot_handshake() {
     rom[0x7FFD] = 0x80;
 
     let mut s = SnesSystem::from_rom(rom, SnesMapMode::LoRom, 0);
-    s.run_until(10_000, None).expect("implemented");
+    s.run_until(20_000, None).expect("implemented");
 
     assert!(s.cpu.stopped, "the init routine reached its STP");
-    // W14-37: the final counter write no longer resolves in the same
-    // instant it is seen. The byte stored just before it is still paying
-    // off its own `BYTE_HANDSHAKE_CYCLES` (25) — during which `poll`
-    // does not even look at the ports again (see `IplBoot::poll`'s
-    // `pending`) — before the "counter skipped -> run" write can be
-    // noticed at all, and THEN the boot ROM's post-detection tail
-    // (`RUN_HANDOFF_AFTER_TRANSFER_CYCLES`, 45) has to run out too.
-    // `run_until` stops the INSTANT the CPU hits its `STP`, well before
-    // that many real cycles accrue from the handful of instructions
-    // between the final write and the `STP`, and a stopped 65816 does
-    // not drive the master clock forward on its own — so hand the APU
-    // clock the cycles no CPU instruction produced, the same technique
-    // `apu_debt_past_the_per_call_bound_is_carried_not_dropped` already
-    // uses. One cycle of debt per call, not one big lump: `catch_up_apu`
-    // pays down any already-overspent debt from the CPU's own
-    // instructions first, so a single large injection can be partly
-    // absorbed by that instead of turning into new forward progress.
-    let settle_budget =
-        u64::from(BYTE_HANDSHAKE_CYCLES) + u64::from(RUN_HANDOFF_AFTER_TRANSFER_CYCLES) + 10;
-    for _ in 0..settle_budget {
+    // The CPU is at its `STP` before the boot ROM has seen the last write,
+    // and a stopped 65816 does not drive the master clock, so hand the APU
+    // the cycles no CPU instruction produced. One cycle of debt per call,
+    // not one big lump: `catch_up_apu` pays down any already-overspent debt
+    // first, so a single injection can be partly absorbed by that.
+    for _ in 0..2 * SETTLE {
         if s.bus.apu.boot.is_running() {
             break;
         }
-        s.bus.apu_debt += 21;
+        s.bus.owe_apu(21);
         s.bus.catch_up_apu();
     }
     assert!(
@@ -444,7 +636,8 @@ fn the_apu_keeps_running_while_the_cpu_never_touches_a_port() {
         // wait: LDA $2140 : CMP #$AA : BNE wait
         0xAD, 0x40, 0x21, 0xC9, 0xAA, 0xD0, 0xF9, // kind 1, dest $0200, start
         0xA9, 0x01, 0x8D, 0x41, 0x21, 0xA9, 0x00, 0x8D, 0x42, 0x21, 0xA9, 0x02, 0x8D, 0x43, 0x21,
-        0xA9, 0xCC, 0x8D, 0x40, 0x21,
+        0xA9, 0xCC, 0x8D, 0x40, 0x21, // wait: LDA $2140 : CMP #$CC : BNE wait
+        0xAD, 0x40, 0x21, 0xC9, 0xCC, 0xD0, 0xF9,
     ];
     for (counter, byte) in [0x3Au8, 0x10, 0x2F, 0xFC].into_iter().enumerate() {
         let counter = counter as u8;
@@ -475,8 +668,7 @@ fn the_apu_keeps_running_while_the_cpu_never_touches_a_port() {
     // W14-37: the CPU reaches its silent `NOP : BRA` loop only a handful
     // of its own instructions after the final counter write, which is not
     // enough real time for the boot ROM's documented post-detection tail
-    // (`RUN_HANDOFF_AFTER_TRANSFER_CYCLES`, 45 SPC cycles) to have run
-    // out yet. Unlike the STP tests, the 65816 is still very much running
+    // (45 SPC cycles) to have run out yet. Unlike the STP tests, the 65816 is still very much running
     // here, so let it keep looping a little longer — cheap, and it is
     // exactly the settling the two `run_until` calls below already do at
     // a larger scale.
@@ -511,15 +703,15 @@ fn the_apu_keeps_running_while_the_cpu_never_touches_a_port() {
 fn apu_debt_past_the_per_call_bound_is_carried_not_dropped() {
     let mut s = system();
     let bound: u64 = 1 << 16;
-    s.bus.apu_debt = 21 * (bound + 1000);
+    s.bus.owe_apu(21 * (bound + 1000));
     s.bus.catch_up_apu();
     assert!(
-        s.bus.apu_debt >= 21 * 1000 - 21 * 16,
+        s.bus.apu_debt >= CYCLE * (1000 - 16),
         "the excess must survive the call (within one overspent instruction), got {}",
         s.bus.apu_debt
     );
     s.bus.catch_up_apu();
-    assert!(s.bus.apu_debt < 21, "and be settled by the next one");
+    assert!(s.bus.apu_debt < CYCLE, "and be settled by the next one");
 }
 
 /// **A large post-hand-over catch-up burst must not let the freshly-run
@@ -548,23 +740,8 @@ fn a_large_catch_up_burst_does_not_let_the_freshly_run_program_clobber_its_echo(
     // harmless to spend the rest of its cycles.
     let program: [u8; 4] = [0x8F, 0xF1, 0xF4, 0x00];
 
-    // Since W14-37, a `Store`/`Run` the protocol decides on on one
-    // `poll_boot` call is not delivered until its own pending countdown
-    // elapses (`IplBoot::poll`'s `pending`), and while it is pending the
-    // next call does not even look at the ports again. A setup helper
-    // that polled only once per write (as this closure used to) would
-    // leave most of this block's byte-accepts sitting in `pending`
-    // indefinitely, mangling the transfer instead of merely delaying it.
-    // Match the crate's own `write_port` free function above: drain
-    // `RUN_HANDOFF_AFTER_TRANSFER_CYCLES`, the largest delay any write
-    // can ever queue, after every write.
-    let write = |s: &mut SnesSystem, index: usize, value: u8| {
-        s.bus.apu.cpu_write_port(index, value);
-        s.bus.apu.poll_boot();
-        for _ in 0..RUN_HANDOFF_AFTER_TRANSFER_CYCLES {
-            s.bus.apu.poll_boot();
-        }
-    };
+    until_ready(&mut s.bus.apu);
+    let write = |s: &mut SnesSystem, index, value| write_port(&mut s.bus.apu, index, value);
     write(&mut s, 1, 0x01);
     write(&mut s, 2, dest as u8);
     write(&mut s, 3, (dest >> 8) as u8);
@@ -587,15 +764,10 @@ fn a_large_catch_up_burst_does_not_let_the_freshly_run_program_clobber_its_echo(
 
     // A large debt: what W14-39's corrected per-instruction charge hands
     // `catch_up_apu` after a heavier CPU instruction, not the handful of
-    // access-only cycles a plain `STA` used to leave it. Since W14-37,
-    // `Run` is not delivered the instant `poll_boot` decides it: the
-    // pending countdown IS the boot ROM's own listed instruction tail
-    // (`RUN_HANDOFF_AFTER_TRANSFER_CYCLES` = 45, `boot.rs`), paid out of
-    // this exact call's SPC-cycle budget one poll per cycle — so the
-    // budget must cover the full 45 cycles before the hand-over can
-    // complete in a single call at all, with plenty left over to prove
-    // the freshly-woken SPC700 still does not get to spend it.
-    s.bus.apu_debt = 21 * 80;
+    // access-only cycles a plain `STA` used to leave it. The budget covers
+    // the ROM's way to its jump, with plenty left over to prove the
+    // freshly-woken SPC700 still does not get to spend it.
+    s.bus.owe_apu(21 * 80);
     s.bus.catch_up_apu();
 
     assert!(
@@ -661,15 +833,8 @@ fn a_port_read_immediately_after_hand_over_does_not_see_the_next_instruction_ear
               // this test only needs the FIRST instruction to stay unexecuted.
     ];
 
-    // See the drain rationale on the test above: a single poll per write
-    // leaves most of this block's byte-accepts stuck in `pending`.
-    let write = |s: &mut SnesSystem, index: usize, value: u8| {
-        s.bus.apu.cpu_write_port(index, value);
-        s.bus.apu.poll_boot();
-        for _ in 0..RUN_HANDOFF_AFTER_TRANSFER_CYCLES {
-            s.bus.apu.poll_boot();
-        }
-    };
+    until_ready(&mut s.bus.apu);
+    let write = |s: &mut SnesSystem, index, value| write_port(&mut s.bus.apu, index, value);
     write(&mut s, 1, 0x01);
     write(&mut s, 2, dest as u8);
     write(&mut s, 3, (dest >> 8) as u8);
@@ -684,21 +849,16 @@ fn a_port_read_immediately_after_hand_over_does_not_see_the_next_instruction_ear
     let run_echo = program.len() as u8 + 1;
     s.bus.apu.cpu_write_port(0, run_echo);
 
-    // A debt sized so the hand-over itself happens but leaves a real,
-    // small carried remainder afterwards. Since W14-37 the `Run` action
-    // is not delivered the instant `catch_up_apu`'s first iteration
-    // decides it: that iteration itself spends one SPC cycle of the
-    // budget (it still ticks the shared clock and polls), and the
-    // decided action then sits in `IplBoot::poll`'s `pending` for
-    // `RUN_HANDOFF_AFTER_TRANSFER_CYCLES` (45) MORE polls before it is
-    // delivered — 46 SPC cycles total from this call's budget, confirmed
-    // against `the_immediate_run_handoff_is_not_observable_before_its_
-    // listed_cycles_elapse`'s own call-counting convention. One more
-    // (47) leaves the 1-cycle remainder this test's whole point depends
-    // on — too small to fund the driver's own first instruction (`MOV
-    // $F4,#$F1`, base cost 5 per `timing::CYCLES[0x8F]`), the shape
-    // W14-41's fix defers.
-    s.bus.apu_debt = 21 * 47;
+    // Run up to the hand-over, and leave one cycle of debt: too small to
+    // fund the driver's own first instruction (`MOV $F4,#$F1`, base cost 5
+    // per `timing::CYCLES[0x8F]`), the shape W14-41's fix defers.
+    for _ in 0..SETTLE {
+        if s.bus.apu.boot.is_running() {
+            break;
+        }
+        s.bus.apu.poll_boot();
+    }
+    s.bus.apu_debt = CYCLE;
     s.bus.catch_up_apu();
     assert!(s.bus.apu.boot.is_running(), "the hand-over must happen");
     assert_eq!(
@@ -734,7 +894,7 @@ fn a_port_read_immediately_after_hand_over_does_not_see_the_next_instruction_ear
     // `CMP $2140` (each failed poll is itself an instruction with its own
     // real cost) — once enough of it has genuinely elapsed, the deferred
     // instruction is honestly earned and runs.
-    s.bus.apu_debt += 21 * 10;
+    s.bus.owe_apu(21 * 10);
     s.bus.catch_up_apu();
     assert_ne!(
         s.bus.apu.cpu.pc, dest,
@@ -903,31 +1063,24 @@ fn a_non_looping_sample_stops_at_its_end() {
 /// SPC700 happily runs the code it was just given: two live processors,
 /// each waiting on the other, from a handshake that otherwise completed.
 ///
-/// Asserted on the ACTION rather than through a whole boot, so the reason
-/// this byte exists is visible at the point that produces it.
+/// The echo is 12 cycles ahead of the program (ticket W43-03: `mov a,y` 2,
+/// `mov x,a` 2, `jnz` 2, `jmp` 6), time in which the CPU sees it.
 #[test]
-fn handing_control_to_the_spc700_still_echoes_the_final_counter() {
-    use crate::apu::boot::{BootAction, BootState, IplBoot};
+fn the_final_counter_is_echoed_twelve_cycles_before_the_program_starts() {
+    let mut apu = ready();
+    start_block(&mut apu, 0x0300);
+    write_port(&mut apu, 0, 0);
 
-    // Mid-upload: one block transferred, counter at 2.
-    let mut boot = IplBoot::new();
-    boot.state = BootState::Transferring(2);
-    boot.address = 0x0300;
-
-    // The CPU signals "jump": port 1 = 0, entry in ports 2/3, counter+1.
-    let ports = [0u8, 0x00, 0x00, 0x03];
-    match boot.cpu_wrote(0, 3, ports) {
-        BootAction::Run { entry, echo } => {
-            assert_eq!(entry, 0x0300, "entry comes from ports 2/3");
-            assert_eq!(
-                echo, 3,
-                "the counter the CPU just wrote must come back, or its \
-                 CMP $2140 loop never exits"
-            );
-        }
-        other => panic!("expected a Run action, got {other:?}"),
+    // The CPU signals "jump": port 1 = 0, entry in ports 2/3, counter + 2.
+    apu.cpu_write_port(1, 0x00);
+    apu.cpu_write_port(0, 2);
+    cycles_until_echo(&mut apu, 2);
+    for _ in 0..12 {
+        assert!(!apu.boot.is_running());
+        apu.poll_boot();
     }
-    assert_eq!(boot.state, BootState::Running);
+    assert!(apu.boot.is_running());
+    assert_eq!(apu.cpu.pc, 0x0300, "entry comes from ports 2/3");
 }
 
 /// A 16-bit `STA $2140` must not be evaluated half-done.
@@ -944,23 +1097,21 @@ fn handing_control_to_the_spc700_still_echoes_the_final_counter() {
 /// An edge-triggered handshake reads the "kind" byte on the port-0 write,
 /// one instruction too early, sees `0`, and takes the "transfer nothing,
 /// just run" branch — jumping to an address nothing was uploaded to. The
-/// SPC700 then NOP-slides through empty ARAM ($00 is a NOP) while the
-/// 65816 spins forever waiting for a byte counter that is never echoed.
-///
-/// The failure is silent and looks like a DSP or CPU bug from every
-/// angle, which is why it survived three passes of this ticket.
+/// ROM reads the kind 22 cycles after it sees the `$CC`, so the second half
+/// has long arrived.
 #[test]
 fn a_sixteen_bit_port_write_is_seen_settled_not_half_done() {
-    let mut apu = Apu::new();
+    let mut apu = ready();
     apu.cpu_write_port(2, 0x00);
     apu.cpu_write_port(3, 0x04);
-    apu.poll_boot();
 
-    // The two halves of one 16-bit store, port 0 first, with NO poll
-    // between them — the APU cannot run inside a single CPU instruction.
+    // The two halves of one 16-bit store, port 0 first, up to two SPC
+    // cycles apart. The start may fall at any point of the ROM's loop.
     apu.cpu_write_port(0, 0xCC);
-    apu.cpu_write_port(1, 0x01);
     apu.poll_boot();
+    apu.poll_boot();
+    apu.cpu_write_port(1, 0x01);
+    settle(&mut apu);
 
     assert!(
         !apu.boot.is_running(),
@@ -968,35 +1119,10 @@ fn a_sixteen_bit_port_write_is_seen_settled_not_half_done() {
          would run from ${:04X} with nothing uploaded there",
         apu.cpu.pc
     );
-    assert_eq!(
-        apu.boot.state,
-        BootState::Transferring(0),
-        "the handshake must be waiting for the first byte's counter"
-    );
     assert_eq!(apu.ports_out[0], 0xCC, "and must have echoed the $CC");
-}
-
-/// The zero-kind "just run" branch still works when it is genuinely what
-/// the CPU asked for — the fix must not make it unreachable.
-#[test]
-fn a_settled_zero_kind_still_runs_immediately() {
-    let mut apu = Apu::new();
-    apu.cpu_write_port(2, 0x00);
-    apu.cpu_write_port(3, 0x04);
-    apu.cpu_write_port(1, 0x00);
-    apu.cpu_write_port(0, 0xCC);
-    apu.poll_boot();
-    // W14-37: the immediate-run path is still not FREE — the boot ROM's
-    // `jr main` fast path plus its shared jump tail costs
-    // `RUN_HANDOFF_IMMEDIATE_CYCLES` (42) SPC cycles, held in `pending`
-    // (see `IplBoot::poll`) — drain it before asserting the handoff
-    // completed.
-    for _ in 0..crate::apu::boot::RUN_HANDOFF_IMMEDIATE_CYCLES {
-        apu.poll_boot();
-    }
-    assert!(apu.boot.is_running());
-    assert_eq!(apu.cpu.pc, 0x0400);
-    assert_eq!(apu.boot.transferred, 0);
+    write_port(&mut apu, 1, 0x5A);
+    write_port(&mut apu, 0, 0);
+    assert_eq!(apu.aram[0x0400], 0x5A, "it was waiting for the first byte");
 }
 
 /// A user-supplied boot ROM replaces the stub in the `$FFC0` window.
@@ -1058,174 +1184,76 @@ fn writes_still_reach_aram_under_a_supplied_boot_rom() {
 }
 
 // ---------------------------------------------------------------------
-// W14-37: the boot ROM's own instruction cost on the go->jump handoff
-// and the per-byte handshake, from fullsnes' published disassembly.
+// The boot ROM's clock (tickets W14-37, W43-03)
 // ---------------------------------------------------------------------
 
-/// Pins the three cycle counts this ticket derived from fullsnes "SNES
-/// APU Main CPU Communication Port" -> "Boot ROM Disassembly" (a
-/// clean-room disassembly of the documented protocol — never Nintendo's
-/// bytes, per law 5) against this crate's own vector-verified
-/// `spc700::timing::CYCLES` table, so a change to either the constants
-/// or the table's entries for these opcodes is caught here rather than
-/// discovered as a fresh boot-race regression.
+/// The boot ROM's loops against this crate's own vector-verified
+/// `spc700::timing::CYCLES`, for the opcodes fullsnes' "Boot ROM
+/// Disassembly" names at each address, so a change to either is caught here
+/// rather than discovered as a fresh boot race.
 ///
-/// **After-transfer run** (`$FFDA`-`$FFFB`, the shape every title in this
-/// ticket's census brief uses — the CPU's counter jumps by 2+ to end a
-/// block, then hands over):
-/// `cmp Y,$F4`(3) + `jnz taken`(2+2) + `jns nt`(2) + `cmp Y,$F4`(3) +
-/// `jns nt`(2) + `movw YA,$F6`(5) + `movw $00,YA`(5) + `movw YA,$F4`(5) +
-/// `mov $F4,A`(4) + `mov A,Y`(2) + `mov X,A`(2) + `jnz nt`(2) +
-/// `jmp [$0000+X]`(6) = 45.
-///
-/// **Immediate run** (`$FFCF`-`$FFFB`, first `$CC` already carries kind
-/// 0): `cmp $F4,#$CC`(5) + `jnz nt`(2) + `jr main`(4), then the same
-/// `$FFEF`-`$FFFB` tail (31) = 42.
-///
-/// **Per-byte handshake** (`$FFDA`-`$FFE5`, one accepted byte): `cmp
-/// Y,$F4`(3) + `jnz nt`(2) + `mov A,$F5`(3) + `mov $F4,Y`(4) + `mov
-/// [$00]+Y,A`(7) + `inc Y`(2) + `jnz taken`(2+2) = 25.
+/// The opcode bytes only index the table: they are never stored, loaded or
+/// run (law 5).
 #[test]
-fn the_listings_cycle_counts_match_this_crates_own_timing_table() {
+fn the_handshake_takes_the_listings_cycles() {
     use crate::apu::spc700::timing::cycles;
+    let sum = |ops: &[(u8, bool)]| -> u32 {
+        ops.iter()
+            .map(|&(op, taken)| u32::from(cycles(op, taken)))
+            .sum()
+    };
+    // `cmp y,[F4]` / `jnz` / `mov a,[F5]` / `mov [F4],y`, from the sample
+    // at the end of the compare to the write at the end of the last.
+    let to_echo = sum(&[(0xD0, false), (0xE4, false), (0xCB, false)]);
+    // The whole lap: ... `mov [[00]+y],a` / `inc y` / `jnz`.
+    let lap = sum(&[(0x7E, false), (0xD7, false), (0xFC, false), (0xD0, true)]) + to_echo;
+    // The end of a block, from the sample that sees the jump to the echo of
+    // it: `jnz` / `jns` / `cmp y,[F4]` / `jns` / `movw` x 3 / `mov [F4],a`.
+    let to_new_block = sum(&[
+        (0xD0, true),
+        (0x10, false),
+        (0x7E, false),
+        (0x10, false),
+        (0xBA, false),
+        (0xDA, false),
+        (0xBA, false),
+        (0xC4, false),
+    ]);
+    // The turn of the loop that waits: `cmp` / `jnz` / `jns`.
+    let wait = sum(&[(0x7E, false), (0xD0, true), (0x10, true)]);
 
-    // Opcode bytes are quoted here ONLY to index this crate's own
-    // vector-derived table — not transcribed as executable ROM content,
-    // and never stored, loaded or executed as SPC700 code anywhere in
-    // this crate (law 5). Each is the exact byte fullsnes' disassembly
-    // names at that address.
-    let after_transfer = cycles(0x7E, false) // $FFDA cmp Y,dp
-        + cycles(0xD0, true)   // $FFDC jnz, taken
-        + cycles(0x10, false)  // $FFE9 jns, not taken
-        + cycles(0x7E, false)  // $FFEB cmp Y,dp
-        + cycles(0x10, false)  // $FFED jns, not taken
-        + cycles(0xBA, false)  // $FFEF movw YA,dp
-        + cycles(0xDA, false)  // $FFF1 movw dp,YA
-        + cycles(0xBA, false)  // $FFF3 movw YA,dp
-        + cycles(0xC4, false)  // $FFF5 mov dp,A (the echo)
-        + cycles(0xDD, false)  // $FFF7 mov A,Y
-        + cycles(0x5D, false)  // $FFF8 mov X,A
-        + cycles(0xD0, false)  // $FFF9 jnz, not taken (cmd==0)
-        + cycles(0x1F, false); // $FFFB jmp [!abs+X]
-    assert_eq!(u16::from(after_transfer), RUN_HANDOFF_AFTER_TRANSFER_CYCLES);
-
-    let immediate = cycles(0x78, false) // $FFCF cmp dp,#imm
-        + cycles(0xD0, false)  // $FFD2 jnz, not taken
-        + cycles(0x2F, false)  // $FFD4 jr (bra)
-        + cycles(0xBA, false)  // $FFEF movw YA,dp
-        + cycles(0xDA, false)  // $FFF1 movw dp,YA
-        + cycles(0xBA, false)  // $FFF3 movw YA,dp
-        + cycles(0xC4, false)  // $FFF5 mov dp,A
-        + cycles(0xDD, false)  // $FFF7 mov A,Y
-        + cycles(0x5D, false)  // $FFF8 mov X,A
-        + cycles(0xD0, false)  // $FFF9 jnz, not taken
-        + cycles(0x1F, false); // $FFFB jmp [!abs+X]
-    assert_eq!(u16::from(immediate), RUN_HANDOFF_IMMEDIATE_CYCLES);
-
-    let per_byte = cycles(0x7E, false) // $FFDA cmp Y,dp (the match)
-        + cycles(0xD0, false)  // $FFDC jnz, not taken
-        + cycles(0xE4, false)  // $FFDE mov A,dp (fetch the data byte)
-        + cycles(0xCB, false)  // $FFE0 mov dp,Y (the echo)
-        + cycles(0xD7, false)  // $FFE2 mov [dp]+Y,A (store)
-        + cycles(0xFC, false)  // $FFE4 inc Y
-        + cycles(0xD0, true); // $FFE5 jnz, taken (loop back)
-    assert_eq!(u16::from(per_byte), BYTE_HANDSHAKE_CYCLES);
-
-    // W37-00b: from the compare's `$F4` sample (its last cycle) to the
-    // echo's write (the last cycle of `mov dp,Y`).
-    let to_echo = cycles(0xD0, false) // $FFDC jnz, not taken
-        + cycles(0xE4, false)  // $FFDE mov A,dp
-        + cycles(0xCB, false); // $FFE0 mov dp,Y (the echo)
-    assert_eq!(u16::from(to_echo), crate::apu::boot::BYTE_ECHO_CYCLES);
-}
-
-/// The handoff is not observable one cycle early: with
-/// `RUN_HANDOFF_IMMEDIATE_CYCLES - 1` polls spent, the CPU's own spin on
-/// `CMP $2140` must still see nothing new, and `pc`/`stopped` must be
-/// untouched — the whole point of charging the listing's cycles rather
-/// than handing over "for free" (the Super Turrican race this ticket was
-/// filed from, docs/TESTING.md's W14-33 note).
-#[test]
-fn the_immediate_run_handoff_is_not_observable_before_its_listed_cycles_elapse() {
-    let mut apu = Apu::new();
-    apu.cpu_write_port(2, 0x00);
-    apu.cpu_write_port(3, 0x04);
-    apu.cpu_write_port(1, 0x00);
-    apu.cpu_write_port(0, 0xCC);
-    apu.poll_boot();
-    for _ in 0..crate::apu::boot::RUN_HANDOFF_IMMEDIATE_CYCLES - 1 {
-        apu.poll_boot();
-        assert!(
-            !apu.boot.is_running(),
-            "the handoff fired before its documented cycle count elapsed"
-        );
-    }
-    apu.poll_boot();
-    assert!(
-        apu.boot.is_running(),
-        "and exactly at the documented count, it must have"
-    );
-    assert_eq!(apu.cpu.pc, 0x0400);
-}
-
-/// Same shape for the per-byte handshake: the echo/store must not be
-/// visible before `BYTE_ECHO_CYCLES` polls and must be exactly at that
-/// count (W37-00b: the boot ROM echoes mid-loop, then stores and branches
-/// back); the ports are not looked at again until `BYTE_HANDSHAKE_CYCLES`
-/// have passed.
-#[test]
-fn the_byte_handshake_is_not_observable_before_its_listed_cycles_elapse() {
-    use crate::apu::boot::BYTE_ECHO_CYCLES;
-    let mut apu = Apu::new();
-    apu.cpu_write_port(1, 0x01);
-    apu.cpu_write_port(2, 0x00);
-    apu.cpu_write_port(3, 0x02);
-    apu.cpu_write_port(0, 0xCC);
-    apu.poll_boot();
-    for _ in 0..RUN_HANDOFF_AFTER_TRANSFER_CYCLES {
-        apu.poll_boot();
-    }
-    assert_eq!(apu.ports_out[0], 0xCC, "the $CC echo settled first");
-
+    let mut apu = ready();
+    start_block(&mut apu, 0x0200);
+    // The CPU answers every echo at once, so the laps follow each other.
     apu.cpu_write_port(1, 0xAB);
-    apu.cpu_write_port(0, 0x00);
-    apu.poll_boot();
-    for _ in 0..BYTE_ECHO_CYCLES - 1 {
-        apu.poll_boot();
-        assert_eq!(
-            apu.ports_out[0], 0xCC,
-            "the byte's echo fired before its documented cycle count elapsed"
-        );
-        assert_eq!(
-            apu.aram[0x0200], 0,
-            "and the store hadn't landed yet either"
-        );
+    apu.cpu_write_port(0, 0);
+    cycles_until_echo(&mut apu, 0);
+    for n in 1..4 {
+        apu.cpu_write_port(0, n);
+        assert_eq!(cycles_until_echo(&mut apu, n), lap);
     }
-    apu.poll_boot();
+    apu.cpu_write_port(0, 9);
     assert_eq!(
-        apu.ports_out[0], 0x00,
-        "and exactly at the count, both must have"
+        cycles_until_echo(&mut apu, 9),
+        lap - to_echo + to_new_block,
+        "the end of a block"
     );
-    assert_eq!(apu.aram[0x0200], 0xAB);
 
-    // The CPU answers at once with the next byte; the ROM is still in the
-    // loop's tail and does not see it until the loop comes round.
-    apu.cpu_write_port(1, 0xCD);
-    apu.cpu_write_port(0, 0x01);
-    for _ in 0..BYTE_HANDSHAKE_CYCLES - BYTE_ECHO_CYCLES {
-        apu.poll_boot();
-        assert_eq!(apu.ports_out[0], 0x00, "the next counter was seen mid-tail");
+    // An answer that comes late is seen at the next turn of the loop.
+    for late in 1..=3 * wait {
+        let mut apu = ready();
+        start_block(&mut apu, 0x0200);
+        apu.cpu_write_port(0, 0);
+        cycles_until_echo(&mut apu, 0);
+        for _ in 0..lap - to_echo + late {
+            apu.poll_boot();
+        }
+        apu.cpu_write_port(0, 1);
+        assert_eq!(
+            cycles_until_echo(&mut apu, 1),
+            late.next_multiple_of(wait) - late + if late % wait == 0 { wait } else { 0 } + to_echo
+        );
     }
-    for _ in 0..BYTE_ECHO_CYCLES - 1 {
-        apu.poll_boot();
-        assert_eq!(apu.ports_out[0], 0x00, "echoed before the loop came round");
-    }
-    apu.poll_boot();
-    assert_eq!(
-        apu.ports_out[0], 0x01,
-        "one loop (BYTE_HANDSHAKE_CYCLES) after the first sample, it is accepted"
-    );
-    assert_eq!(apu.aram[0x0201], 0xCD);
 }
 
 /// W14-49/W14-50 (Urban Strike, `$2140` before `$2141`): the boot ROM
@@ -1241,24 +1269,13 @@ fn the_byte_handshake_is_not_observable_before_its_listed_cycles_elapse() {
 /// block-start flag, `01`) at the entry point.
 #[test]
 fn the_data_byte_is_fetched_after_the_counter_not_when_the_counter_changes() {
-    let mut apu = Apu::new();
-    apu.cpu_write_port(1, 0x01);
-    apu.cpu_write_port(2, 0x00);
-    apu.cpu_write_port(3, 0x02);
-    apu.cpu_write_port(0, 0xCC);
-    apu.poll_boot();
-    for _ in 0..RUN_HANDOFF_AFTER_TRANSFER_CYCLES {
-        apu.poll_boot();
-    }
-    assert_eq!(apu.ports_out[0], 0xCC);
-
-    // Counter first, data second, with the poll running in between.
+    let mut apu = ready();
+    start_block(&mut apu, 0x0200);
+    // Counter first, data second, with the ROM running in between.
     apu.cpu_write_port(0, 0x00);
     apu.poll_boot();
     apu.cpu_write_port(1, 0xAB);
-    for _ in 0..BYTE_HANDSHAKE_CYCLES {
-        apu.poll_boot();
-    }
+    settle(&mut apu);
     assert_eq!(apu.ports_out[0], 0x00, "the byte was accepted");
     assert_eq!(
         apu.aram[0x0200], 0xAB,

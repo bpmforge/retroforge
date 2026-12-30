@@ -10,8 +10,10 @@
 //!   one line below its Y byte, and Y >= 240 never shows
 //!   ([nesdev PPU OAM](https://www.nesdev.org/wiki/PPU_OAM)).
 //! - SNES: 128 entries plus a high table giving X's ninth bit and the size
-//!   select, sizes from `$2101` bits 5-7; Y wraps at 256, so a tall sprite
-//!   near the bottom shows at the top (fullsnes "SNES PPU Sprites (OBJs)").
+//!   select, sizes from `$2101` bits 5-7; a sprite shows from the picture
+//!   row its Y byte names (ticket W43-02), and Y wraps at 256, so a tall
+//!   sprite near the bottom shows at the top (fullsnes "SNES PPU Sprites
+//!   (OBJs)").
 
 use rf_enhance::heights::SpriteBox;
 
@@ -44,7 +46,7 @@ pub fn snes_sprites(oam: &[u8], obj_size: u8, screen: (i32, i32), out: &mut Vec<
         let (w, h) = if e.large { big } else { small };
         let (w, h) = (i32::from(w), i32::from(h));
         // Y wraps: a sprite that runs past line 255 re-enters at the top.
-        let mut y = i32::from(e.y) + 1;
+        let mut y = i32::from(e.y);
         if y + h > 256 {
             y -= 256;
         }
@@ -91,6 +93,6 @@ mod tests {
         let mut out = Vec::new();
         snes_sprites(&oam, 0, (256, 224), &mut out);
         let s = out.iter().find(|s| s.tile == 5).expect("sprite 3");
-        assert_eq!((s.x, s.y, s.w, s.h), (-8, 51, 16, 16));
+        assert_eq!((s.x, s.y, s.w, s.h), (-8, 50, 16, 16));
     }
 }

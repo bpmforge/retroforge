@@ -43,7 +43,10 @@
 //! re-run it against a freshly fetched upstream `.pal` to update the asset
 //! when palette research changes — this file and `shaders/palette.wgsl`
 //! never need touching for that.
+
 #![allow(clippy::unreadable_literal)]
+
+use rf_core_api::{LineColorChange, PixelLayer, PpuPixel};
 
 /// The checked-in asset: 64 RGB triples, 192 bytes, no color emphasis. See
 /// module doc for provenance and `src/bin/gen_pal.rs` for how to regenerate
@@ -103,6 +106,13 @@ pub struct LinePalette {
     /// Master brightness `0..=15`; `0` is black (fullsnes "2100h -
     /// INIDISP").
     pub brightness: u8,
+    /// Ticket W43-04: the line's dots that name their colour themselves
+    /// (`CoreSink::direct_color_scanline`), one entry per dot of the line
+    /// the core sent. `None` on a line without any.
+    pub direct: Option<Vec<Option<u16>>>,
+    /// Ticket W43-05: what replaces the brightness and the fixed colour
+    /// further along the line (`CoreSink::color_changes`).
+    pub changes: Vec<LineColorChange>,
 }
 
 impl LinePalette {
@@ -117,6 +127,8 @@ impl LinePalette {
         LinePalette {
             words,
             brightness: brightness.min(15),
+            direct: None,
+            changes: Vec::new(),
         }
     }
 
@@ -125,27 +137,47 @@ impl LinePalette {
         bgr555_to_rgb(self.words[usize::from(index)], self.brightness)
     }
 
-    /// Ticket W7-21: main pixel `index` after colour math with its
-    /// sub-screen entry `sub` (`fixed_color` being the line's `$2132`), in
-    /// BGR555 and before brightness — the one rule every RGB sink applies.
+    /// The colour of `pixel`, dot `x` of a picture `width` dots wide, after
+    /// colour math with its sub-screen entry (and the line's `$2132`), in
+    /// BGR555 and before brightness: the one rule every RGB sink applies
+    /// (ticket W7-21). No `sub` is no math.
     #[must_use]
-    pub fn rgb_with_math(
+    pub fn dot(
         &self,
-        index: u8,
-        sub: &rf_core_api::SubPixel,
-        fixed_color: u16,
+        pixel: &PpuPixel,
+        x: usize,
+        width: usize,
+        sub: Option<(&rf_core_api::SubPixel, u16)>,
     ) -> [u8; 3] {
-        let main = if sub.main_black {
-            0
-        } else {
-            self.words[usize::from(index)]
+        let change = self.changes.iter().rev().find(|c| usize::from(c.x) <= x);
+        let main = self.word(pixel, x, width);
+        let word = match sub {
+            None => main,
+            Some((sub, fixed_color)) => {
+                let main = if sub.main_black { 0 } else { main };
+                let sub_word = if sub.fixed {
+                    change.map_or(fixed_color, |c| c.fixed_color)
+                } else {
+                    sub.direct
+                        .unwrap_or(self.words[usize::from(sub.palette_index)])
+                };
+                color_math_bgr555(main, sub_word, sub.op)
+            }
         };
-        let sub_word = if sub.fixed {
-            fixed_color
-        } else {
-            self.words[usize::from(sub.palette_index)]
-        };
-        bgr555_to_rgb(color_math_bgr555(main, sub_word, sub.op), self.brightness)
+        bgr555_to_rgb(word, change.map_or(self.brightness, |c| c.brightness))
+    }
+
+    /// The BGR555 word of `pixel` itself: its direct colour when it has one,
+    /// else its palette entry. Only background 0 can be direct, so a pixel
+    /// that a tool has since replaced with a sprite reads the palette. A
+    /// `width` narrower than the line is the line's middle (a widened frame's
+    /// own picture).
+    fn word(&self, pixel: &PpuPixel, x: usize, width: usize) -> u16 {
+        self.direct
+            .as_ref()
+            .filter(|_| pixel.layer == PixelLayer::Background(0))
+            .and_then(|d| *d.get(x + d.len().saturating_sub(width) / 2)?)
+            .unwrap_or(self.words[usize::from(pixel.palette_index)])
     }
 }
 

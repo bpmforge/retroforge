@@ -24,6 +24,8 @@
 //! the very next ticket. Said out loud because "intermediates implemented"
 //! reads as "intermediates verified" if nobody separates them.
 
+use crate::timing::{MASTER_PER_DOT, MASTER_PER_LINE};
+
 /// Cycles a multiply takes.
 pub const MUL_STEPS: u8 = 8;
 /// Cycles a divide takes.
@@ -210,24 +212,65 @@ pub struct IrqTimer {
     pub vtime: u16,
     /// Latched when the comparison fires; cleared by reading `$4211`.
     pub fired: bool,
+    /// `$4211` was read after the flag rose and before the clock got there.
+    pub(crate) acknowledged: bool,
+    /// The flag would rise within [`IRQ_CHOICE`] of the last instruction's
+    /// write to `$4200`, so it does not.
+    pub(crate) missed: bool,
 }
 
+/// Master cycles after which `$4200`'s choice of an H/V IRQ counts. One made
+/// this shortly before the flag would rise comes too late for it (measured,
+/// docs/TESTING.md, W43-05).
+pub(crate) const IRQ_CHOICE: u64 = MASTER_PER_DOT;
+
 impl IrqTimer {
-    /// Does the configured comparison match this position?
+    /// The master cycle of `line` at which the flag rises, if it does.
+    /// fullsnes "H/V Events": "H=HTIME+3.5 H-IRQ", "H=2.5, V=VTIME V-IRQ
+    /// (or HV-IRQ with HTIME=0)", "H=HTIME+3.5, V=VTIME HV-IRQ (when
+    /// HTIME=1..339)". The last two dots land on the line after, whose
+    /// predecessor is `last_line` when it is line 0.
     #[must_use]
-    pub fn matches(&self, mode: IrqMode, h_dot: u16, v_line: u16) -> bool {
-        match mode {
-            IrqMode::Off => false,
-            IrqMode::Horizontal => h_dot == self.htime,
-            IrqMode::Vertical => v_line == self.vtime && h_dot == 0,
-            IrqMode::Both => h_dot == self.htime && v_line == self.vtime,
-        }
+    pub fn position(&self, mode: IrqMode, line: u16, last_line: u16) -> Option<u64> {
+        let at = match mode {
+            IrqMode::Off => return None,
+            IrqMode::Vertical => 10,
+            IrqMode::Both if self.htime == 0 => 10,
+            IrqMode::Horizontal | IrqMode::Both if self.htime < 340 => {
+                u64::from(self.htime) * MASTER_PER_DOT + 14
+            }
+            IrqMode::Horizontal | IrqMode::Both => return None,
+        };
+        let (at, counted) = match at.checked_sub(MASTER_PER_LINE) {
+            None => (at, line),
+            Some(at) => (at, line.checked_sub(1).unwrap_or(last_line)),
+        };
+        (mode == IrqMode::Horizontal || counted == self.vtime).then_some(at)
+    }
+
+    /// `$4207`-`$420A`: the low and high bytes of the two targets.
+    pub fn write_target(&mut self, offset: u16, value: u8) {
+        let target = if offset < 0x4209 {
+            &mut self.htime
+        } else {
+            &mut self.vtime
+        };
+        *target = if offset & 1 != 0 {
+            (*target & 0x100) | u16::from(value)
+        } else {
+            (*target & 0x0FF) | (u16::from(value & 1) << 8)
+        };
+        // The rise that a read looked ahead to may not come now.
+        self.acknowledged = false;
     }
 
     /// `$4211` TIMEUP: returns the flag in bit 7 and **clears it** —
     /// reading acknowledges. A `peek` must not route here.
-    pub fn read_timeup(&mut self) -> u8 {
-        let v = u8::from(self.fired) << 7;
+    ///
+    /// `age` is [`crate::timing::Timing::risen_ago`] for this timer.
+    pub fn read_timeup(&mut self, age: Option<u64>) -> u8 {
+        let v = u8::from(self.fired || age.is_some()) << 7;
+        self.acknowledged |= age.is_some_and(|age| age >= crate::timing::FLAG_HOLD);
         self.fired = false;
         v
     }
@@ -372,8 +415,8 @@ impl HvLatch {
     }
 
     /// `$213F` STAT78. Reading resets both flip-flops and the latch flag.
-    pub fn read_stat78(&mut self, pal: bool, open_bus: u8) -> u8 {
-        let v = self.peek_stat78(pal, open_bus);
+    pub fn read_stat78(&mut self, field: bool, pal: bool, open_bus: u8) -> u8 {
+        let v = self.peek_stat78(field, pal, open_bus);
         self.latched = false;
         self.h_second = false;
         self.v_second = false;
@@ -382,11 +425,14 @@ impl HvLatch {
 
     /// STAT78 without the read's side effects, for `peek`.
     #[must_use]
-    pub fn peek_stat78(&self, pal: bool, open_bus: u8) -> u8 {
-        // Bit 7 (interlace field) is not modelled: this core does not
-        // track fields. Bit 5 is PPU2 open bus. PPU2 version 3 — the
-        // value on every retail 5C78 after the earliest revision.
-        (u8::from(self.latched) << 6) | (open_bus & 0x20) | (u8::from(pal) << 4) | 0x03
+    pub fn peek_stat78(&self, field: bool, pal: bool, open_bus: u8) -> u8 {
+        // Bit 5 is PPU2 open bus. PPU2 version 3 — the value on every
+        // retail 5C78 after the earliest revision.
+        (u8::from(field) << 7)
+            | (u8::from(self.latched) << 6)
+            | (open_bus & 0x20)
+            | (u8::from(pal) << 4)
+            | 0x03
     }
 
     /// `$4201` WRIO write. Returns `true` when bit 7 went 1-to-0, which

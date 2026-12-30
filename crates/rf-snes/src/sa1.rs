@@ -75,6 +75,8 @@ const HCNT_LO: usize = 0x2212 - BASE as usize;
 const VCNT_LO: usize = 0x2214 - BASE as usize;
 const SBWE_SNES: usize = 0x2226 - BASE as usize;
 const SBWE_SA1: usize = 0x2227 - BASE as usize;
+/// `$2228` BWPA — how much BW-RAM the enable bits protect.
+const BWPA: usize = (0x2228 - BASE) as usize;
 const SIWP: usize = 0x2229 - BASE as usize;
 const CIWP: usize = 0x222A - BASE as usize;
 const BBF: usize = 0x223F - BASE as usize;
@@ -235,7 +237,7 @@ impl Sa1Regs {
         raw[DXB] = 0x01;
         raw[EXB] = 0x02;
         raw[FXB] = 0x03;
-        raw[(0x2228 - BASE) as usize] = 0xFF;
+        raw[BWPA] = 0xFF;
         Self {
             raw,
             nmi_status_sa1: false,
@@ -640,31 +642,24 @@ impl Sa1Regs {
         }
     }
 
-    /// `$2226`/`$2227` SBWE bit 7 (fullsnes "SNES Cart SA-1 Memory
-    /// Control") — a SHARED gate, **either** register's bit 7 enables
-    /// writes from **both** CPUs, rather than each register gating only
-    /// its own side. `$2228` BWPA is stored (and cited) but not enforced
-    /// at all: see the ticket report for both corrections and the titles
-    /// that forced them.
+    /// Whether BW-RAM byte `idx` accepts a write (fullsnes "SNES Cart SA-1
+    /// Memory Control").
     ///
-    /// This slice went through three readings before this one, each
-    /// falsified by a real title:
-    /// 1. Per-side AND, with a BWPA floor under it — Kirby Super Star
-    ///    writes `$2228=$05` (a floor equal to its whole 8 KiB BW-RAM)
-    ///    then `$2226=$80`, expecting the WHOLE buffer writable.
-    /// 2. Per-side AND, no floor — Kirby's Dream Land 3 sets `$2226=$80`
-    ///    (SNES side) but leaves `$2227=$00` (SA-1 side) at its reset
-    ///    value across a reset/reboot, then the SA-1 CPU itself writes
-    ///    thousands of BW-RAM bytes (a startup buffer clear at
-    ///    `$7000`-ish) that a strict per-side reading blocks — the SA-1
-    ///    spins retrying a write that never lands.
-    /// 3. This one: either register's enable bit unlocks BOTH sides,
-    ///    which is consistent with fullsnes's own "one can probably
-    ///    completely disable the protection via ports 2226h/2227h?" (the
-    ///    plural, either-register phrasing) and fixes both titles.
+    /// `$2228` BWPA picks how many bytes "originated at 400000h" are
+    /// protected, `256 SHL N`; everything above them is always writable.
+    /// Super Mario RPG unpacks its animation tables above an 8 KiB
+    /// protected area with both enable bits clear, and hangs if that write
+    /// is refused.
+    ///
+    /// Inside the area `$2226`/`$2227` bit 7 is a shared gate: either
+    /// register's bit unlocks it for both CPUs ("one can probably
+    /// completely disable the protection via ports 2226h/2227h?"). Kirby
+    /// Super Star protects its whole 8 KiB and then sets only `$2226`;
+    /// Kirby's Dream Land 3 leaves `$2227` clear and lets the SA-1 fill
+    /// the buffer.
     fn bwram_writable(&self, idx: usize) -> bool {
-        let _ = idx;
-        self.raw[SBWE_SNES] & 0x80 != 0 || self.raw[SBWE_SA1] & 0x80 != 0
+        let protected = 0x100usize << (self.raw[BWPA] & 0x0F);
+        idx >= protected || self.raw[SBWE_SNES] & 0x80 != 0 || self.raw[SBWE_SA1] & 0x80 != 0
     }
     /// `$2226`/`$2227` SBWE — gates BW-RAM writes from the SNES side.
     /// Same shared gate as [`Self::bwram_writable_sa1`] — see
@@ -2228,6 +2223,14 @@ mod tests {
             r.bwram_writable_sa1(300),
             "the gate is shared: $2226 also unlocks the SA-1 side (Kirby's Dream Land 3, see doc)"
         );
+
+        // With both enables clear, only the first `256 SHL N` bytes are
+        // protected.
+        let mut r = Sa1Regs::new();
+        r.write(0x2228, 0x05);
+        assert!(!r.bwram_writable_snes(0x1FFF));
+        assert!(r.bwram_writable_snes(0x2000));
+        assert!(r.bwram_writable_sa1(0x3D00));
 
         let mut r = Sa1Regs::new();
         r.write(0x2229, 0x01); // SIWP: chunk 0 only

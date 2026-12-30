@@ -630,6 +630,9 @@ impl CoreSink for ScoutSink {
         self.bundle
             .video_scanline(y, pixels.get(pad..pad + w).unwrap_or(pixels));
     }
+    fn video_scanline_hires(&mut self, y: u16, pixels: &[PpuPixel], field: Option<u8>) {
+        self.bundle.video_scanline_hires(y, pixels, field);
+    }
     /// Ticket W33-01: the scout stitches with the same sub-screen and
     /// per-line registers the live path does (its bundle builder captures
     /// them), so a hill the live game only ever drew on the sub screen is

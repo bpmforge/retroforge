@@ -204,23 +204,34 @@ fn nmitimen_decodes_its_fields() {
     assert_eq!(NmiTimen(0x30).irq_mode(), IrqMode::Both);
 }
 
+/// fullsnes "H/V Events": "H=HTIME+3.5" with a horizontal compare, "H=2.5"
+/// without one.
 #[test]
 fn hv_irq_compares_only_what_its_mode_selects() {
-    let t = IrqTimer {
+    let mut t = IrqTimer {
         htime: 100,
         vtime: 200,
-        fired: false,
+        ..IrqTimer::default()
     };
-    assert!(t.matches(IrqMode::Horizontal, 100, 5));
-    assert!(!t.matches(IrqMode::Horizontal, 101, 5));
-    assert!(t.matches(IrqMode::Vertical, 0, 200));
-    assert!(
-        !t.matches(IrqMode::Vertical, 50, 200),
-        "a V-only IRQ fires at the start of the line, not anywhere on it"
-    );
-    assert!(t.matches(IrqMode::Both, 100, 200));
-    assert!(!t.matches(IrqMode::Both, 100, 201));
-    assert!(!t.matches(IrqMode::Off, 100, 200));
+    assert_eq!(t.position(IrqMode::Horizontal, 5, 261), Some(414));
+    assert_eq!(t.position(IrqMode::Vertical, 200, 261), Some(10));
+    assert_eq!(t.position(IrqMode::Vertical, 201, 261), None);
+    assert_eq!(t.position(IrqMode::Both, 200, 261), Some(414));
+    assert_eq!(t.position(IrqMode::Both, 201, 261), None);
+    assert_eq!(t.position(IrqMode::Off, 200, 261), None);
+
+    t.htime = 0;
+    assert_eq!(t.position(IrqMode::Both, 200, 261), Some(10));
+
+    // The last dots of a line come up on the next one, and there is no dot
+    // 340 to compare with.
+    t.htime = 339;
+    assert_eq!(t.position(IrqMode::Both, 200, 261), None);
+    assert_eq!(t.position(IrqMode::Both, 201, 261), Some(6));
+    t.vtime = 261;
+    assert_eq!(t.position(IrqMode::Both, 0, 261), Some(6));
+    t.htime = 340;
+    assert_eq!(t.position(IrqMode::Horizontal, 5, 261), None);
 }
 
 /// `$4211` acknowledges on read — and `peek` must not.
@@ -322,6 +333,49 @@ fn disabling_hv_irq_in_4200_drops_a_latched_irq() {
     assert!(b.irq.fired, "an IRQ that is still enabled stays pending");
 }
 
+/// Ticket W43-05: a write to the H/V timer counts from its own moment, the
+/// end of the store, not from the start of the instruction. Battle Blaze
+/// switches the IRQ on at the start of a line, just after it was due, and
+/// got one too many. Measured against the reference, docs/TESTING.md.
+#[test]
+fn an_irq_that_was_due_before_the_timer_was_set_does_not_come() {
+    const STORE: u64 = 8 + 8 + 8 + 6; // STA abs from slow ROM
+    const RISE: u64 = 20 * MASTER_PER_DOT + 14; // HTIME 20
+                                                // (register, value before, value written, the store ends this long
+                                                // before the rise, whether it comes)
+    for (register, before, value, early, comes) in [
+        (0x00_u8, 0x00, 0x10_u8, 40_i64, true),
+        (0x00, 0x00, 0x10, 6, true),
+        (0x00, 0x00, 0x10, 4, false),
+        (0x00, 0x00, 0x10, -10, false),
+        (0x00, 0x10, 0x10, 4, true),
+        (0x00, 0x10, 0x10, -10, true),
+        (0x07, 200, 20, 4, true),
+        (0x07, 200, 20, -10, false),
+        (0x07, 20, 200, 4, false),
+        (0x07, 20, 200, -10, true),
+    ] {
+        let rom = super::overclock::plain(&[0x78, 0x8D, register, 0x42, 0x80, 0xFE]); // SEI; STA; BRA *
+        let mut core = crate::core::SnesCore::load(&rom).expect("loads");
+        let s = core.system_mut();
+        s.step().expect("steps");
+        s.bus.write(0x00_4200, 0x10);
+        s.bus.write(0x00_4207, 20);
+        s.bus.write(0x00_4200 + u32::from(register), before);
+        s.bus.irq_before = None;
+        s.cpu.a = u16::from(value);
+        s.bus.timing.line = 100;
+        s.bus.timing.line_cycles = (RISE - STORE).saturating_add_signed(-early);
+        for _ in 0..3 {
+            s.step().expect("steps");
+        }
+        assert_eq!(
+            s.bus.irq.fired, comes,
+            "$42{register:02X}: {before} -> {value}, {early} cycles before the rise"
+        );
+    }
+}
+
 /// **`$2137` latches the beam and `$213C`/`$213D` read it in two halves**
 /// (ticket W14-10; fullsnes SLHV / OPHCT / OPVCT / STAT78).
 #[test]
@@ -337,6 +391,19 @@ fn slhv_latches_the_beam_and_the_counters_read_low_then_high() {
     assert_eq!(b.read(0x00_213C) & 1, 1, "then bit 8");
     // A third read wraps back to the low byte.
     assert_eq!(b.read(0x00_213D), 0x01);
+}
+
+/// `$213F` bit 7 is the field, which changes every frame whether or not the
+/// picture is interlaced (ticket W43-02).
+#[test]
+fn stat78_bit_7_is_the_interlace_field() {
+    let mut b = bus();
+    for frame in 0..4 {
+        b.timing.frame = frame;
+        let want = if frame % 2 == 0 { 0 } else { 0x80 };
+        assert_eq!(b.peek(0x00_213F) & 0x80, want, "peek, frame {frame}");
+        assert_eq!(b.read(0x00_213F) & 0x80, want, "read, frame {frame}");
+    }
 }
 
 /// STAT78 reports the latch flag once, resets the flip-flops, and says
@@ -450,4 +517,106 @@ fn reading_nmitimen_returns_open_bus_not_the_written_value() {
     // peek must agree with read for an open-bus register: it is
     // side-effect-free but must not diverge in VALUE.
     assert_eq!(b.peek(0x00_4200), 0x42);
+}
+
+/// Read `n` bits from a manual pad port, first bit first.
+fn pad_bits(b: &mut SnesBus, port: u32, n: usize) -> Vec<u8> {
+    (0..n).map(|_| b.read(port) & 1).collect()
+}
+
+/// fullsnes "Standard Joypads": 16 button bits, then "17th and up:
+/// Padding (always 1=Low)".
+#[test]
+fn a_manual_pad_read_returns_ones_after_the_sixteen_button_bits() {
+    let mut b = bus();
+    b.joypads.ports[0] = 0x9000;
+    b.write(0x00_4016, 1);
+    b.write(0x00_4016, 0);
+    let mut want = vec![0; 16];
+    want[0] = 1;
+    want[3] = 1;
+    want.extend([1; 8]);
+    assert_eq!(pad_bits(&mut b, 0x00_4016, 24), want);
+}
+
+/// Auto-read clocks the same shift registers, so a manual read after it
+/// (with no new strobe) starts at the 17th bit.
+#[test]
+fn a_manual_pad_read_after_auto_read_starts_past_the_button_bits() {
+    let mut b = bus();
+    b.joypads.ports = [0x9000, 0, 0, 0];
+    b.auto_joypad_read();
+    assert_eq!(b.joypads.latched[0], 0x9000);
+    assert_eq!(pad_bits(&mut b, 0x00_4016, 16), vec![1; 16]);
+    assert_eq!(pad_bits(&mut b, 0x00_4017, 16), vec![1; 16]);
+    // A strobe reloads the buttons.
+    b.write(0x00_4016, 1);
+    b.write(0x00_4016, 0);
+    assert_eq!(pad_bits(&mut b, 0x00_4016, 4), vec![1, 0, 0, 1]);
+}
+
+/// `$213B` reads the word `$2121` points at, low byte first, and shares
+/// the first/second flip-flop with `$2122`.
+#[test]
+fn cgram_reads_back_through_213b() {
+    let mut b = bus();
+    b.write(0x00_2121, 5);
+    for v in [0x34, 0x12, 0x78, 0x56] {
+        b.write(0x00_2122, v);
+    }
+    b.write(0x00_2121, 5);
+    let got: Vec<u8> = (0..4).map(|_| b.read(0x00_213B) & 0x7F).collect();
+    assert_eq!(got, [0x34, 0x12, 0x78, 0x56]);
+
+    // One read leaves the flip-flop on the high byte; `$2121` resets it.
+    b.read(0x00_213B);
+    b.write(0x00_2121, 5);
+    assert_eq!(b.read(0x00_213B), 0x34);
+}
+
+#[test]
+fn oam_reads_back_through_2138() {
+    let mut b = bus();
+    for v in [1, 2, 3, 4] {
+        b.write(0x00_2104, v);
+    }
+    b.write(0x00_2102, 1);
+    assert_eq!((b.read(0x00_2138), b.read(0x00_2138)), (3, 4));
+}
+
+/// fullsnes "PPU1 Open Bus" / "PPU2 Open Bus": each chip remembers the last
+/// value read from it, and that value fills the unused bits of its own
+/// ports, not the CPU's bus.
+#[test]
+fn each_ppu_chip_fills_its_unused_bits_with_its_own_last_read() {
+    let mut b = bus();
+    // The wait loop `$213F, $2137, $213D, $213D` compares both halves of
+    // the line as one word: on line 1 it must read $0001, not $2001.
+    b.timing.line = 1;
+    b.open_bus = 0x21;
+    b.read(0x00_213F);
+    b.read(0x00_2137);
+    assert_eq!(b.read(0x00_213D), 0x01);
+    b.open_bus = 0x21;
+    assert_eq!(b.read(0x00_213D), 0x00);
+
+    b.write(0x00_2121, 0);
+    for v in [0xFF, 0x7F] {
+        b.write(0x00_2122, v);
+    }
+    b.write(0x00_2121, 0);
+    assert_eq!(b.read(0x00_213B), 0xFF);
+    assert_eq!(b.read(0x00_213B), 0xFF, "bit 7 is the last PPU2 read's");
+
+    b.ppu.oam[0] = 0x5A;
+    b.write(0x00_2102, 0);
+    assert_eq!(b.read(0x00_2138), 0x5A);
+    assert_eq!(b.read(0x00_213E) & 0x10, 0x10);
+    b.write(0x00_2102, 0);
+    b.read(0x00_2138);
+    for port in [0x2104, 0x2109, 0x2115, 0x211A, 0x2126, 0x212A] {
+        assert_eq!(b.read(port), 0x5A, "{port:04X}");
+    }
+    b.open_bus = 0x21;
+    assert_eq!(b.read(0x00_2107), 0x21, "the CPU's own open bus");
 }

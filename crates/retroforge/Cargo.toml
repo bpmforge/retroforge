@@ -130,7 +130,7 @@ env_logger = { version = "0.11", default-features = false }
 # W1-07) — already an approved dependency (docs/TECH_STACK.md §2 row
 # exists via rf-cart's use of it).
 sha2 = "0.11"
-zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # egui_dock: sanctioned at docs/TECH_STACK.md §2 ("Docking" row, "Mesen-
 # style dockable viewer layout") — ticket W4-06a criterion 3. The `serde`
 # feature is deliberately NOT enabled: `DockState<Tab>`'s own tree embeds

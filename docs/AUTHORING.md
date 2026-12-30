@@ -60,10 +60,10 @@ RF-Scroller's set, as the walkthrough builds it:
 | RAM | `0x6029` | u16 | `player_x` |
 | RAM | `0x602B` | u16 | `camera_x` |
 | RAM | `0x602D` | u8 | `columns_streamed` |
-| ROM | `0x11CD` | bytes ×4 | `metatile_table` |
-| ROM | `0x11DD` | bytes | `collision_table` |
-| ROM | `0x11E9` | bytes ×48 | `level_column_offset` |
-| ROM | `0x1219` | bytes | `level_rle_data` |
+| ROM | `0x11D7` | bytes ×4 | `metatile_table` |
+| ROM | `0x11E7` | bytes | `collision_table` |
+| ROM | `0x11F3` | bytes ×48 | `level_column_offset` |
+| ROM | `0x1223` | bytes | `level_rle_data` |
 
 **ROM offsets are into the NORMALIZED (header-stripped) image**, not the
 file on disk. This is the single most common way to get a profile subtly
@@ -98,7 +98,7 @@ every `source` carried through. It does **not** write `[decode]`,
 kind = "metatile_screens"
 
 [decode.metatile]
-table = 0x11CD
+table = 0x11D7
 size = 4
 
 [decode.screens]
@@ -136,7 +136,7 @@ claims the open ROM). The panel watches the file and re-decodes on save,
 showing:
 
 - **errors first**, with the ROM offset you typed rendered in hex —
-  `[ROM 0xF1219] level_rle_data at offset 0xF1219 length 246 runs past
+  `[ROM 0xF1223] level_rle_data at offset 0xF1223 length 246 runs past
   the end of a 24576-byte ROM`. A mistyped table address is the most
   common authoring mistake and the error tells you exactly which table
   and where it pointed.

@@ -246,7 +246,7 @@ struct Sink {
     // W14-29: independent of `first`/`varied` above (which compare against
     // the very first pixel ever seen, across the whole run) — this is
     // reset every frame by the FRAMES-mode loop and answers "did THIS
-    // frame's own rendered picture, as `emit_frame` reconstructed it
+    // frame's own rendered picture, as the core composed it
     // (mid-frame register replay included), contain more than one
     // palette index" — used to tell "the game is genuinely still drawing
     // a flat colour" apart from "varied output exists but never differs
@@ -1195,7 +1195,7 @@ fn probe() {
                 ],
             );
             if now != last {
-                let line = format!("n={n} cpu={:06X} A={:04X} spc={:04X} stop={} ipl={} boot={:?} in={:02x?} out={:02x?} ten={:?}", sys.cpu.pc24(), sys.cpu.a, apu.cpu.pc, apu.cpu.stopped, apu.ipl_enabled, apu.boot.state, now.0, now.1, now.2);
+                let line = format!("n={n} cpu={:06X} A={:04X} spc={:04X} stop={} ipl={} boot={:?} in={:02x?} out={:02x?} ten={:?}", sys.cpu.pc24(), sys.cpu.a, apu.cpu.pc, apu.cpu.stopped, apu.ipl_enabled, apu.boot, now.0, now.1, now.2);
                 ring.push_back(line);
                 if ring.len() > 40 {
                     ring.pop_front();
@@ -1368,12 +1368,7 @@ fn probe() {
                         // name-base or genuinely-blank VRAM shows up as
                         // colour=0 (transparent) here, not just eventually
                         // as a uniform frame.
-                        let base = ppu.obj_name_base << 13
-                            | if s.second_page {
-                                (ppu.obj_name_select + 1) << 12
-                            } else {
-                                0
-                            };
+                        let base = ppu.obj_char_base(s.second_page);
                         let colour = rf_snes::ppu::bg::fetch_pixel(ppu, base, s.tile, 0, 0, 4);
                         println!(
                             "    OAM[{i}] x={} y={} w={} h={} tile={:03X} pal={} pri={} \

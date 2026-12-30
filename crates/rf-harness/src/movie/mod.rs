@@ -158,7 +158,8 @@ pub fn open_member(archive: &[u8], name: &str) -> Result<Vec<u8>, MovieError> {
         let entry = zip
             .by_index(i)
             .map_err(|e| MovieError::Archive(e.to_string()))?;
-        let leaf = entry.name().rsplit('/').next().unwrap_or("");
+        let path = String::from_utf8_lossy(entry.name_raw());
+        let leaf = path.rsplit('/').next().unwrap_or("");
         if !entry.is_file() || !leaf.eq_ignore_ascii_case(name) {
             continue;
         }
@@ -244,7 +245,7 @@ mod tests {
         let mut cursor = std::io::Cursor::new(Vec::new());
         {
             let mut w = zip::ZipWriter::new(&mut cursor);
-            let opts: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+            let opts: zip::write::FileOptions<'_, '_, ()> = zip::write::FileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
             for (name, contents) in entries {
                 w.start_file(*name, opts).expect("start");

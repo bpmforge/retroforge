@@ -132,7 +132,6 @@ fn adsr_moves_through_its_stages() {
     // Release is R=31 (every sample), E -= 8: 0x7FF needs at most 256.
     run_envelope(&mut e, 1000);
     assert_eq!(e.level, 0, "release reaches silence");
-    assert!(e.is_silent());
 }
 
 /// Attack with `aaaa == %1111` is the documented special case: rate 31
@@ -217,7 +216,6 @@ fn an_unconfigured_envelope_is_silent() {
     let mut e = Envelope::default();
     run_envelope(&mut e, 1);
     assert_eq!(e.level, 0);
-    assert!(e.is_silent());
 }
 
 /// Direct Gain (`$x7` bit 7 clear) sets the level outright: `E = g * 16`,
@@ -232,7 +230,6 @@ fn gain_mode_sets_the_level_directly() {
     };
     run_envelope(&mut e, 1);
     assert_eq!(e.level, 0x400);
-    assert!(!e.is_silent());
 }
 
 /// The four GAIN modes each move the level their documented way.
@@ -710,6 +707,110 @@ fn writing_endx_clears_it_regardless_of_value() {
     assert_eq!(dsp.read_register(0x7C), 0);
 }
 
+/// Two samples: number 0 is a plain block at `$0400` and one with `flags` at
+/// `$0409`, looping to `$0400`; number 1 is a single looping block at `$0500`
+/// with louder data. Voice 0 plays number 0 at one block sample per output
+/// sample, full level.
+fn two_samples(flags: u8) -> (Dsp, Vec<u8>) {
+    let mut aram = vec![0u8; 0x1_0000];
+    aram[0x0200..0x0208].copy_from_slice(&[0x00, 0x04, 0x00, 0x04, 0x00, 0x05, 0x00, 0x05]);
+    aram[0x0400] = 0xA0;
+    aram[0x0401..0x0409].fill(0x11);
+    aram[0x0409] = 0xA0 | flags;
+    aram[0x040A..0x0412].fill(0x11);
+    aram[0x0500] = 0xA3;
+    aram[0x0501..0x0509].fill(0x44);
+    let mut dsp = Dsp::new();
+    for (register, value) in [
+        (0x6C, 0x20), // no reset, no mute, no echo writes
+        (0x5D, 0x02), // directory at $0200
+        (0x00, 0x7F),
+        (0x01, 0x7F),
+        (0x03, 0x10), // pitch $1000
+        (0x07, 0x7F), // gain: full level
+        (0x0C, 0x7F),
+        (0x1C, 0x7F),
+        (0x4C, 0x01),
+    ] {
+        dsp.write_register(register, value, &aram);
+    }
+    (dsp, aram)
+}
+
+/// Samples until voice 0's end flag shows, at most 100.
+fn until_end_flag(dsp: &mut Dsp, aram: &mut [u8]) -> Option<u32> {
+    (1..=100).find(|_| {
+        dsp.mix(aram);
+        dsp.read_register(0x7C) & 1 != 0
+    })
+}
+
+/// fullsnes "7Ch - ENDX": set at the START of the block with the end flag,
+/// once. A program that clears it must not see it again before the next loop,
+/// 32 samples on (W43-04: Clay Fighter 2 sent its next data at once and
+/// stopped).
+#[test]
+fn the_end_flag_comes_once_for_every_loop() {
+    let (mut dsp, mut aram) = two_samples(0x03);
+    let first = until_end_flag(&mut dsp, &mut aram).expect("the sample ends");
+    assert!(
+        (17..=20).contains(&first),
+        "at the start of block 2: {first}"
+    );
+    for _ in 0..3 {
+        dsp.write_register(0x7C, 0, &aram);
+        assert_eq!(until_end_flag(&mut dsp, &mut aram), Some(32));
+    }
+}
+
+/// A block with the end flag and no loop flag ends the note, sets ENDX like
+/// any other, and "BRR processing [...] continues" from the loop address.
+#[test]
+fn a_sample_without_a_loop_sets_the_end_flag_too() {
+    let (mut dsp, mut aram) = two_samples(0x01);
+    assert!(until_end_flag(&mut dsp, &mut aram).is_some());
+    assert!(!dsp.voices[0].keyed_on);
+    assert_eq!(dsp.voices[0].envelope.level, 0);
+    dsp.write_register(0x7C, 0, &aram);
+    assert_eq!(until_end_flag(&mut dsp, &mut aram), Some(32));
+    dsp.mix(&mut aram);
+    assert_eq!(dsp.mix(&mut aram), (0, 0), "but the note stays silent");
+}
+
+/// fullsnes "SNES APU DSP BRR Samples": "Changing DIR or VxSRCN has no
+/// immediate effect (until/unless voices are newly Looped or Keyed-ON)".
+#[test]
+fn a_new_sample_number_counts_from_the_next_loop() {
+    let (mut dsp, mut aram) = two_samples(0x03);
+    until_end_flag(&mut dsp, &mut aram).expect("the sample ends");
+    let before = dsp.mix(&mut aram).0;
+    assert!(before > 0);
+    dsp.write_register(0x04, 1, &aram);
+    for _ in 0..10 {
+        assert_eq!(dsp.mix(&mut aram).0, before, "the old sample goes on");
+    }
+    let after = (0..20).map(|_| dsp.mix(&mut aram).0).last();
+    assert!(after.is_some_and(|v| v > 3 * before), "{before} {after:?}");
+}
+
+/// fullsnes "3Dh - NON": the pitch has no effect on noise, but "the hardware
+/// keeps decoding BRR sample blocks", and one that ends the note ends the
+/// noise.
+#[test]
+fn noise_ignores_the_pitch_and_ends_with_the_sample() {
+    let heard = |pitch: u8, flags: u8| {
+        let (mut dsp, mut aram) = two_samples(flags);
+        dsp.write_register(0x6C, 0x3F, &aram); // noise at the full rate
+        dsp.write_register(0x3D, 0x01, &aram);
+        dsp.write_register(0x03, pitch, &aram);
+        (0..60).map(|_| dsp.mix(&mut aram).0).collect::<Vec<_>>()
+    };
+    assert_eq!(heard(0x10, 0x03), heard(0x00, 0x03));
+    let ended = heard(0x10, 0x01);
+    assert!(ended[..16].iter().any(|&v| v != 0));
+    assert!(ended[24..].iter().all(|&v| v == 0));
+}
+
 /// `$6C` FLG bit 5 disables echo WRITES while reads continue — how a game
 /// freezes an echo tail without clearing it.
 #[test]
@@ -1106,6 +1207,9 @@ mod interpolation {
     /// `77997799`, range 12, filter 0), looping on itself at ARAM `$10`.
     fn aram() -> Vec<u8> {
         let mut a = vec![0u8; 0x1_0000];
+        // The directory's first entry: start and loop address.
+        a[0x1000] = 0x10;
+        a[0x1002] = 0x10;
         a[0x10] = (12 << 4) | 0x03;
         for (i, b) in a[0x11..0x19].iter_mut().enumerate() {
             *b = if i % 2 == 0 { 0x77 } else { 0x99 };
@@ -1126,8 +1230,8 @@ mod interpolation {
         d.write_register(0x0F, 0x7F, a); // FIR tap 0
         d.write_register(0x7D, 0x01, a); // EDL
         d.write_register(0x6D, 0x02, a); // ESA: page $200
+        d.write_register(0x5D, 0x10, a); // DIR: page $1000
         d.voices[1].start = 0x10;
-        d.voices[1].loop_addr = 0x10;
         d.voices[1].vol_left = vol_l;
         d.voices[1].vol_right = vol_r;
         d.voices[1].envelope.gain = 0x7F;
@@ -1294,6 +1398,8 @@ mod interpolation {
             core.set_interpolation(mode);
             {
                 let apu = &mut core.system_mut().bus.apu;
+                apu.aram[0] = 0x10;
+                apu.aram[2] = 0x10;
                 apu.aram[0x10] = (12 << 4) | 0x03;
                 for (i, b) in apu.aram[0x11..0x19].iter_mut().enumerate() {
                     *b = if i % 2 == 0 { 0x77 } else { 0x99 };
@@ -1302,7 +1408,6 @@ mod interpolation {
                 let d = &mut apu.dsp;
                 d.write_register(0x6C, 0x20, &aram);
                 d.voices[1].start = 0x10;
-                d.voices[1].loop_addr = 0x10;
                 d.voices[1].vol_left = 127;
                 d.voices[1].vol_right = 0;
                 d.voices[1].envelope.gain = 0x7F;

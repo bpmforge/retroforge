@@ -255,9 +255,11 @@ pub struct RewindStatus {
     pub bytes: usize,
 }
 
-/// Ticket W30-02: the native frame with the HD Mode 7 layer composited over
-/// its nearest-neighbour upscale (`rf_renderer::hd_layer::composite_hd_layer`).
-pub struct HdMode7Frame {
+/// A frame shown at a whole multiple of the console's size: the HD Mode 7
+/// layer composited over the native picture's nearest-neighbour upscale
+/// (ticket W30-02, `rf_renderer::hd_layer::composite_hd_layer`), or a frame
+/// with hi-res lines (ticket W43-02).
+pub struct ScaledFrame {
     /// Straight RGBA8, `width * scale` by `height * scale`, alpha 255.
     pub rgba: Vec<u8>,
     /// Native frame width and height (rows are all of the sink's, not just
@@ -315,7 +317,11 @@ pub struct FrameMsg {
     /// feature is off, the game is a NES one, or no visible line was in
     /// Mode 7. Built on the core thread (only it may read the PPU) and
     /// boxed to keep this message small.
-    pub hd_mode7: Option<Box<HdMode7Frame>>,
+    pub hd_mode7: Option<Box<ScaledFrame>>,
+    /// Ticket W43-02: this frame at twice its size when the console drew any
+    /// of it in hi-res, so the picture keeps every half-dot. `rgba` is the
+    /// same frame folded to 256 dots.
+    pub hires: Option<Box<ScaledFrame>>,
     /// Ticket W30-02: the game has drawn a Mode 7 line at some point this
     /// session ([`EmuStepper::mode7_shown`]; sticky). Unlike `mode7`, it
     /// needs no event subscription, so it can unlock the Mode 7 rows.
@@ -540,6 +546,7 @@ pub fn snes_layer_scrolls(
     // W33-01: a layer on the SUB screen is stitched too (Super Mario World's
     // far hills are BG2 on the sub screen and never on the main one).
     let sub = stepper.sub_screen_bg_mask().unwrap_or(0);
+    let mosaic = stepper.mosaic_bg_mask().unwrap_or(0);
     Some(std::array::from_fn(|i| {
         let v = views[i];
         (v.enabled || sub & (1 << i) != 0).then(|| rf_enhance::canvas::LayerScroll {
@@ -547,6 +554,7 @@ pub fn snes_layer_scrolls(
             vofs: v.vofs % v.tilemap_height.max(1),
             tilemap_width: v.tilemap_width,
             tilemap_height: v.tilemap_height,
+            mosaic: mosaic & (1 << i) != 0,
         })
     }))
 }
@@ -1527,11 +1535,11 @@ pub(crate) fn hd_mode7_frame(
     stepper: &EmuStepper,
     sink: &rf_renderer::FrameBuffer,
     display: &[u8],
-) -> Option<Box<HdMode7Frame>> {
+) -> Option<Box<ScaledFrame>> {
     let layer = stepper.render_hd_mode7(sink.width())?;
     let scale = layer.width / sink.width();
     let mask = sink.mode7_mask()?;
-    Some(Box::new(HdMode7Frame {
+    Some(Box::new(ScaledFrame {
         rgba: rf_renderer::hd_layer::composite_hd_layer(
             display,
             sink.width(),
@@ -1543,6 +1551,20 @@ pub(crate) fn hd_mode7_frame(
         width: sink.width(),
         height: sink.height(),
         scale,
+    }))
+}
+
+/// Ticket W43-02: `display` (the frame as it will be shown) with its hi-res
+/// lines at full width, or `None` when it has none.
+pub(crate) fn hires_frame(
+    sink: &rf_renderer::FrameBuffer,
+    display: &[u8],
+) -> Option<Box<ScaledFrame>> {
+    Some(Box::new(ScaledFrame {
+        rgba: sink.hires_picture(display)?,
+        width: sink.width(),
+        height: sink.height(),
+        scale: 2,
     }))
 }
 
@@ -1599,6 +1621,20 @@ impl rf_core_api::CoreSink for FanoutSink<'_> {
         self.bundle.video_scanline(y, pixels);
     }
 
+    /// Ticket W43-02: a hi-res line; each keeps it at its own width.
+    fn video_scanline_hires(
+        &mut self,
+        y: u16,
+        pixels: &[rf_core_api::PpuPixel],
+        field: Option<u8>,
+    ) {
+        self.frame.video_scanline_hires(y, pixels, field);
+        if let Some(layers) = self.layers.as_mut() {
+            layers.video_scanline_hires(y, pixels, field);
+        }
+        self.bundle.video_scanline_hires(y, pixels, field);
+    }
+
     /// A widened line: the picture (and layer split) get all of it, the
     /// accuracy-exact bundle only the console's own middle 256 dots.
     fn video_scanline_widened(&mut self, y: u16, pixels: &[rf_core_api::PpuPixel], pad: usize) {
@@ -1642,6 +1678,22 @@ impl rf_core_api::CoreSink for FanoutSink<'_> {
         self.frame.palette_scanline(y, palette, brightness);
         if let Some(layers) = self.layers.as_mut() {
             layers.palette_scanline(y, palette, brightness);
+        }
+    }
+
+    /// Ticket W43-04: with the palette it belongs to.
+    fn direct_color_scanline(&mut self, y: u16, colors: &[Option<u16>]) {
+        self.frame.direct_color_scanline(y, colors);
+        if let Some(layers) = self.layers.as_mut() {
+            layers.direct_color_scanline(y, colors);
+        }
+    }
+
+    /// Ticket W43-05: likewise.
+    fn color_changes(&mut self, y: u16, changes: &[rf_core_api::LineColorChange]) {
+        self.frame.color_changes(y, changes);
+        if let Some(layers) = self.layers.as_mut() {
+            layers.color_changes(y, changes);
         }
     }
 
@@ -3047,6 +3099,7 @@ fn core_thread_main(
             // (the frame as it will be shown), on this thread because only
             // it may read the PPU.
             let hd_mode7_frame = hd_mode7_frame(&stepper, &sink, &display);
+            let hires_frame = hires_frame(&sink, &display);
             // Ticket W11-14: read the layer map BEFORE the bundle is
             // handed off — it is moved by `publish`, and the mask is a
             // cheap projection of it rather than a second copy of the
@@ -3183,6 +3236,7 @@ fn core_thread_main(
                     })
                 }),
                 hd_mode7: hd_mode7_frame,
+                hires: hires_frame,
                 mode7_shown: stepper.mode7_shown(),
                 // Only the core thread raises `pending_frames`, so when
                 // this reads below the cap the publish below sends.
@@ -3324,6 +3378,7 @@ fn core_thread_main(
                     msg.rgba = spec.rgba;
                     msg.line_palettes = spec.line_palettes;
                     msg.hd_mode7 = spec.hd_mode7;
+                    msg.hires = spec.hires;
                     spec_shown = Some((run_ahead, spec.margin));
                 }
             }
@@ -3643,6 +3698,7 @@ mod tests {
             audio_fill: None,
             hd: None,
             hd_mode7: None,
+            hires: None,
             mode7_shown: false,
             gsu_poly_jobs: Vec::new(),
             rgba: Vec::new(),

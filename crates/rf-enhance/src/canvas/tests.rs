@@ -80,6 +80,7 @@ fn scroll(hofs: u16) -> Option<LayerScroll> {
         vofs: 0,
         tilemap_width: 512,
         tilemap_height: 256,
+        mosaic: false,
     })
 }
 
@@ -899,6 +900,40 @@ fn without_line_registers_the_per_frame_scroll_is_used_as_before() {
     assert_eq!(acc.frames().unwrap().origin_at(1, 3).unwrap().0, 0);
 }
 
+/// A layer drawn in mosaic blocks (`$2106`) keeps its place and leaves its
+/// canvas alone, by the line's own register or, without one, by the
+/// per-frame read. The other layer is stitched as ever (W43-05).
+#[test]
+fn a_mosaic_row_is_placed_but_never_remembered() {
+    let coarse = LineRegisters {
+        mosaic: 0x01,
+        ..LineRegisters::default()
+    };
+    let known = |acc: &CanvasModel, n: usize, y: i64| {
+        let set = acc.current_canvases();
+        let c = set.canvases[n].as_ref();
+        c.is_some_and(|c| (0..i64::from(W)).any(|x| c.get(x, y).is_some()))
+    };
+    // Rows 1 and 3 of BG1 are mosaic; the per-frame read says none is.
+    let mut b = line_bundle([[0, 0]; H as usize]);
+    b.lines[1] = Some(coarse);
+    b.lines[3] = Some(coarse);
+    let mut acc = CanvasModel::new();
+    acc.feed(&b, SceneId(1), Some(&scrolls(0, 0)));
+    let rows: Vec<_> = (0..4).map(|y| known(&acc, 0, y)).collect();
+    assert_eq!(rows, [true, false, true, false], "BG1");
+    assert!((0..4).all(|y| known(&acc, 1, y)), "BG2");
+    assert!(acc.frames().unwrap().origin_at(0, 1).is_some());
+    // No line registers: the per-frame read decides for the whole layer.
+    b.lines.clear();
+    let mut read = scrolls(0, 0);
+    read[0].as_mut().unwrap().mosaic = true;
+    let mut acc = CanvasModel::new();
+    acc.feed(&b, SceneId(1), Some(&read));
+    assert!((0..4).all(|y| !known(&acc, 0, y) && known(&acc, 1, y)));
+    assert!(acc.frames().unwrap().origins[0].is_some());
+}
+
 fn sub_px(layer: PixelLayer, index: u8) -> rf_core_api::SubPixel {
     rf_core_api::SubPixel {
         palette_index: index,
@@ -906,6 +941,7 @@ fn sub_px(layer: PixelLayer, index: u8) -> rf_core_api::SubPixel {
         op: rf_core_api::ColorMathOp::AddHalf,
         fixed: false,
         main_black: false,
+        direct: None,
     }
 }
 
@@ -1119,6 +1155,7 @@ fn sub_bundle(rows: u16, covered: impl Fn(u16) -> bool) -> rf_core_api::FrameBun
             op: ColorMathOp::AddHalf,
             fixed: !covered(y),
             main_black: false,
+            direct: None,
         };
         b.sub_scanline(y, &[dot; 8], 0);
         b.line_registers(y, &regs());
@@ -1379,6 +1416,7 @@ mod nes_layer0 {
                     vofs: 0,
                     tilemap_width: 512,
                     tilemap_height: 256,
+                    mosaic: false,
                 }),
                 None,
                 None,

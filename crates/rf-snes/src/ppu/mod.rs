@@ -124,9 +124,21 @@ pub struct LineState {
     pub mode7: mode7::Mode7,
     pub bg_mode: u8,
     pub bg3_priority: bool,
-    /// Per-layer scroll, the other thing HDMA is routinely used for.
-    pub hofs: [u16; 4],
-    pub vofs: [u16; 4],
+    /// Every background register: scroll, tile map and character bases,
+    /// map size and tile size (`$2105` bits 4-7, `$2107`-`$2114`).
+    ///
+    /// The bases joined the scroll in ticket W43-01. They are ordinary
+    /// `$21xx` ports, which HDMA may write before each line (fullsnes
+    /// "H-DMA": "transfers are automatically invoked on H-Blank"), and
+    /// games change them there to draw a text box or a status bar from a
+    /// different map. Read live, the last value of the frame was used for
+    /// every line, so those panels showed another panel's tiles.
+    pub bgs: [BgLayer; 4],
+    /// `$2101` OBSEL, for the same reason (ticket W43-01): sprite size,
+    /// name base and name select.
+    pub obj_size: u8,
+    pub obj_name_base: u16,
+    pub obj_name_select: u16,
     /// Windows, colour math and mosaic (ticket W7-05's criterion 4).
     ///
     /// **Added because three test ROMs proved they were missing.** W7-07
@@ -162,6 +174,12 @@ pub struct LineState {
     /// final 0 blanked every line of the picture.
     pub tm: u8,
     pub ts: u8,
+    /// `$2133` and `$2130` bit 0, both of which a game may change below a
+    /// split.
+    pub setini: SetIni,
+    pub direct_color: bool,
+    /// [`Ppu::field`] while this line was scanned.
+    pub field: bool,
 }
 
 /// Every register a mid-line write can touch, snapshotted (ticket W7-15).
@@ -198,7 +216,13 @@ struct PpuRegs {
     obj_enabled: bool,
     ts: u8,
     setini: SetIni,
+    direct_color: bool,
+    field: bool,
     bgs: [BgLayer; 4],
+    /// What the scroll registers keep of the write before: a replayed one
+    /// must find what the first found.
+    bgofs_latch: u8,
+    bghofs_latch: u8,
 }
 
 impl PpuRegs {
@@ -218,7 +242,11 @@ impl PpuRegs {
             obj_enabled: p.obj_enabled,
             ts: p.ts,
             setini: p.setini,
+            direct_color: p.direct_color,
+            field: p.field,
             bgs: p.bgs,
+            bgofs_latch: p.bgofs_latch,
+            bghofs_latch: p.bghofs_latch,
         }
     }
 
@@ -237,7 +265,11 @@ impl PpuRegs {
         p.obj_enabled = self.obj_enabled;
         p.ts = self.ts;
         p.setini = self.setini;
+        p.direct_color = self.direct_color;
+        p.field = self.field;
         p.bgs = self.bgs;
+        p.bgofs_latch = self.bgofs_latch;
+        p.bghofs_latch = self.bghofs_latch;
     }
 }
 
@@ -264,10 +296,7 @@ impl PpuRegs {
 #[derive(Debug, Clone, Copy)]
 struct LineScratch {
     regs: PpuRegs,
-    direct_color: bool,
     overscan_changed: bool,
-    bgofs_latch: u8,
-    bghofs_latch: u8,
     range_over: bool,
     time_over: bool,
 }
@@ -276,10 +305,7 @@ impl LineScratch {
     fn capture(p: &Ppu) -> Self {
         Self {
             regs: PpuRegs::capture(p),
-            direct_color: p.direct_color,
             overscan_changed: p.overscan_changed,
-            bgofs_latch: p.bgofs_latch,
-            bghofs_latch: p.bghofs_latch,
             range_over: p.range_over,
             time_over: p.time_over,
         }
@@ -290,10 +316,7 @@ impl LineScratch {
     /// vblank) and which the main screen therefore keeps.
     fn restore_keeping_limits(&self, p: &mut Ppu) {
         self.regs.apply(p);
-        p.direct_color = self.direct_color;
         p.overscan_changed = self.overscan_changed;
-        p.bgofs_latch = self.bgofs_latch;
-        p.bghofs_latch = self.bghofs_latch;
     }
 
     /// Put back everything, limit flags included. The sub screen is
@@ -385,6 +408,24 @@ impl SetIni {
     }
 }
 
+/// VRAM, OAM and CGRAM at the end of a picture
+/// ([`Ppu::picture_memory`]).
+#[derive(Debug, Clone)]
+pub struct PictureMemory {
+    pub vram: Vec<u8>,
+    pub oam: Vec<u8>,
+    pub cgram: [u16; CGRAM_ENTRIES],
+}
+
+/// What a sink needs to know about a hires line
+/// ([`rf_core_api::CoreSink::video_scanline_hires`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HiresLine {
+    /// The half of a 448-line background this frame shows, in modes 5 and 6
+    /// with interlace on.
+    pub field: Option<u8>,
+}
+
 /// One composed scanline: the accuracy-exact pixels, plus the
 /// overlay-only pixels for sprites the hardware limits dropped.
 #[derive(Debug, Clone)]
@@ -393,6 +434,9 @@ pub struct Scanline {
     /// Sprites the 32-per-line or 34-sliver limit suppressed. Same length
     /// as `pixels`; `opaque` is false where nothing was dropped.
     pub overlay: Vec<OverlayPixel>,
+    /// Direct color mode: per dot, the BGR555 colour of a BG1 pixel, `None`
+    /// for every other layer. `None` as a whole on an ordinary line.
+    pub direct: Option<Vec<Option<u16>>>,
 }
 
 /// One background layer's registers.
@@ -435,6 +479,10 @@ pub struct Ppu {
     /// [`Ppu::render_scanline_masked`] and reset to [`WidenMask::ALL`]
     /// by every accuracy render, so it cannot leak between frames.
     pub widen_mask: WidenMask,
+    /// Report sprites the per-line limits dropped through
+    /// [`Scanline::overlay`] (an opt-in enhancement, off by default). Not
+    /// machine state.
+    pub sprite_overlay: bool,
     /// Ticket W32-03: render under the bsnes-hd widescreen convention (see
     /// `Ppu::set_wide_convention`). Presentation only and off by default;
     /// not part of the saved machine.
@@ -463,8 +511,14 @@ pub struct Ppu {
     /// `$212C` bit 4.
     pub obj_enabled: bool,
 
-    /// `$2102`/`$2103` — OAM address, and the priority-rotation bit that
-    /// decides which sprite is evaluated first.
+    /// `$2102`/`$2103` — the 9-bit OAM word address as written, and the
+    /// priority-rotation bit that decides which sprite is evaluated first.
+    ///
+    /// fullsnes "2102h/2103h": this is a RELOAD value. It is copied to
+    /// [`Self::oam_addr`] when either port is written and again at the
+    /// start of vblank.
+    pub oam_reload: u16,
+    /// The 10-bit BYTE address the OAM data ports use and step.
     pub oam_addr: u16,
     pub oam_priority_rotation: bool,
 
@@ -481,6 +535,10 @@ pub struct Ppu {
 
     /// `$2133` SETINI (ticket W7-06).
     pub setini: SetIni,
+    /// The interlace field being scanned, `false` for the first (`$213F` bit
+    /// 7). Set from the frame counter as each line starts, so it is not
+    /// saved.
+    pub field: bool,
     /// Set when `$2133` is written so the bus can push overscan into
     /// `Timing`, which owns the vblank boundary but not the register.
     pub overscan_changed: bool,
@@ -516,7 +574,7 @@ pub struct Ppu {
     /// Indexed by HARDWARE line, like [`Ppu::line_state`]. Only
     /// [`crate::timing::Timing::mid_line_position`] decides what gets in
     /// here, and that decision is the whole ticket — see its doc.
-    line_writes: Vec<Vec<(u16, u16, u8)>>,
+    line_writes: Vec<Vec<(i16, u16, u8)>>,
     /// Registers as they stood just BEFORE a line's first mid-line write.
     ///
     /// `None` for every line that never receives one, which is almost all
@@ -532,8 +590,7 @@ pub struct Ppu {
     /// ticket, were wiped by [`Ppu::clear_line_state`] at the very
     /// instant the frame boundary crossed — which is BEFORE a
     /// `Step::Frame`/`render_frame` caller ever regains control to
-    /// compose the frame that just ended (`emit_frame` runs on the SAME
-    /// call that already stepped past `frame_started`). So a batch
+    /// compose the frame that just ended. So a batch
     /// composer reading `line_state` etc. directly always saw an empty
     /// buffer, and every mid-frame register write (raster IRQ chains,
     /// `$2100` fades, HDMA-adjacent writes) silently fell back to
@@ -561,7 +618,7 @@ pub struct Ppu {
     /// own latch composed — which only the live buffer holds in that
     /// scenario.
     completed_line_state: Vec<Option<LineState>>,
-    completed_line_writes: Vec<Vec<(u16, u16, u8)>>,
+    completed_line_writes: Vec<Vec<(i16, u16, u8)>>,
     completed_line_regs: Vec<Option<PpuRegs>>,
 
     /// CGRAM as it stood when each line was latched, live and completed
@@ -573,6 +630,10 @@ pub struct Ppu {
     line_cgram: std::sync::Arc<Vec<Option<[u16; CGRAM_ENTRIES]>>>,
     completed_line_cgram: std::sync::Arc<Vec<Option<[u16; CGRAM_ENTRIES]>>>,
 
+    /// The memories the last finished picture was drawn from; see
+    /// [`Self::picture_memory`]. Not saved.
+    picture: Option<std::sync::Arc<PictureMemory>>,
+
     /// `$213E` bit 6: more than 32 sprites on a line.
     pub range_over: bool,
     /// `$213E` bit 7: more than 34 tile slivers on a line.
@@ -581,8 +642,22 @@ pub struct Ppu {
     bgofs_latch: u8,
     bghofs_latch: u8,
     cgram_addr: u8,
-    cgram_latch: Option<u8>,
-    oam_latch: Option<u8>,
+    /// Whether the next `$2122`/`$213B` access is the second (high) byte.
+    cgram_second: bool,
+    /// The low byte `$2122` holds until its high byte arrives.
+    cgram_low: u8,
+    /// The even byte `$2104` holds until its odd byte arrives.
+    oam_low: u8,
+
+    /// PPU1 open bus: the value most recently read from `$2134`-`$2136`,
+    /// `$2138`-`$213A` or `$213E` (fullsnes "PPU1 Open Bus"). It fills
+    /// the unused bit of `$213E` and is what the write-only ports
+    /// `$21x4`-`$21x6` and `$21x8`-`$21xA` (x = 0, 1, 2) read back.
+    pub open_bus1: u8,
+    /// PPU2 open bus: the value most recently read from `$213B`-`$213D`
+    /// or `$213F` (fullsnes "PPU2 Open Bus"). It fills the unused bits of
+    /// the second `$213B`-`$213D` reads and of `$213F`.
+    pub open_bus2: u8,
 }
 
 impl Default for Ppu {
@@ -596,6 +671,7 @@ impl Ppu {
     pub fn new() -> Self {
         Self {
             widen_mask: WidenMask::ALL,
+            sprite_overlay: false,
             wide_convention: false,
             convention_pad: None,
             vram: vec![0; 64 * 1024],
@@ -608,6 +684,7 @@ impl Ppu {
             obj_name_base: 0,
             obj_name_select: 0,
             obj_enabled: false,
+            oam_reload: 0,
             oam_addr: 0,
             oam_priority_rotation: false,
             forced_blank: true,
@@ -615,6 +692,7 @@ impl Ppu {
             mode7: mode7::Mode7::default(),
             ts: 0,
             setini: SetIni::default(),
+            field: false,
             overscan_changed: false,
             windows: window::Windows::default(),
             color_math: window::ColorMath::default(),
@@ -628,13 +706,17 @@ impl Ppu {
             line_cgram: std::sync::Arc::new(vec![None; VISIBLE_LINES_OVERSCAN as usize]),
             completed_line_cgram: std::sync::Arc::new(vec![None; VISIBLE_LINES_OVERSCAN as usize]),
             direct_color: false,
+            picture: None,
             range_over: false,
             time_over: false,
             bgofs_latch: 0,
             bghofs_latch: 0,
             cgram_addr: 0,
-            cgram_latch: None,
-            oam_latch: None,
+            cgram_second: false,
+            cgram_low: 0,
+            oam_low: 0,
+            open_bus1: 0,
+            open_bus2: 0,
         }
     }
 
@@ -655,9 +737,13 @@ impl Ppu {
                 self.obj_name_select = u16::from((value >> 3) & 0x03);
                 self.obj_name_base = u16::from(value & 0x07);
             }
-            0x2102 => self.oam_addr = (self.oam_addr & 0x0100) | u16::from(value),
+            0x2102 => {
+                self.oam_reload = (self.oam_reload & 0x0100) | u16::from(value);
+                self.reload_oam_address();
+            }
             0x2103 => {
-                self.oam_addr = (self.oam_addr & 0x00FF) | (u16::from(value & 1) << 8);
+                self.oam_reload = (self.oam_reload & 0x00FF) | (u16::from(value & 1) << 8);
+                self.reload_oam_address();
                 self.oam_priority_rotation = value & 0x80 != 0;
             }
             0x2104 => self.write_oam(value),
@@ -681,7 +767,7 @@ impl Ppu {
             0x210D..=0x2114 => self.write_scroll(offset, value),
             0x2121 => {
                 self.cgram_addr = value;
-                self.cgram_latch = None;
+                self.cgram_second = false;
             }
             0x2122 => self.write_cgram(value),
             0x211A..=0x2120 => self.mode7.write_register(offset, value),
@@ -764,13 +850,69 @@ impl Ppu {
     }
 
     fn write_cgram(&mut self, value: u8) {
-        match self.cgram_latch.take() {
-            None => self.cgram_latch = Some(value),
-            Some(low) => {
-                self.cgram[usize::from(self.cgram_addr)] = u16::from(low) | (u16::from(value) << 8);
-                self.cgram_addr = self.cgram_addr.wrapping_add(1);
-            }
+        if self.cgram_second {
+            self.cgram[usize::from(self.cgram_addr)] =
+                u16::from(self.cgram_low) | (u16::from(value) << 8);
+        } else {
+            self.cgram_low = value;
         }
+        self.step_cgram();
+    }
+
+    /// `$213B` RDCGRAM: low byte, then the high seven bits. The top bit
+    /// of the second read is PPU2 open bus.
+    ///
+    /// It shares its first/second flip-flop with `$2122`: fullsnes says a
+    /// `$2121` write "resets the 1st/2nd access flipflop (for
+    /// 2122h/213Bh)".
+    pub(crate) fn read_cgram(&mut self) -> u8 {
+        let word = self.cgram[usize::from(self.cgram_addr)];
+        let value = if self.cgram_second {
+            ((word >> 8) as u8 & 0x7F) | (self.open_bus2 & 0x80)
+        } else {
+            word as u8
+        };
+        self.step_cgram();
+        value
+    }
+
+    fn step_cgram(&mut self) {
+        if self.cgram_second {
+            self.cgram_addr = self.cgram_addr.wrapping_add(1);
+        }
+        self.cgram_second = !self.cgram_second;
+    }
+
+    /// Point the OAM data ports back at the address last written to
+    /// `$2102`/`$2103`.
+    ///
+    /// fullsnes "2102h/2103h": rendering uses the address register for its
+    /// own purposes, so the PPU "reinitializes the Address from the Reload
+    /// value" at the start of vblank, but only when not in forced blank.
+    /// Games set the address once and count on this every frame; without
+    /// it each frame's sprite list lands after the last one's.
+    pub(crate) fn reload_oam_address(&mut self) {
+        self.oam_addr = self.oam_reload << 1;
+    }
+
+    /// Where the OAM byte at the current address lives. fullsnes: OAM is
+    /// `$220` bytes, "addresses 220h..3FFh are mirrors of 200h..21Fh".
+    fn oam_index(&self) -> usize {
+        match usize::from(self.oam_addr) {
+            at @ 0..=0x1FF => at,
+            at => 0x200 | (at & 0x1F),
+        }
+    }
+
+    fn step_oam(&mut self) {
+        self.oam_addr = self.oam_addr.wrapping_add(1) & 0x03FF;
+    }
+
+    /// `$2138` RDOAM: the byte at the current address, low or high table.
+    pub(crate) fn read_oam(&mut self) -> u8 {
+        let value = self.oam[self.oam_index()];
+        self.step_oam();
+        value
     }
 
     /// `$2104` OAM write.
@@ -780,26 +922,18 @@ impl Ppu {
     /// every byte. Getting this wrong leaves every other sprite's Y
     /// coordinate stale.
     fn write_oam(&mut self, value: u8) {
-        let addr = usize::from(self.oam_addr) * 2 % OAM_LEN;
-        if self.oam_addr >= 0x0100 {
-            // High table: one byte per address, committed immediately.
-            let at = 0x0200 + usize::from(self.oam_addr & 0x1F);
-            if at < OAM_LEN {
-                self.oam[at] = value;
-            }
-            self.oam_addr = self.oam_addr.wrapping_add(1) & 0x01FF;
-            return;
+        let at = self.oam_index();
+        let odd = at & 1 == 1;
+        if !odd {
+            self.oam_low = value;
         }
-        match self.oam_latch.take() {
-            None => self.oam_latch = Some(value),
-            Some(low) => {
-                if addr + 1 < OAM_LEN {
-                    self.oam[addr] = low;
-                    self.oam[addr + 1] = value;
-                }
-                self.oam_addr = self.oam_addr.wrapping_add(1) & 0x01FF;
-            }
+        if at >= 0x200 {
+            self.oam[at] = value;
+        } else if odd {
+            self.oam[at - 1] = self.oam_low;
+            self.oam[at] = value;
         }
+        self.step_oam();
     }
 
     /// Latch the current registers as line `y`'s state.
@@ -812,18 +946,10 @@ impl Ppu {
                 mode7: self.mode7,
                 bg_mode: self.bg_mode,
                 bg3_priority: self.bg3_priority,
-                hofs: [
-                    self.bgs[0].hofs,
-                    self.bgs[1].hofs,
-                    self.bgs[2].hofs,
-                    self.bgs[3].hofs,
-                ],
-                vofs: [
-                    self.bgs[0].vofs,
-                    self.bgs[1].vofs,
-                    self.bgs[2].vofs,
-                    self.bgs[3].vofs,
-                ],
+                bgs: self.bgs,
+                obj_size: self.obj_size,
+                obj_name_base: self.obj_name_base,
+                obj_name_select: self.obj_name_select,
                 windows: self.windows,
                 color_math: self.color_math,
                 mosaic: self.mosaic,
@@ -831,6 +957,9 @@ impl Ppu {
                 brightness: self.brightness,
                 tm,
                 ts: self.ts,
+                setini: self.setini,
+                direct_color: self.direct_color,
+                field: self.field,
             });
         }
         let cgram = self.cgram;
@@ -846,13 +975,26 @@ impl Ppu {
     #[must_use]
     pub fn line_color_math_active(&self, y: u16) -> bool {
         let idx = usize::from(y + 1);
-        let state = if self.line_uses_completed(idx) {
-            self.completed_line_state[idx]
-        } else {
-            self.line_state.get(idx).copied().flatten()
-        };
+        let state = self.drawn_state(idx);
         let math = state.map_or(self.color_math, |s| s.color_math);
-        (math.enable != 0 && math.prevent_mode != 3) || math.clip_mode != 0
+        (math.enable != 0 && math.prevent_mode != 3)
+            || math.clip_mode != 0
+            || self.line_changes(idx, &[0x2130, 0x2131])
+    }
+
+    /// VRAM word address of sprite character `$000`, or of `$100` when
+    /// `second_page`: `$2101`'s base in steps of 8K words, and for the second
+    /// half another 4K words and the "gap between OBJ 0FFh and 100h"
+    /// (fullsnes "2101h"). The two add up: base `$2000` and gap `$1000` make
+    /// `$4000` (ticket W43-05).
+    #[must_use]
+    pub fn obj_char_base(&self, second_page: bool) -> u16 {
+        let base = self.obj_name_base << 13;
+        if second_page {
+            base.wrapping_add((self.obj_name_select + 1) << 12)
+        } else {
+            base
+        }
     }
 
     /// The register state visible row `y` was drawn with, for
@@ -864,25 +1006,21 @@ impl Ppu {
     #[must_use]
     pub fn line_registers(&self, y: u16) -> rf_core_api::LineRegisters {
         let idx = usize::from(y + 1);
-        let state = if self.line_uses_completed(idx) {
-            self.completed_line_state[idx]
-        } else {
-            self.line_state.get(idx).copied().flatten()
-        };
+        let state = self.drawn_state(idx);
         let (palette, brightness) = self.line_palette(y);
-        let (hofs, vofs, tm, ts, math) = state.map_or(
+        let (bgs, tm, ts, math, mosaic) = state.map_or(
             (
-                std::array::from_fn(|i| self.bgs[i].hofs),
-                std::array::from_fn(|i| self.bgs[i].vofs),
+                self.bgs,
                 self.tm_bits(),
                 self.ts,
                 self.color_math,
+                self.mosaic,
             ),
-            |s| (s.hofs, s.vofs, s.tm, s.ts, s.color_math),
+            |s| (s.bgs, s.tm, s.ts, s.color_math, s.mosaic),
         );
         rf_core_api::LineRegisters {
-            hofs,
-            vofs,
+            hofs: bgs.map(|bg| bg.hofs),
+            vofs: bgs.map(|bg| bg.vofs),
             tm,
             ts,
             math_enable: math.enable,
@@ -891,26 +1029,27 @@ impl Ppu {
             use_subscreen: math.use_subscreen,
             prevent_mode: math.prevent_mode,
             clip_mode: math.clip_mode,
+            mosaic: mosaic.coarse_mask(),
             fixed_color: math.fixed_bgr555(),
             backdrop_color: palette[0],
             brightness,
         }
     }
 
-    /// Whether visible row `y` composes as a true/pseudo-hires line (its
-    /// latched BG mode; SETINI's pseudo-hires bit as currently set). Ticket
-    /// W30-03 follow-up: a widescreen line and a hires line can both be 512
-    /// dots long, so the length alone cannot tell them apart.
+    /// How visible row `y` composes when it is a true/pseudo-hires line, by
+    /// its latched registers; `None` for an ordinary line. Ticket W30-03
+    /// follow-up: a widescreen line and a hires line can both be 512 dots
+    /// long, so the length alone cannot tell them apart.
     #[must_use]
-    pub fn line_hires(&self, y: u16) -> bool {
+    pub fn line_hires(&self, y: u16) -> Option<HiresLine> {
         let idx = usize::from(y + 1);
-        let state = if self.line_uses_completed(idx) {
-            self.completed_line_state[idx]
-        } else {
-            self.line_state.get(idx).copied().flatten()
-        };
-        let mode = state.map_or(self.bg_mode, |s| s.bg_mode);
-        self.setini.hires_requested(mode)
+        let state = self.drawn_state(idx);
+        let (mode, setini, field) = state.map_or((self.bg_mode, self.setini, self.field), |s| {
+            (s.bg_mode, s.setini, s.field)
+        });
+        setini.hires_requested(mode).then(|| HiresLine {
+            field: (setini.interlace && matches!(mode, 5 | 6)).then_some(u8::from(field)),
+        })
     }
 
     /// Line `y`'s palette and effective brightness (ticket W7-20), for
@@ -923,20 +1062,19 @@ impl Ppu {
     #[must_use]
     pub fn line_palette(&self, y: u16) -> ([u16; CGRAM_ENTRIES], u8) {
         let idx = usize::from(y + 1);
-        let (state, cgram) = if self.line_uses_completed(idx) {
-            (
-                self.completed_line_state[idx],
-                self.completed_line_cgram.get(idx).copied().flatten(),
-            )
+        let state = self.drawn_state(idx);
+        let cgram = if self.line_uses_completed(idx) {
+            &self.completed_line_cgram
         } else {
-            (
-                self.line_state.get(idx).copied().flatten(),
-                self.line_cgram.get(idx).copied().flatten(),
-            )
+            &self.line_cgram
         };
-        let (forced_blank, brightness) = state.map_or((self.forced_blank, self.brightness), |s| {
-            (s.forced_blank, s.brightness)
-        });
+        let cgram = cgram.get(idx).copied().flatten();
+        // Before the first write that came while the line was drawn, if one did.
+        let (forced_blank, brightness) = match (self.drawn_regs(idx), state) {
+            (Some(regs), _) => (regs.forced_blank, regs.brightness),
+            (None, Some(state)) => (state.forced_blank, state.brightness),
+            (None, None) => (self.forced_blank, self.brightness),
+        };
         (
             cgram.unwrap_or(self.cgram),
             if forced_blank { 0 } else { brightness },
@@ -977,7 +1115,7 @@ impl Ppu {
 
     fn clear_line_buffers(
         state: &mut [Option<LineState>],
-        writes: &mut [Vec<(u16, u16, u8)>],
+        writes: &mut [Vec<(i16, u16, u8)>],
         regs: &mut [Option<PpuRegs>],
     ) {
         for slot in state {
@@ -989,6 +1127,33 @@ impl Ppu {
         for r in regs {
             *r = None;
         }
+    }
+
+    /// Keep the memories as the picture that just ended was drawn from them
+    /// (ticket W43-04). Called as vblank starts, before the game's transfers
+    /// for the next picture.
+    pub fn keep_picture_memory(&mut self) {
+        let kept = self.picture.get_or_insert_with(|| {
+            std::sync::Arc::new(PictureMemory {
+                vram: Vec::new(),
+                oam: Vec::new(),
+                cgram: [0; CGRAM_ENTRIES],
+            })
+        });
+        let kept = std::sync::Arc::make_mut(kept);
+        kept.vram.clone_from(&self.vram);
+        kept.oam.clear();
+        kept.oam.extend_from_slice(&self.oam);
+        kept.cgram = self.cgram;
+    }
+
+    /// The memories the last finished picture was drawn from, `None` before
+    /// the first one. After a [`rf_core_api::Step::Frame`] the live ones
+    /// already belong to the next picture, so whatever is matched against
+    /// the picture (which sprite won a dot, where its tiles are) reads these.
+    #[must_use]
+    pub fn picture_memory(&self) -> Option<&PictureMemory> {
+        self.picture.as_deref()
     }
 
     /// Move the frame that just finished into the `completed` snapshot the
@@ -1015,21 +1180,28 @@ impl Ppu {
         std::sync::Arc::make_mut(&mut self.line_cgram).fill(None);
     }
 
-    /// Does the just-completed frame carry its own record for hardware
-    /// line `idx`?
+    /// Whether hardware line `idx` is composed from the last completed
+    /// frame's records instead of the live ones.
     ///
-    /// The proxy for "which set should composition read for this line":
-    /// every line a full elapsed frame reaches gets latched (the
-    /// `visible_lines_crossed` loop in `SnesSystem::step` calls
-    /// `latch_line` for every one), so `completed_line_state[idx]` being
-    /// `Some` after `advance_line_state` means the OTHER two completed
-    /// buffers are the right source for this line too — all three are
-    /// always advanced together. `Some` is impossible before the first
-    /// `advance_line_state` ever runs, which is exactly when a direct
-    /// `Ppu::new()` test (no frame boundary crossed) needs this to say
-    /// "read the live buffer instead".
+    /// The live record wins (ticket W43-04): a row is composed as soon as
+    /// the beam has left it, when its line has just been latched. The
+    /// completed set is for a caller that composes after the frame, when
+    /// [`Self::advance_line_state`] has emptied the live one. With neither,
+    /// as in a bare `Ppu::new()` test, the current registers stand in.
     fn line_uses_completed(&self, idx: usize) -> bool {
-        matches!(self.completed_line_state.get(idx), Some(Some(_)))
+        matches!(self.line_state.get(idx), Some(None))
+            && matches!(self.completed_line_state.get(idx), Some(Some(_)))
+    }
+
+    /// The registers hardware line `idx` was latched with, from the set
+    /// [`Self::line_uses_completed`] picks; `None` if it has no record.
+    fn drawn_state(&self, idx: usize) -> Option<LineState> {
+        let set = if self.line_uses_completed(idx) {
+            &self.completed_line_state
+        } else {
+            &self.line_state
+        };
+        set.get(idx).copied().flatten()
     }
 
     /// Write a register, recording it as a mid-line event when `at` says
@@ -1041,8 +1213,8 @@ impl Ppu {
     /// [`Ppu::write_register`] — the register changes, but nothing is
     /// recorded, because a write outside active display has no mid-line
     /// position to take effect at.
-    pub fn write_register_at(&mut self, addr: u16, value: u8, at: Option<(u16, u16)>) {
-        if let Some((line, dot)) = at.filter(|_| Self::is_segmentable(addr)) {
+    pub fn write_register_at(&mut self, addr: u16, value: u8, at: Option<(u16, i16)>) {
+        if let Some((line, x)) = at.filter(|_| Self::is_segmentable(addr)) {
             let idx = usize::from(line);
             // Snapshot BEFORE the first write of this line lands — that is
             // the state the line has to be composed from. Later writes on
@@ -1051,10 +1223,26 @@ impl Ppu {
                 self.line_regs[idx] = Some(PpuRegs::capture(self));
             }
             if let Some(slot) = self.line_writes.get_mut(idx) {
-                slot.push((dot, addr, value));
+                slot.push((x, addr, value));
             }
         }
         self.write_register(addr, value);
+    }
+
+    /// The column from which a write at column `x` shows.
+    ///
+    /// Most registers act on the dot that is being drawn. Which tiles there
+    /// are is settled when they are fetched, a slot of 8 dots for each
+    /// column of tiles, two slots ahead (measured, docs/TESTING.md, W43-05).
+    fn shows_from(&self, x: i16, addr: u16) -> usize {
+        let bg = match addr {
+            0x2105 | 0x210B => 0,
+            0x2107..=0x210A => usize::from(addr - 0x2107),
+            0x210C => 2,
+            _ => return x.max(0) as usize,
+        };
+        let scrolled = (self.bgs[bg].hofs & 7) as i16;
+        (((x + 3) & !7) + 24 - scrolled).max(0) as usize
     }
 
     /// Is this register one that segmentation may REPLAY?
@@ -1087,7 +1275,7 @@ impl Ppu {
 
     /// Mid-line writes recorded for a hardware line, for tests.
     #[must_use]
-    pub fn line_writes_for_test(&self, line: u16) -> Vec<(u16, u16, u8)> {
+    pub fn line_writes_for_test(&self, line: u16) -> Vec<(i16, u16, u8)> {
         self.line_writes
             .get(usize::from(line))
             .cloned()
@@ -1107,50 +1295,114 @@ impl Ppu {
     /// single line could carry thousands of misattributed frame-setup
     /// writes.
     fn compose_line_segmented(&mut self, line: u16, width: usize) -> Scanline {
+        let mut out: Option<Scanline> = None;
+        self.replay_line(line, width, |ppu, from| {
+            let phase = ppu.hires_phase(bg::HiresPhase::Odd);
+            let seg = ppu.render_scanline_live(line, phase, width, true);
+            let Some(out) = &mut out else {
+                out = Some(seg);
+                return;
+            };
+            out.pixels[from..].copy_from_slice(&seg.pixels[from..]);
+            out.overlay[from..].copy_from_slice(&seg.overlay[from..]);
+            if out.direct.is_some() || seg.direct.is_some() {
+                let direct = out.direct.get_or_insert_with(|| vec![None; width]);
+                match &seg.direct {
+                    Some(d) => direct[from..].copy_from_slice(&d[from..]),
+                    None => direct[from..].fill(None),
+                }
+            }
+        });
+        out.expect("the start of the line is always drawn")
+    }
+
+    /// Call `draw` with the registers that `line` begins with, then again
+    /// after each write that came while it was drawn, with the dot of a line
+    /// `width` dots wide from which that write shows. The caller puts the
+    /// registers back.
+    fn replay_line(&mut self, line: u16, width: usize, mut draw: impl FnMut(&mut Self, usize)) {
         let idx = usize::from(line);
-        // Read the same set `apply_line_state` picked for this line
-        // (ticket W14-31) — completed-frame data when the just-elapsed
-        // frame recorded this line, the live scratch otherwise. See
-        // `line_uses_completed`'s doc for why that is the right test.
-        let (writes, regs) = if self.line_uses_completed(idx) {
-            (
-                self.completed_line_writes
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_default(),
-                self.completed_line_regs.get(idx).copied().flatten(),
-            )
-        } else {
-            (
-                self.line_writes.get(idx).cloned().unwrap_or_default(),
-                self.line_regs.get(idx).copied().flatten(),
-            )
-        };
         // Rewind to the registers as they stood before this line's first
         // mid-line write, then replay forward. Lines with no writes skip
         // this entirely and compose exactly as they always did.
-        if let Some(regs) = regs {
+        if let Some(regs) = self.drawn_regs(idx) {
             regs.apply(self);
         }
-        let phase = self.hires_phase(bg::HiresPhase::Odd);
-        let mut out = self.render_scanline_live(line, phase, width);
-        for (dot, addr, value) in writes {
-            self.write_register(addr, value);
-            let phase = self.hires_phase(bg::HiresPhase::Odd);
-            let seg = self.render_scanline_live(line, phase, width);
-            // Both are exactly WIDTH: `render_scanline_live` always
-            // composes 256 dots, and the hires widening to 512 happens
-            // afterwards in `render_scanline_hires`. So `dot` indexes
-            // directly and no scaling is needed here — a mid-line SETINI
-            // or BGMODE write changes which registers the SEGMENTS are
-            // composed from, not how wide this composition is.
-            let from = usize::from(dot);
-            if from < out.pixels.len() {
-                out.pixels[from..].copy_from_slice(&seg.pixels[from..]);
-                out.overlay[from..].copy_from_slice(&seg.overlay[from..]);
-            }
+        let mut writes: Vec<_> = self
+            .drawn_writes(idx)
+            .iter()
+            .map(|&(x, addr, value)| (self.shows_from(x, addr), addr, value))
+            .filter(|&(from, ..)| from < WIDTH)
+            .collect();
+        writes.sort_by_key(|&(from, ..)| from);
+        if writes.first().is_none_or(|&(from, ..)| from > 0) {
+            draw(self, 0);
         }
-        out
+        for together in writes.chunk_by(|a, b| a.0 == b.0) {
+            for &(_, addr, value) in together {
+                self.write_register(addr, value);
+            }
+            // A widened line has margins left and right of the console's dots.
+            let from = together[0].0;
+            let margin = if from == 0 { 0 } else { (width - WIDTH) / 2 };
+            draw(self, from + margin);
+        }
+    }
+
+    /// The registers before the first of [`Self::drawn_writes`].
+    fn drawn_regs(&self, idx: usize) -> Option<PpuRegs> {
+        let set = if self.line_uses_completed(idx) {
+            &self.completed_line_regs
+        } else {
+            &self.line_regs
+        };
+        set.get(idx).copied().flatten()
+    }
+
+    /// The writes that came while hardware line `idx` was drawn, from the
+    /// same set as [`Self::drawn_state`].
+    fn drawn_writes(&self, idx: usize) -> &[(i16, u16, u8)] {
+        let set = if self.line_uses_completed(idx) {
+            &self.completed_line_writes
+        } else {
+            &self.line_writes
+        };
+        set.get(idx).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether one of `registers` was written while line `idx` was drawn.
+    fn line_changes(&self, idx: usize, registers: &[u16]) -> bool {
+        let mut writes = self.drawn_writes(idx).iter();
+        writes.any(|(_, addr, _)| registers.contains(addr))
+    }
+
+    /// Where visible row `y`'s brightness and fixed colour changed while it
+    /// was drawn `width` dots wide (ticket W43-05), for
+    /// [`rf_core_api::CoreSink::color_changes`].
+    pub fn line_color_changes(
+        &mut self,
+        y: u16,
+        width: usize,
+    ) -> Vec<rf_core_api::LineColorChange> {
+        if !self.line_changes(usize::from(y + 1), &[0x2100, 0x2132]) {
+            return Vec::new();
+        }
+        let saved = LineScratch::capture(self);
+        let _ = self.apply_line_state(y + 1);
+        let (mut changes, mut last) = (Vec::new(), None);
+        self.replay_line(y + 1, width, |ppu, from| {
+            let brightness = if ppu.forced_blank { 0 } else { ppu.brightness };
+            let now = (brightness, ppu.color_math.fixed_bgr555());
+            if last.replace(now) != Some(now) {
+                changes.push(rf_core_api::LineColorChange {
+                    x: from as u16,
+                    brightness: now.0,
+                    fixed_color: now.1,
+                });
+            }
+        });
+        saved.restore(self);
+        changes
     }
 
     /// Apply line `y`'s latched registers to the live register file.
@@ -1168,31 +1420,27 @@ impl Ppu {
         // ever been swapped into `completed_*` yet, which is every W13-02
         // unit test that latches and composes against a bare `Ppu`
         // without a frame boundary in between.
-        let state = if self.line_uses_completed(idx) {
-            self.completed_line_state[idx]
-        } else {
-            self.line_state.get(idx).copied().flatten()
-        };
+        let state = self.drawn_state(idx);
         let Some(state) = state else {
             return false;
         };
         self.mode7 = state.mode7;
         self.bg_mode = state.bg_mode;
         self.bg3_priority = state.bg3_priority;
-        for (i, bg) in self.bgs.iter_mut().enumerate() {
-            bg.hofs = state.hofs[i];
-            bg.vofs = state.vofs[i];
-        }
+        self.bgs = state.bgs;
+        self.obj_size = state.obj_size;
+        self.obj_name_base = state.obj_name_base;
+        self.obj_name_select = state.obj_name_select;
         self.windows = state.windows;
         self.color_math = state.color_math;
         self.mosaic = state.mosaic;
         self.forced_blank = state.forced_blank;
         self.brightness = state.brightness;
-        for (i, bg) in self.bgs.iter_mut().enumerate() {
-            bg.enabled = state.tm & (1 << i) != 0;
-        }
         self.obj_enabled = state.tm & 0x10 != 0;
         self.ts = state.ts;
+        self.setini = state.setini;
+        self.direct_color = state.direct_color;
+        self.field = state.field;
         true
     }
 
@@ -1210,7 +1458,19 @@ impl Ppu {
     #[must_use]
     pub fn read_stat77(&self) -> u8 {
         // Low nibble is the PPU1 version (1 on retail).
-        0x01 | (u8::from(self.range_over) << 6) | (u8::from(self.time_over) << 7)
+        0x01 | (self.open_bus1 & 0x10)
+            | (u8::from(self.range_over) << 6)
+            | (u8::from(self.time_over) << 7)
+    }
+
+    /// Keep the two PPU chips' open-bus values up to date after the CPU
+    /// read `value` from `offset`.
+    pub(crate) fn note_read(&mut self, offset: u16, value: u8) {
+        match offset {
+            0x2134..=0x2136 | 0x2138..=0x213A | 0x213E => self.open_bus1 = value,
+            0x213B..=0x213D | 0x213F => self.open_bus2 = value,
+            _ => {}
+        }
     }
 
     /// Read a 16-bit little-endian word from VRAM at a WORD address.
@@ -1253,10 +1513,7 @@ impl Ppu {
         width: usize,
         mask: WidenMask,
     ) -> (Vec<rf_core_api::SubPixel>, u16) {
-        use rf_core_api::{ColorMathOp, SubPixel};
         let width = width.clamp(WIDTH, MAX_WIDTH);
-        let pad = (width - WIDTH) / 2;
-        let convention = self.wide_convention && width > WIDTH;
         let saved_mask = self.widen_mask;
         self.widen_mask = if self.wide_convention {
             WidenMask::ALL
@@ -1267,6 +1524,28 @@ impl Ppu {
         let line = y + 1;
         let saved = LineScratch::capture(self);
         let _ = self.apply_line_state(line);
+        let mut out: Option<(Vec<_>, u16)> = None;
+        self.replay_line(line, width, |ppu, from| {
+            let seg = ppu.sub_scanline_live(line, width);
+            match &mut out {
+                Some((pixels, _)) => pixels[from..].copy_from_slice(&seg[from..]),
+                None => out = Some((seg, ppu.color_math.fixed_bgr555())),
+            }
+        });
+        // The sprite evaluation of the sub screen counted toward the limit
+        // flags too. None of that is the live PPU's: put it all back before
+        // anything else reads a register.
+        saved.restore(self);
+        self.widen_mask = saved_mask;
+        out.expect("the start of the line is always drawn")
+    }
+
+    /// The sub screen of hardware line `line` from the live registers.
+    fn sub_scanline_live(&mut self, line: u16, width: usize) -> Vec<rf_core_api::SubPixel> {
+        use rf_core_api::{ColorMathOp, SubPixel};
+        let pad = (width - WIDTH) / 2;
+        let convention = self.wide_convention && width > WIDTH;
+        let regs = PpuRegs::capture(self);
 
         // Which main-screen layer each dot is being blended INTO decides
         // whether `$2131` enables math there at all — so the main screen
@@ -1281,8 +1560,10 @@ impl Ppu {
         let main_phase = self.hires_phase(bg::HiresPhase::Odd);
         // The layer AND index: OBJ palettes 0-3 never take math (W7-21),
         // and only the index says which palette a sprite pixel used.
+        // "Force Main Screen Black" is not applied: it changes the dot's
+        // colour, not which layer `$2131` looks up.
         let main_pixels: Vec<(rf_core_api::PixelLayer, u8)> = self
-            .render_scanline_live(line, main_phase, width)
+            .render_scanline_live(line, main_phase, width, false)
             .pixels
             .iter()
             .map(|p| (p.layer, p.palette_index))
@@ -1294,6 +1575,10 @@ impl Ppu {
             bg.enabled = ts & (1 << i) != 0;
         }
         self.obj_enabled = ts & 0x10 != 0;
+        // `$212F` TSW is to the sub screen's windows what TS is to its
+        // layers (fullsnes "212Eh/212Fh - Window Area Main/Sub Screen
+        // Disable").
+        self.windows.main_mask = self.windows.sub_mask;
         // The SUB screen owns the EVEN half-dot of every pair on a
         // true-hires line, so its backgrounds are fetched from the even
         // 512-columns. On any other line this is `None` and the fetch is
@@ -1302,19 +1587,14 @@ impl Ppu {
         let phase = self.hires_phase(bg::HiresPhase::Even);
         // The sub screen feeds colour math, which is a 256-space
         // per-dot operation; widening is a main-screen concern.
-        let composed = self.render_scanline_live(line, phase, width);
+        let composed = self.render_scanline_live(line, phase, width, false);
 
         let math = self.color_math;
         let windows = self.windows;
-        let fixed = math.fixed_bgr555();
-        // Everything above was composed against this line's registers
-        // with TS in TM's place, and its sprite evaluation counted
-        // toward the limit flags. None of that is the live PPU's: put
-        // it all back before anything else reads a register.
-        saved.restore(self);
-        self.widen_mask = saved_mask;
+        // TS stood in TM's place.
+        regs.apply(self);
 
-        let pixels = composed
+        composed
             .pixels
             .iter()
             .enumerate()
@@ -1363,10 +1643,10 @@ impl Ppu {
                     // clear, hardware uses the fixed colour.
                     fixed,
                     main_black,
+                    direct: composed.direct.as_ref().and_then(|d| d[x]),
                 }
             })
-            .collect();
-        (pixels, fixed)
+            .collect()
     }
 
     /// The colour-math sub-screen for a 512-dot HIRES line: one
@@ -1394,13 +1674,13 @@ impl Ppu {
     /// the same dot.
     #[must_use]
     pub fn hires_sub_pixels(
-        line: &[PpuPixel],
+        line: &Scanline,
         sub: &[rf_core_api::SubPixel],
     ) -> Vec<rf_core_api::SubPixel> {
         use rf_core_api::{ColorMathOp, SubPixel};
         let mut out = Vec::with_capacity(sub.len() * 2);
         for (x, sp) in sub.iter().enumerate() {
-            let Some(main) = line.get(x * 2 + 1) else {
+            let Some(main) = line.pixels.get(x * 2 + 1) else {
                 break;
             };
             let left = if sp.main_black {
@@ -1413,6 +1693,7 @@ impl Ppu {
                 SubPixel {
                     palette_index: main.palette_index,
                     layer: main.layer,
+                    direct: line.direct.as_ref().and_then(|d| d[x * 2 + 1]),
                     ..*sp
                 }
             };
@@ -1548,7 +1829,7 @@ impl Ppu {
             // earlier ones. That is the same reason `apply_line_state`
             // exists at all.
             let out = if self.setini.hires_requested(self.bg_mode) {
-                self.render_scanline_hires(line, composed)
+                self.render_scanline_hires(y, composed)
             } else {
                 composed
             };
@@ -1562,9 +1843,34 @@ impl Ppu {
         };
         let composed = self.compose_line_segmented(line, width);
         if self.setini.hires_requested(self.bg_mode) {
-            return self.render_scanline_hires(line, composed);
+            return self.render_scanline_hires(y, composed);
         }
         composed
+    }
+
+    /// Which half-dot `screen` fetches from, or `None` when this line is
+    /// not TRUE hires.
+    ///
+    /// **Only modes 5 and 6 take a phase**, and that is the whole point
+    /// of this function existing rather than reusing
+    /// [`SetIni::hires_requested`], which deliberately answers a
+    /// different question: "does this line emit 512 dots?" Both routes to
+    /// 512 answer yes, but only one of them changes the BG fetch.
+    ///
+    /// * **pseudo-hires** (`$2133` bit 3, any mode) — genuinely two
+    ///   independent 256-wide screens, interleaved. `None` for both.
+    /// * **true hires** (modes 5/6) — ONE 512-wide picture fetched at
+    ///   double rate, split across the two screens. `Even`/`Odd`.
+    ///
+    /// Collapsing the two is what made every mode-5 ROM render the 256
+    /// picture with its columns duplicated; see [`bg::HiresPhase`] for
+    /// the measurement.
+    fn hires_phase(&self, screen: bg::HiresPhase) -> bg::HiresPhase {
+        if matches!(self.bg_mode, 5 | 6) {
+            screen
+        } else {
+            bg::HiresPhase::None
+        }
     }
 
     /// Compose a 512-dot scanline for pseudo-hires and modes 5/6
@@ -1600,31 +1906,10 @@ impl Ppu {
     /// That is a deliberate narrowing: the fixed colour is a *colour
     /// math* input and this is the *picture* path, and law 4 forbids this
     /// crate from resolving either to RGB.
-    /// Which half-dot `screen` fetches from, or `None` when this line is
-    /// not TRUE hires.
     ///
-    /// **Only modes 5 and 6 take a phase**, and that is the whole point
-    /// of this function existing rather than reusing
-    /// [`SetIni::hires_requested`], which deliberately answers a
-    /// different question: "does this line emit 512 dots?" Both routes to
-    /// 512 answer yes, but only one of them changes the BG fetch.
-    ///
-    /// * **pseudo-hires** (`$2133` bit 3, any mode) — genuinely two
-    ///   independent 256-wide screens, interleaved. `None` for both.
-    /// * **true hires** (modes 5/6) — ONE 512-wide picture fetched at
-    ///   double rate, split across the two screens. `Even`/`Odd`.
-    ///
-    /// Collapsing the two is what made every mode-5 ROM render the 256
-    /// picture with its columns duplicated; see [`bg::HiresPhase`] for
-    /// the measurement.
-    fn hires_phase(&self, screen: bg::HiresPhase) -> bg::HiresPhase {
-        if matches!(self.bg_mode, 5 | 6) {
-            screen
-        } else {
-            bg::HiresPhase::None
-        }
-    }
-
+    /// `y` is the 0-based visible row, as [`Self::render_sub_scanline`] takes
+    /// it (ticket W43-02: given the hardware line, the sub screen's half-dots
+    /// came from the row below).
     fn render_scanline_hires(&mut self, y: u16, main: Scanline) -> Scanline {
         let (sub, _fixed_color) = self.render_sub_scanline(y);
         let width = main.pixels.len();
@@ -1667,16 +1952,37 @@ impl Ppu {
             });
             overlay.push(main.overlay[x]);
         }
+        // Interleaved like the pixels: the sub screen's dot, then the main's.
+        let any_direct = main.direct.is_some() || sub.iter().any(|sp| sp.direct.is_some());
+        let direct = any_direct.then(|| {
+            (0..width)
+                .flat_map(|x| {
+                    let left = sub.get(x).and_then(|sp| sp.direct);
+                    [left, main.direct.as_ref().and_then(|d| d[x])]
+                })
+                .collect()
+        });
 
-        Scanline { pixels, overlay }
+        Scanline {
+            pixels,
+            overlay,
+            direct,
+        }
     }
 
     /// Compose one scanline from the live registers.
     ///
     /// `y` here is the **hardware scanline** (1-224), not a 0-based row —
     /// see [`Ppu::render_scanline`], which is the only caller and does the
-    /// conversion.
-    fn render_scanline_live(&mut self, y: u16, phase: bg::HiresPhase, width: usize) -> Scanline {
+    /// conversion. `clip` applies `$2130`'s "Force Main Screen Black",
+    /// which only the main screen's own picture wants.
+    fn render_scanline_live(
+        &mut self,
+        y: u16,
+        phase: bg::HiresPhase,
+        width: usize,
+        clip: bool,
+    ) -> Scanline {
         let backdrop = PpuPixel {
             palette_index: 0,
             layer: PixelLayer::Backdrop,
@@ -1698,66 +2004,74 @@ impl Ppu {
             // Forced blank shows the backdrop and, importantly, does NOT
             // evaluate sprites — so the limit flags do not accumulate
             // while the screen is off.
-            return Scanline { pixels, overlay };
+            return Scanline {
+                pixels,
+                overlay,
+                direct: None,
+            };
         }
 
         let bg_pixels = bg::render_backgrounds(self, y, phase, width, self.widen_mask.bg);
-        // Mode 7 replaces BG1 entirely: its "tilemap" is an affine
-        // transform, so it is rendered by its own module and injected as
-        // BG1's contribution rather than fetched through the tile path.
-        //
-        // Density 1 — hardware. Law 6: Accuracy Mode is the reference and
-        // HD-Mode-7 is an opt-in overlay, so nothing on this path can
-        // reach for a higher density.
-        let mode7_line = (self.bg_mode == 7).then(|| mode7::render_scanline(self, y, 1, width));
-        let objs = obj::render_objects(self, y, width, self.widen_mask.obj);
+        // Sprites are evaluated one line ahead: line V=YLOC collects the
+        // sprites of the next one (fullsnes "SNES PPU Interrupts, Events",
+        // "V=YLOC: too many OBJs in next line"; V=0 prefetches the first),
+        // so a sprite at Y 0 starts on the picture's first line, line 1.
+        let objs = obj::render_objects(self, y - 1, width, self.widen_mask.obj);
         self.range_over |= objs.range_over;
         self.time_over |= objs.time_over;
 
+        // Only a 256-colour layer can be direct color: BG1 in modes 3, 4, 7.
+        let mut direct =
+            (self.direct_color && matches!(self.bg_mode, 3 | 4 | 7)).then(|| vec![None; width]);
+
         for x in 0..width {
-            if let Some(line) = &mode7_line {
-                if let Some(index) = line[x] {
-                    pixels[x] = PpuPixel {
-                        palette_index: index,
-                        layer: PixelLayer::Background(0),
-                        sprite_id: None,
-                        priority: 0,
-                    };
-                }
-                // Sprites still compose over mode 7.
-                if let Some((index, id)) = objs.pixels[x] {
-                    pixels[x] = PpuPixel {
-                        palette_index: index,
-                        layer: PixelLayer::Sprite,
-                        sprite_id: Some(id),
-                        priority: objs.priority[x],
-                    };
-                }
-            } else if let Some(p) = self.compose(x, &bg_pixels, &objs) {
+            if let Some(p) = self.compose(x, &bg_pixels, &objs) {
                 pixels[x] = p;
             }
             // Colour math's "clip main screen to black" IS expressible on
             // an indexed path, because black is palette index 0. The
             // add/sub blend is not — see the window module doc.
-            if self.color_math.clip_to_black(self.window_hit(5, x)) {
+            if clip && self.color_math.clip_to_black(self.window_hit(5, x)) {
                 pixels[x] = backdrop;
+            }
+            if let Some(direct) = &mut direct {
+                if pixels[x].layer == PixelLayer::Background(0) {
+                    let palette = bg_pixels.layers[0].palette[x];
+                    direct[x] = Some(bg::direct_color(pixels[x].palette_index, palette));
+                }
             }
 
             if let Some(dropped) = objs.dropped[x] {
                 // Only paint a dropped sprite where the real frame did not
                 // already put an opaque sprite: the enhancement layer
                 // restores what the CRT lost, it does not reorder what it
-                // kept.
-                if !matches!(pixels[x].layer, PixelLayer::Sprite) {
+                // kept. A background in front of the sprite stays there.
+                let (palette_index, priority) = dropped;
+                let shown = match pixels[x].layer {
+                    PixelLayer::Sprite => false,
+                    PixelLayer::Background(n) => self
+                        .priority_order()
+                        .into_iter()
+                        .find(|&slot| {
+                            slot == Slot::Obj(priority) || slot == Slot::Bg(n, pixels[x].priority)
+                        })
+                        .is_some_and(|slot| slot == Slot::Obj(priority)),
+                    _ => true,
+                };
+                if shown && !self.layer_masked(4, x) {
                     overlay[x] = OverlayPixel {
-                        palette_index: dropped,
+                        palette_index,
                         opaque: true,
                     };
                 }
             }
         }
 
-        Scanline { pixels, overlay }
+        Scanline {
+            pixels,
+            overlay,
+            direct,
+        }
     }
 
     /// Resolve one x against the mode's priority order.
@@ -1886,6 +2200,9 @@ fn slot_order(bg_mode: u8, bg3_priority: bool) -> Vec<Slot> {
         ],
         // Mode 6 has BG1 only.
         6 => vec![Obj(3), Bg(0, 1), Obj(2), Obj(1), Bg(0, 0), Obj(0)],
+        // Mode 7: BG1 has no priority bit; BG2 exists with EXTBG only
+        // (fullsnes "Background Priority Chart").
+        7 => vec![Obj(3), Obj(2), Bg(1, 1), Obj(1), Bg(0, 0), Obj(0), Bg(1, 0)],
         // Mode 0: four 2bpp layers, BG3/BG4 behind BG1/BG2.
         _ => vec![
             Obj(3),
@@ -2013,7 +2330,7 @@ impl Ppu {
         if self.setini.hires_requested(bg_mode) || matches!(bg_mode, 5 | 6) {
             h |= hz::HIRES;
         }
-        if mosaic.enable != 0 && mosaic.size > 1 {
+        if mosaic.coarse_mask() != 0 {
             h |= hz::MOSAIC;
         }
         // A window matters only where it hides something: a layer masked on the main screen whose
@@ -2055,11 +2372,10 @@ impl Ppu {
     /// module doc. It is per-frame scratch, cleared at frame start, and
     /// states are taken at frame boundaries only.
     ///
-    /// The three write-twice latches (`bgofs_latch`, `bghofs_latch`,
-    /// `cgram_latch`, `oam_latch`) ARE saved, and the two `Option` ones as
-    /// present-flag plus value: "no byte pending" and "a pending zero" are
-    /// different machines, and conflating them makes the next write to
-    /// `$2122` or `$2104` land as a whole word instead of half of one.
+    /// The write-twice state (`bgofs_latch`, `bghofs_latch`, and the held
+    /// low byte plus first/second position of the CGRAM and OAM ports) IS
+    /// saved: without it the next write to `$2122` or `$2104` lands as the
+    /// wrong half of a word.
     pub(crate) fn save(
         &self,
         o: &mut crate::state::StateOut,
@@ -2095,13 +2411,17 @@ impl Ppu {
         o.u8(self.bgofs_latch)?;
         o.u8(self.bghofs_latch)?;
         o.u8(self.cgram_addr)?;
-        o.opt_u8(self.cgram_latch)?;
-        o.opt_u8(self.oam_latch)?;
-        // `$212D` TS, appended LAST so a v4 payload is a strict prefix of
-        // a v5 one (`PPU_` v5, SNES only; see `migrate_ppu_payload`). It
+        o.bool(self.cgram_second)?;
+        o.u8(self.cgram_low)?;
+        o.u8(self.oam_low)?;
+        // `$212D` TS: `PPU_` v5 (SNES only; see `migrate_ppu_payload`). It
         // was the one register `write_register` stored that this method
         // dropped, so a restored machine kept its pre-restore TS.
-        o.u8(self.ts)
+        o.u8(self.ts)?;
+        // `PPU_` v6.
+        o.u16(self.oam_reload)?;
+        o.u8(self.open_bus1)?;
+        o.u8(self.open_bus2)
     }
 
     pub(crate) fn load(
@@ -2139,11 +2459,17 @@ impl Ppu {
         self.bgofs_latch = i.u8()?;
         self.bghofs_latch = i.u8()?;
         self.cgram_addr = i.u8()?;
-        self.cgram_latch = i.opt_u8()?;
-        self.oam_latch = i.opt_u8()?;
+        self.cgram_second = i.bool()?;
+        self.cgram_low = i.u8()?;
+        self.oam_low = i.u8()?;
         self.ts = i.u8()?;
-        // A restored PPU must not serve last frame's latched lines.
+        self.oam_reload = i.u16()?;
+        self.open_bus1 = i.u8()?;
+        self.open_bus2 = i.u8()?;
+        // A restored PPU must not serve last frame's latched lines, nor the
+        // picture of the machine it replaced.
         self.clear_line_state();
+        self.picture = None;
         Ok(())
     }
 }
@@ -2158,16 +2484,46 @@ impl Ppu {
 /// a v4 state into a fresh machine produced before. Older versions
 /// were never loadable (no migration existed) and are refused by name.
 ///
+/// Version 6 (ticket W43-01) splits the OAM address into its reload value
+/// and a byte address. Version 5 had one word address, stepping by bytes
+/// in the high table, plus a pending low byte with a present-flag. The
+/// reload value was not kept, so the current address stands in for it: a
+/// restored game sets it again when it next uploads its sprites. It also
+/// adds the two open-bus values, which start at zero.
+///
 /// # Errors
 /// A message naming the version when it cannot be upgraded.
 pub fn migrate_ppu_payload(found_version: u16, payload: &[u8]) -> Result<Vec<u8>, String> {
-    if found_version != 4 {
+    if !(4..=5).contains(&found_version) {
         return Err(format!(
-            "SNES PPU_ version {found_version} cannot be upgraded; only version 4 can"
+            "SNES PPU_ version {found_version} cannot be upgraded; only 4 and 5 can"
         ));
     }
     let mut out = payload.to_vec();
-    out.push(0x00);
+    if found_version == 4 {
+        out.push(0x00);
+    }
+    // v5: the word address sits at a fixed offset (mode, BG3 priority,
+    // four 11-byte layers, five bytes of OBSEL, the OBJ enable); the
+    // pending byte's flag and value come right before the final TS.
+    const OAM_ADDR: usize = 2 + 4 * 11 + 5 + 1;
+    let pending = out.len().wrapping_sub(3);
+    if pending <= OAM_ADDR || pending > out.len() {
+        return Err(format!(
+            "SNES PPU_ payload is {} bytes, too short",
+            out.len()
+        ));
+    }
+    let word = u16::from_le_bytes([out[OAM_ADDR], out[OAM_ADDR + 1]]);
+    let byte = if word >= 0x100 {
+        0x200 | (word & 0x1F)
+    } else {
+        (word << 1) | u16::from(out[pending] != 0)
+    };
+    out[OAM_ADDR..OAM_ADDR + 2].copy_from_slice(&byte.to_le_bytes());
+    out.remove(pending);
+    out.extend_from_slice(&(byte >> 1).to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
     Ok(out)
 }
 

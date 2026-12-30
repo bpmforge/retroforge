@@ -11,10 +11,11 @@
 //! `egui` at all — the `retroforge` crate's app layer is the only thing
 //! that turns [`FrameBuffer::rgba`] into an `egui::ColorImage`/texture.
 use rf_core_api::{
-    ColorMathOp, CoreEvent, CoreSink, LineRegisters, OverlayPixel, PixelLayer, PpuPixel, SubPixel,
+    hires_main_dots, ColorMathOp, CoreEvent, CoreSink, LineColorChange, LineRegisters,
+    OverlayPixel, PixelLayer, PpuPixel, SubPixel,
 };
 
-use crate::palette::{resolve_index, LinePalette};
+use crate::palette::{palette_index_to_rgb, resolve_index, LinePalette};
 
 /// NES visible frame width in pixels (nesdev.org/wiki/PPU_rendering: 256
 /// dots of visible output per scanline).
@@ -31,9 +32,8 @@ pub const NES_HEIGHT: usize = 240;
 /// dimensions were the `NES_WIDTH`/`NES_HEIGHT` constants, and that one
 /// fact blocked three separate features at once: widescreen needs more
 /// than 256 columns, an HD pack needs a frame `HdPack::scale` times
-/// larger, and SNES needs 256x224 — 512 wide in hires modes 5/6, which
-/// the SNES core has emitted since W7-06 while the shell could not
-/// represent it.
+/// larger, and SNES needs 256x224. A SNES hi-res line is folded into that
+/// size here and kept whole in [`Self::hires_picture`] (ticket W43-02).
 ///
 /// [`FrameBuffer::new`] still produces an NES-sized buffer, so every
 /// existing caller keeps the frame it had.
@@ -49,6 +49,8 @@ pub struct FrameBuffer {
     /// row the core sends no sub-screen for (math off) never blends with
     /// a previous frame's.
     subs: Vec<Option<(Vec<SubPixel>, u16)>>,
+    /// Ticket W43-02: the hi-res lines at their own width; see [`Hires`].
+    hires: Option<Hires>,
     /// Ticket W30-02: per pixel, "this is `PixelLayer::Background(0)` and
     /// no colour math touched it". `None` (the default) means capture is
     /// off: nothing is allocated or written.
@@ -117,6 +119,7 @@ impl FrameBuffer {
             rgba,
             palettes: vec![None; height],
             subs: vec![None; height],
+            hires: None,
             mode7_mask: None,
             sprite_ids: None,
             layer_codes: None,
@@ -212,6 +215,35 @@ impl FrameBuffer {
         self.line_regs.as_deref()
     }
 
+    /// Ticket W43-02: the frame at twice its size when it has a hi-res line,
+    /// else `None`. Hi-res lines show their half-dots, and both fields when
+    /// interlaced; every other line is `base` doubled, the frame as it will
+    /// be shown ([`Self::rgba`], or that with an enhancement applied).
+    #[must_use]
+    pub fn hires_picture(&self, base: &[u8]) -> Option<Vec<u8>> {
+        let hires = self.hires.as_ref()?;
+        if hires.rows.iter().all(|r| *r == HiresRow::Plain) || base.len() != self.rgba.len() {
+            return None;
+        }
+        let mut out = hires.rgba.clone();
+        let stride = self.width * 8;
+        let rows = out
+            .chunks_exact_mut(stride * 2)
+            .zip(base.chunks_exact(stride / 2));
+        for ((pair, line), _) in rows
+            .zip(&hires.rows)
+            .filter(|(_, r)| **r == HiresRow::Plain)
+        {
+            let (first, second) = pair.split_at_mut(stride);
+            for (dots, px) in first.chunks_exact_mut(8).zip(line.chunks_exact(4)) {
+                dots[..4].copy_from_slice(px);
+                dots[4..].copy_from_slice(px);
+            }
+            second.copy_from_slice(first);
+        }
+        Some(out)
+    }
+
     /// Copy of [`Self::rgba`] for callers (e.g. a cross-thread channel)
     /// that need an owned, 'static buffer rather than a borrow tied to
     /// this `FrameBuffer`'s lifetime.
@@ -227,9 +259,54 @@ impl Default for FrameBuffer {
     }
 }
 
+/// The hi-res lines of the frame, twice the buffer's width and height
+/// (ticket W43-02). Allocated by the first such line, so a game without any
+/// costs nothing.
+struct Hires {
+    /// RGBA8, `2 * width` by `2 * height`; only hi-res rows mean anything.
+    rgba: Vec<u8>,
+    rows: Vec<HiresRow>,
+}
+
+/// How a row of [`Hires`] was last drawn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HiresRow {
+    /// An ordinary line.
+    Plain,
+    /// A hi-res line without interlace: both of its lines are the same.
+    Doubled,
+    /// Interlaced, only this field drawn yet: it fills both lines.
+    Field(u8),
+    /// Interlaced, each line from its own field.
+    Woven,
+}
+
+impl HiresRow {
+    /// The state after a hi-res line of `field`, and which of the two lines
+    /// it draws (`None` for both).
+    fn next(self, field: Option<u8>) -> (Self, Option<u8>) {
+        match (self, field) {
+            (_, None) => (Self::Doubled, None),
+            (Self::Woven, Some(_)) => (Self::Woven, field),
+            (Self::Field(g), Some(f)) if g != f => (Self::Woven, field),
+            (_, Some(f)) => (Self::Field(f), None),
+        }
+    }
+}
+
+/// [`hires_main_dots`], centred in a line `width` dots wide.
+pub(crate) fn centred_main_dots(pixels: &[PpuPixel], width: usize) -> Vec<PpuPixel> {
+    let mut dots = vec![PpuPixel::BACKDROP; width.saturating_sub(pixels.len() / 2) / 2];
+    dots.extend(hires_main_dots(pixels));
+    dots
+}
+
 impl CoreSink for FrameBuffer {
     fn video_scanline(&mut self, y: u16, pixels: &[PpuPixel]) {
         let row = y as usize;
+        if let Some(slot) = self.hires.as_mut().and_then(|h| h.rows.get_mut(row)) {
+            *slot = HiresRow::Plain;
+        }
         if row >= self.height {
             // A core emitting an out-of-range scanline index is a core
             // bug, not a reason for the renderer to panic/index out of
@@ -286,21 +363,88 @@ impl CoreSink for FrameBuffer {
                         .is_some_and(|sp| sp.op != ColorMathOp::None || sp.main_black);
                 mask[row * self.width + x] = pixel.layer == PixelLayer::Background(0) && !blended;
             }
-            let [r, g, b] = match (
-                palette,
-                sub.as_ref().and_then(|(s, f)| Some((s.get(x)?, *f))),
-            ) {
+            let [r, g, b] = match palette {
                 // Ticket W7-21: colour math, in BGR555, before brightness.
-                (Some(p), Some((sp, fixed_color))) => {
-                    p.rgb_with_math(pixel.palette_index, sp, fixed_color)
-                }
-                _ => resolve_index(pixel.palette_index, palette),
+                Some(p) => p.dot(
+                    pixel,
+                    x,
+                    self.width,
+                    sub.as_ref().and_then(|(s, f)| Some((s.get(x)?, *f))),
+                ),
+                None => palette_index_to_rgb(pixel.palette_index),
             };
             let offset = row_start + x * 4;
             self.rgba[offset] = r;
             self.rgba[offset + 1] = g;
             self.rgba[offset + 2] = b;
             self.rgba[offset + 3] = 0xFF;
+        }
+    }
+
+    /// Ticket W43-02: a hi-res line, centred when the buffer is widened.
+    ///
+    /// The buffer's own picture gets the mean of each pair of half-dots,
+    /// which is about what a television shows ("non-continuous white pixels
+    /// may appear as gray pixels", fullsnes "Hires Appearance") and what
+    /// games that blend two screens this way count on. Every per-dot record
+    /// is the main screen's. The half-dots themselves are kept for
+    /// [`Self::hires_picture`].
+    fn video_scanline_hires(&mut self, y: u16, pixels: &[PpuPixel], field: Option<u8>) {
+        let row = usize::from(y);
+        if row >= self.height {
+            return;
+        }
+        let sub = self.subs[row].take();
+        let palette = self.palettes[row].as_ref();
+        let halves: Vec<[u8; 3]> = pixels
+            .iter()
+            .enumerate()
+            .map(|(x, px)| match palette {
+                Some(p) => p.dot(
+                    px,
+                    x,
+                    pixels.len(),
+                    sub.as_ref().and_then(|(s, f)| Some((s.get(x)?, *f))),
+                ),
+                None => palette_index_to_rgb(px.palette_index),
+            })
+            .collect();
+
+        let pad = self.width.saturating_sub(pixels.len() / 2) / 2;
+        self.subs[row] = sub.map(|(s, fixed)| {
+            let mut dots = vec![SubPixel::default(); pad];
+            dots.extend(s.iter().skip(1).step_by(2));
+            (dots, fixed)
+        });
+        let before = self.hires.as_ref().map_or(HiresRow::Plain, |h| h.rows[row]);
+        self.video_scanline(y, &centred_main_dots(pixels, self.width));
+
+        let width = self.width;
+        let start = row * width + pad;
+        for (out, pair) in self.rgba[start * 4..(row + 1) * width * 4]
+            .chunks_exact_mut(4)
+            .zip(halves.chunks_exact(2))
+        {
+            for c in 0..3 {
+                out[c] = ((u16::from(pair[0][c]) + u16::from(pair[1][c])) / 2) as u8;
+            }
+        }
+
+        let height = self.height;
+        let hires = self.hires.get_or_insert_with(|| Hires {
+            rgba: vec![0xFF; width * height * 16],
+            rows: vec![HiresRow::Plain; height],
+        });
+        let (state, only) = before.next(field);
+        hires.rows[row] = state;
+        for line in (0..2u8).filter(|l| only.is_none_or(|o| o == *l)) {
+            let line_start = (row * 2 + usize::from(line)) * width * 2;
+            for (out, rgb) in hires.rgba[(line_start + pad * 2) * 4..(line_start + width * 2) * 4]
+                .chunks_exact_mut(4)
+                .zip(&halves)
+            {
+                out[..3].copy_from_slice(rgb);
+            }
         }
     }
 
@@ -326,6 +470,20 @@ impl CoreSink for FrameBuffer {
         }
     }
 
+    /// Ticket W43-04: row `y`'s direct colours, kept with its palette.
+    fn direct_color_scanline(&mut self, y: u16, colors: &[Option<u16>]) {
+        if let Some(Some(palette)) = self.palettes.get_mut(usize::from(y)) {
+            palette.direct = Some(colors.to_vec());
+        }
+    }
+
+    /// Ticket W43-05: row `y`'s changes along the line, kept with its palette.
+    fn color_changes(&mut self, y: u16, changes: &[LineColorChange]) {
+        if let Some(Some(palette)) = self.palettes.get_mut(usize::from(y)) {
+            palette.changes = changes.to_vec();
+        }
+    }
+
     /// Ticket W7-20: remember the palette row `y` is resolved through.
     /// Arrives before that row's `video_scanline` (`rf_snes::core`).
     fn palette_scanline(&mut self, y: u16, palette: &[u16], brightness: u8) {
@@ -347,17 +505,32 @@ impl CoreSink for FrameBuffer {
         if row >= self.height {
             return; // same "degrade, never crash" stance as video_scanline.
         }
-        let row_start = row * self.width * 4;
-        for (x, pixel) in pixels.iter().enumerate().take(self.width) {
+        let width = self.width;
+        // A hi-res row is centred like its pixels, and shown at twice the size.
+        let mut hires = self
+            .hires
+            .as_mut()
+            .filter(|h| h.rows[row] != HiresRow::Plain);
+        let pad = match hires {
+            Some(_) => width.saturating_sub(pixels.len()) / 2,
+            None => 0,
+        };
+        for (x, pixel) in pixels.iter().enumerate().take(width) {
             if !pixel.opaque {
                 continue;
             }
+            let x = x + pad;
             let [r, g, b] = resolve_index(pixel.palette_index, self.palettes[row].as_ref());
-            let offset = row_start + x * 4;
-            self.rgba[offset] = r;
-            self.rgba[offset + 1] = g;
-            self.rgba[offset + 2] = b;
-            self.rgba[offset + 3] = 0xFF;
+            let rgba = [r, g, b, 0xFF];
+            let offset = (row * width + x) * 4;
+            self.rgba[offset..offset + 4].copy_from_slice(&rgba);
+            if let Some(h) = &mut hires {
+                for line in 0..2 {
+                    let at = ((row * 2 + line) * width * 2 + x * 2) * 4;
+                    h.rgba[at..at + 4].copy_from_slice(&rgba);
+                    h.rgba[at + 4..at + 8].copy_from_slice(&rgba);
+                }
+            }
         }
     }
 
@@ -419,6 +592,160 @@ mod tests {
         assert!(capturing.layer_codes().is_none());
     }
 
+    /// `width` dots of one index, the layer saying which screen they are.
+    fn dots(index: u8, width: usize) -> Vec<PpuPixel> {
+        let px = PpuPixel {
+            palette_index: index,
+            layer: PixelLayer::Background(0),
+            sprite_id: None,
+            priority: 0,
+        };
+        vec![px; width]
+    }
+
+    /// A 512 half-dot line: `sub` on the left of each pair, `main` right.
+    fn half_dots(sub: u8, main: u8) -> Vec<PpuPixel> {
+        let pair = [dots(sub, 1), dots(main, 1)].concat();
+        pair.iter().copied().cycle().take(512).collect()
+    }
+
+    fn at(rgba: &[u8], width: usize, x: usize, y: usize) -> [u8; 3] {
+        let i = (y * width + x) * 4;
+        [rgba[i], rgba[i + 1], rgba[i + 2]]
+    }
+
+    /// Ticket W43-05: brightness and fixed colour may change along a line,
+    /// and the next frame's line starts afresh.
+    #[test]
+    fn a_line_may_get_darker_part_way_along() {
+        let mut fb = FrameBuffer::with_size(256, 2);
+        let mut words = [0u16; 256];
+        words[1] = 0x001F;
+        let sub = SubPixel {
+            fixed: true,
+            op: ColorMathOp::Add,
+            ..SubPixel::default()
+        };
+        let change = |x, brightness, fixed_color| LineColorChange {
+            x,
+            brightness,
+            fixed_color,
+        };
+        fb.palette_scanline(0, &words, 15);
+        fb.color_changes(0, &[change(100, 7, 0), change(200, 7, 0x7C00)]);
+        fb.sub_scanline(0, &[sub; 256], 0);
+        fb.video_scanline(0, &dots(1, 256));
+        for (x, blue, brightness) in [(0, 0, 15), (99, 0, 15), (100, 0, 7), (199, 0, 7)] {
+            let want = crate::bgr555_to_rgb(0x001F | blue, brightness);
+            assert_eq!(at(fb.rgba(), 256, x, 0), want, "dot {x}");
+        }
+        assert_eq!(at(fb.rgba(), 256, 200, 0), crate::bgr555_to_rgb(0x7C1F, 7));
+
+        fb.palette_scanline(0, &words, 15);
+        fb.video_scanline(0, &dots(1, 256));
+        assert_eq!(at(fb.rgba(), 256, 255, 0), crate::bgr555_to_rgb(0x001F, 15));
+    }
+
+    /// Ticket W43-02: a frame that mixes ordinary and hi-res lines. The
+    /// ordinary ones are what a frame without any would have, to the byte;
+    /// the hi-res ones reach the right edge, folded at the console's size
+    /// and whole at twice it.
+    #[test]
+    fn a_frame_may_mix_ordinary_and_hires_lines() {
+        let (black, white) = (0x0F, 0x20);
+        let mut plain = FrameBuffer::with_size(256, 4);
+        let mut mixed = FrameBuffer::with_size(256, 4);
+        for y in 0..4 {
+            plain.video_scanline(y, &dots(0x16, 256));
+        }
+        assert!(plain.hires_picture(plain.rgba()).is_none());
+
+        mixed.set_layer_capture(true);
+        mixed.video_scanline(0, &dots(0x16, 256));
+        mixed.video_scanline_hires(1, &half_dots(black, white), None);
+        mixed.video_scanline(2, &dots(0x16, 256));
+        mixed.video_scanline(3, &dots(0x16, 256));
+        let row = 256 * 4;
+        assert_eq!(mixed.rgba()[..row], plain.rgba()[..row]);
+        assert_eq!(mixed.rgba()[2 * row..], plain.rgba()[2 * row..]);
+        let (b, w) = (palette_index_to_rgb(black), palette_index_to_rgb(white));
+        let grey = [0, 1, 2].map(|c| ((u16::from(b[c]) + u16::from(w[c])) / 2) as u8);
+        for x in [0, 127, 128, 255] {
+            assert_eq!(at(mixed.rgba(), 256, x, 1), grey, "dot {x}");
+        }
+        assert!(mixed.layer_codes().expect("on")[256..512]
+            .iter()
+            .all(|&c| c == 0));
+
+        // The doubled picture shows what it is given on the ordinary lines.
+        let mut shown = mixed.to_vec();
+        shown[..4].copy_from_slice(&[1, 2, 3, 0xFF]);
+        let big = mixed.hires_picture(&shown).expect("has a hi-res line");
+        assert_eq!(big.len(), 512 * 8 * 4);
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            assert_eq!(at(&big, 512, x, y), [1, 2, 3]);
+        }
+        for y in [2, 3] {
+            for x in 0..512 {
+                let want = if x % 2 == 0 { b } else { w };
+                assert_eq!(at(&big, 512, x, y), want, "half-dot {x}, line {y}");
+            }
+        }
+        for y in [4, 7] {
+            assert_eq!(at(&big, 512, 511, y), palette_index_to_rgb(0x16));
+        }
+
+        // The next frame without hi-res lines is an ordinary one again.
+        mixed.video_scanline(1, &dots(0x16, 256));
+        assert_eq!(mixed.rgba(), plain.rgba());
+        assert!(mixed.hires_picture(mixed.rgba()).is_none());
+    }
+
+    /// Ticket W43-02: one field fills both lines until the other arrives;
+    /// from then on each field draws its own.
+    #[test]
+    fn interlaced_fields_are_woven() {
+        let mut fb = FrameBuffer::with_size(256, 1);
+        let lines = |fb: &FrameBuffer| {
+            let big = fb.hires_picture(fb.rgba()).expect("hi-res");
+            [at(&big, 512, 0, 0), at(&big, 512, 0, 1)]
+        };
+        let rgb = palette_index_to_rgb;
+        fb.video_scanline_hires(0, &half_dots(0x16, 0x16), Some(0));
+        assert_eq!(lines(&fb), [rgb(0x16); 2]);
+        fb.video_scanline_hires(0, &half_dots(0x20, 0x20), Some(1));
+        assert_eq!(lines(&fb), [rgb(0x16), rgb(0x20)]);
+        fb.video_scanline_hires(0, &half_dots(0x12, 0x12), Some(0));
+        assert_eq!(lines(&fb), [rgb(0x12), rgb(0x20)]);
+        fb.video_scanline_hires(0, &half_dots(0x2A, 0x2A), None);
+        assert_eq!(lines(&fb), [rgb(0x2A); 2]);
+    }
+
+    /// Ticket W43-02: in a widened buffer a hi-res line sits in the middle,
+    /// with its dropped sprites.
+    #[test]
+    fn a_hires_line_is_centred_in_a_widened_buffer() {
+        let mut fb = FrameBuffer::with_size(320, 1);
+        fb.video_scanline_hires(0, &half_dots(0x20, 0x20), None);
+        let mut overlay = [OverlayPixel {
+            palette_index: 0,
+            opaque: false,
+        }; 256];
+        overlay[255] = OverlayPixel {
+            palette_index: 0x16,
+            opaque: true,
+        };
+        fb.overlay_scanline(0, &overlay);
+        let white = palette_index_to_rgb(0x20);
+        assert_ne!(at(fb.rgba(), 320, 31, 0), white);
+        assert_eq!(at(fb.rgba(), 320, 32, 0), white);
+        assert_eq!(at(fb.rgba(), 320, 287, 0), palette_index_to_rgb(0x16));
+        assert_ne!(at(fb.rgba(), 320, 288, 0), white);
+        let big = fb.hires_picture(fb.rgba()).expect("hi-res");
+        assert_eq!(at(&big, 640, 64, 1), white);
+        assert_eq!(at(&big, 640, 575, 1), palette_index_to_rgb(0x16));
+    }
+
     /// Ticket W37-06: line registers are asked for only while capture is on, and kept per row.
     #[test]
     fn line_register_capture_is_off_until_asked_for() {
@@ -457,6 +784,7 @@ mod tests {
             op,
             fixed,
             main_black: false,
+            direct: None,
         };
         let mut fb = FrameBuffer::with_size(256, 224);
         fb.set_layer_capture(true);
@@ -771,6 +1099,7 @@ mod variable_size_tests {
                     op,
                     fixed: false,
                     main_black: false,
+                    direct: None,
                 };
                 NES_WIDTH
             ]

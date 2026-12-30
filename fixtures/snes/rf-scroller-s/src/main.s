@@ -276,6 +276,12 @@ wait_vblank:
     .a16
     rts
 
+; This looks for the end of the auto-joypad read before the read has begun:
+; it starts 132 to 388 master cycles into vblank ("Controller reading",
+; snes.nesdev.org, warns of that window). In the frames where it starts
+; between the check and the LDA $4218, the pad reads as nothing pressed, here
+; as on the reference emulator (player_x is $018C in both after 600 frames of
+; Right). Left as it is, because rom.sha256 and the replays depend on it.
 read_pad:
     sep #$20
     .a8

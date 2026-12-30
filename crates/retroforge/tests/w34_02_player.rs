@@ -320,8 +320,10 @@ fn rf_scroller_s_snes() {
     // The fixture draws its "player" as nothing (OBJ is off, 128 sprites sit
     // parked in a corner): `player_x` is a variable and
     // the camera follows it. There is no sprite to find; the scroll axis
-    // still gives the orientation.
-    g.script("w4 R230 w20", true);
+    // still gives the orientation. Right is held longer than on the NES
+    // fixture, because this one misses the pad in two frames of five: see
+    // `read_pad` in its source.
+    g.script("w4 R400 w20", true);
     let o = g.tracker.orientation();
     println!(
         "PLAYER rf-scroller-s: no player sprite ({:?}); orientation {o:?}; travel {:?}",

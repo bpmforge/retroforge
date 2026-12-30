@@ -411,19 +411,37 @@ pub fn mode7_character_pixel(vram: &[u8], tile: u8, x: u16, y: u16) -> u8 {
 /// one formula, so the outline a viewer draws cannot disagree with the
 /// picture the renderer produced.
 ///
-/// `cx_fixed` is screen x in 8.8 with `(hofs - x0) * 256` already folded
-/// in; `cy` is the integer screen y with `vofs - y0` folded in. Products
-/// are computed in `i64` because a perfectly ordinary matrix overflows
-/// `i32` — see `render_scanline`'s own doc for the worked example.
+/// `sx_fixed` is screen x in 8.8 and `sy` the integer screen y, both after
+/// flipping. This is fullsnes "SNES PPU Rotation/Scaling", "Formula", with
+/// its two hardware limits: the scroll origin keeps ten bits and a sign
+/// ([`mode7_origin`]), and every product but the per-dot one loses its low
+/// six bits (`AND NOT 3Fh`). Products are computed in `i64` because a
+/// perfectly ordinary matrix overflows `i32` — see `render_scanline`'s own
+/// doc for the worked example.
 #[must_use]
-pub fn mode7_project(m: &crate::ppu::mode7::Mode7, cx_fixed: i32, cy: i32) -> (i32, i32) {
-    let vx = ((i64::from(m.a) * i64::from(cx_fixed)) / 256) as i32
-        + i32::from(m.b) * cy
-        + (i32::from(m.x0) * 256);
-    let vy = ((i64::from(m.c) * i64::from(cx_fixed)) / 256) as i32
-        + i32::from(m.d) * cy
-        + (i32::from(m.y0) * 256);
-    (vx, vy)
+pub fn mode7_project(m: &crate::ppu::mode7::Mode7, sx_fixed: i32, sy: i32) -> (i32, i32) {
+    let org_x = mode7_origin(i32::from(m.hofs) - i32::from(m.x0));
+    let org_y = mode7_origin(i32::from(m.vofs) - i32::from(m.y0));
+    let axis = |along: i16, across: i16, centre: i16| {
+        ((i32::from(along) * org_x) & !0x3F)
+            + ((i32::from(across) * org_y) & !0x3F)
+            + ((i32::from(across) * sy) & !0x3F)
+            + ((i64::from(along) * i64::from(sx_fixed)) >> 8) as i32
+            + i32::from(centre) * 256
+    };
+    (axis(m.a, m.b, m.x0), axis(m.c, m.d, m.y0))
+}
+
+/// fullsnes "Formula": `ORG = (scroll - centre) AND NOT 1C00h, IF ORG<0
+/// THEN ORG=ORG OR 1C00h` — ten bits and a sign. A game whose scroll and
+/// centre are more than 1024 apart relies on the wrap.
+#[must_use]
+pub fn mode7_origin(v: i32) -> i32 {
+    if v < 0 {
+        v | !0x3FF
+    } else {
+        v & 0x3FF
+    }
 }
 
 /// Where the screen's four corners land on the playfield, clockwise from
@@ -442,9 +460,7 @@ pub fn mode7_camera_corners(
     let corner = |sx: u16, sy: u16| {
         let sx = if m.flip_x { width - 1 - sx } else { sx };
         let sy = if m.flip_y { 255 - sy } else { sy };
-        let cy = i32::from(sy) + i32::from(m.vofs) - i32::from(m.y0);
-        let cx_fixed = i32::from(sx) * 256 + ((i32::from(m.hofs) - i32::from(m.x0)) * 256);
-        let (vx, vy) = mode7_project(m, cx_fixed, cy);
+        let (vx, vy) = mode7_project(m, i32::from(sx) * 256, i32::from(sy));
         (vx >> 8, vy >> 8)
     };
     [

@@ -232,3 +232,167 @@ fn vram_readback_returns_the_prefetch_latch_and_reloads_before_incrementing() {
     let _ = b.read(0x00_2139);
     assert_eq!(b.vram_address, before);
 }
+
+/// fullsnes "2115h - VMAIN" gives the three translations as bit patterns;
+/// this checks one address of each against its own table row.
+#[test]
+fn vmain_translation_rotates_the_low_address_bits() {
+    // (VMAIN, address written to $2116/$2117, word the byte lands in)
+    for (vmain, port, word) in [
+        // none
+        (0x80u8, 0b0101_0101_1010_0001u16, 0b0101_0101_1010_0001u16),
+        // aaaaaaaaYYYxxxxx -> aaaaaaaaxxxxxYYY
+        (0x84, 0b0101_0101_1010_0001, 0b0101_0101_0000_1101),
+        // aaaaaaaYYYxxxxxP -> aaaaaaaxxxxxPYYY
+        (0x88, 0b0101_0101_1010_0001, 0b0101_0101_0000_1110),
+        // aaaaaaYYYxxxxxPP -> aaaaaaxxxxxPPYYY
+        (0x8C, 0b0101_0101_1010_0001, 0b0101_0101_0000_1011),
+    ] {
+        let mut b = bus();
+        b.write(0x00_2115, vmain);
+        b.write(0x00_2116, port as u8);
+        b.write(0x00_2117, (port >> 8) as u8);
+        b.write(0x00_2118, 0x12);
+        b.write(0x00_2119, 0x34);
+        let at = usize::from(word) * 2;
+        assert_eq!(b.ppu.vram[at..at + 2], [0x12, 0x34], "VMAIN {vmain:02X}");
+        assert_eq!(b.vram_address, port + 1, "the register is not translated");
+
+        // Reads go through the same translation.
+        b.write(0x00_2116, port as u8);
+        b.write(0x00_2117, (port >> 8) as u8);
+        assert_eq!((b.read(0x00_2139), b.read(0x00_213A)), (0x12, 0x34));
+    }
+}
+
+// ---------------------------------------------------------------------
+// How long a transfer stops the CPU (ticket W43-03)
+// ---------------------------------------------------------------------
+
+use crate::cpu::speed::Cycles;
+use crate::dma::Pause;
+
+/// The worked example of the superfamicom.org wiki, "Timing": three bytes
+/// before a slow or fast CPU cycle, at every phase of the 8-cycle clock.
+#[test]
+fn a_pause_waits_for_the_dma_clock_and_then_for_the_cpus() {
+    // 8 for the channel, 24 for its bytes.
+    let lengths = |next| [0, 2, 4, 6].map(|clock| Pause::new(clock, 8 + 24, next).length());
+    // 2-8 to get to the clock, 8 for the whole transfer, and then up to a
+    // multiple of the CPU's cycle that is never already there.
+    assert_eq!(lengths(6), [54, 48, 48, 48]);
+    assert_eq!(lengths(8), [56, 48, 48, 48]);
+    assert_eq!(lengths(12), [60, 48, 48, 48]);
+    assert_eq!(Pause::NONE.length(), 0);
+}
+
+/// HDMA that comes in the middle of a transfer makes the pause longer by
+/// its own work and overhead; the wait at the end is not paid twice.
+#[test]
+fn hdma_inside_a_transfer_extends_its_pause() {
+    for next in [6, 8, 12] {
+        let mut pause = Pause::new(2, 800, next);
+        let before = pause.length();
+        let more = pause.extend(16);
+        assert_eq!(pause.length(), before + more);
+        assert_eq!(pause.length(), Pause::new(2, 800 + 8 + 16, next).length());
+    }
+}
+
+/// "The CPU gets one more CPU cycle before the pause" (same page).
+#[test]
+fn the_cpu_does_one_more_cycle_before_a_transfer_stops_it() {
+    // `STA $420B` from slow memory: 8 8 8 6, then a `NOP`: 8 6.
+    let sta = Cycles {
+        fetches: 3,
+        fetch: 8,
+        internal: 0,
+        others: 1,
+        other: 6,
+    };
+    let next = [8, 6];
+    // The write asks at the end of the instruction: the `NOP`'s fetch is the
+    // cycle that still runs, and its internal cycle comes after the pause.
+    assert_eq!(sta.stop(30, next), (38, 6));
+    // Asked in the middle of the second fetch, the third still runs.
+    assert_eq!(sta.stop(12, next), (24, 6));
+    assert_eq!(sta.stop(8, next), (16, 8), "on the edge: the next one does");
+}
+
+/// fullsnes "SNES I/O Map": the channel registers hold `$FF` at power-on.
+#[test]
+fn the_channel_registers_read_ff_at_power_on() {
+    let b = bus();
+    for ch in 0..8 {
+        for reg in 0..=0xA {
+            let addr = 0x00_4300 | (ch << 4) | reg;
+            assert_eq!(b.peek(addr), 0xFF, "{addr:06X}");
+        }
+    }
+}
+
+/// Ticket W43-05: "any VRAM writes during horizontal-blank or active-display
+/// will be ignored" (nesdev "PPU registers", VMDATA), and the address steps
+/// all the same. A transfer that starts in time and runs over loses only the
+/// bytes that come too late.
+#[test]
+fn vram_takes_no_writes_while_the_picture_is_drawn() {
+    let mut b = bus();
+    b.write(0x00_2115, 0x80); // step after the high byte
+    let word = |b: &mut SnesBus, value: u16| {
+        b.write(0x00_2118, value as u8);
+        b.write(0x00_2119, (value >> 8) as u8);
+    };
+    b.ppu.forced_blank = false;
+    for (line, address) in [(0, 0), (100, 1), (224, 2), (225, 3), (261, 4)] {
+        b.timing.line = line;
+        assert_eq!(b.vram_address, address);
+        word(&mut b, 0x5A5A);
+        let written = b.ppu.vram_word(address) == 0x5A5A;
+        assert_eq!(written, line >= 225, "line {line}");
+    }
+    b.ppu.forced_blank = true;
+    b.timing.line = 100;
+    word(&mut b, 0x5A5A);
+    assert_eq!(b.ppu.vram_word(5), 0x5A5A);
+
+    // 1364 clocks to a line, 40 of them refresh, 8 to a byte: two lines are
+    // 331 bytes less the channel's own 8 clocks.
+    let mut b = bus();
+    b.write(0x00_2115, 0x80);
+    b.ppu.forced_blank = false;
+    b.timing.line = 260;
+    b.wram[0x0100..0x0300].fill(0x5A);
+    transfer(&mut b, 0x01, 0x18, 0x00_0100, 0x200);
+    assert_eq!(b.vram_address, 0x100);
+    let written = b.ppu.vram.iter().filter(|&&v| v == 0x5A).count();
+    assert_eq!(written, 330);
+}
+
+/// Ticket W43-05, fullsnes "Open Bus for DMA": on its A side a DMA finds no
+/// PPU, joypad or DMA register. The first byte there repeats the last one
+/// that was read, the rest are `$FF`.
+#[test]
+fn dma_does_not_reach_the_registers_on_its_a_side() {
+    let mut b = bus();
+    b.ppu.forced_blank = true;
+    b.write(0x00_2115, 0x80);
+    b.wram[0x1FFE..0x2000].copy_from_slice(&[0x12, 0x34]);
+    transfer(&mut b, 0x01, 0x18, 0x00_1FFE, 0x200);
+    assert_eq!(b.ppu.vram[..5], [0x12, 0x34, 0x34, 0xFF, 0xFF]);
+    assert!(b.ppu.vram[3..0x200].iter().all(|&v| v == 0xFF));
+
+    // Reading $213B would leave the palette's flip-flop on the high byte.
+    b.write(0x00_2121, 0x10);
+    transfer(&mut b, 0x01, 0x18, 0x00_213B, 1);
+    b.write(0x00_2122, 0x11);
+    b.write(0x00_2122, 0x22);
+    assert_eq!(b.ppu.cgram[0x10], 0x2211);
+
+    // The other way: a write to $2121 on the A side goes nowhere.
+    b.write(0x00_2121, 0x20);
+    transfer(&mut b, 0x80, 0x34, 0x00_2121, 1);
+    b.write(0x00_2122, 0x33);
+    b.write(0x00_2122, 0x44);
+    assert_eq!(b.ppu.cgram[0x20], 0x4433);
+}

@@ -431,11 +431,6 @@ impl Envelope {
             _ => {}
         }
     }
-
-    #[must_use]
-    pub fn is_silent(&self) -> bool {
-        self.stage == EnvelopeStage::Release && self.level == 0
-    }
 }
 
 /// Ticket W30-09: how a voice's decoded samples are interpolated up to its
@@ -527,7 +522,9 @@ pub struct Voice {
     pub last_output: i16,
     /// Start of the sample's BRR data in ARAM.
     pub start: u16,
-    /// Where to jump on a looping block's end.
+    /// Where to go on after a block with the end flag. The DSP reads it from
+    /// the directory all the time: a new `SRCN` or `DIR` counts from the next
+    /// loop on (fullsnes, "SNES APU DSP BRR Samples").
     pub loop_addr: u16,
     /// Ticket W30-09: the voice's sample as the MAIN mix hears it — equal to
     /// [`Self::last_output`] unless a non-Gaussian [`Interpolation`] is
@@ -538,6 +535,7 @@ pub struct Voice {
     /// Left/right volume, signed.
     pub vol_left: i8,
     pub vol_right: i8,
+    /// Keyed on, and no sample has ended the note since.
     pub keyed_on: bool,
     /// `$x2`/`$x3` PITCH — 14-bit; $1000 is 1.0 (32 kHz playback).
     pub pitch: u16,
@@ -560,6 +558,9 @@ pub struct Voice {
     index: usize,
     block: Option<BrrBlock>,
     prev: [i16; 2],
+    /// A block with the end flag was begun in this step
+    /// ([`Self::take_end`]).
+    ended: bool,
 }
 
 impl Voice {
@@ -583,16 +584,18 @@ impl Voice {
         self.envelope.key_off();
     }
 
-    /// Is the block the voice is currently playing flagged as the
-    /// sample's last? Drives ENDX (`$7C`).
-    fn hit_end(&self) -> bool {
-        self.block.as_ref().is_some_and(|b| b.end)
+    /// Did the voice begin a block with the end flag since the last call?
+    /// Drives ENDX (`$7C`): "the bit is set at the START of decoding the BRR
+    /// block, not at the end", and once (fullsnes "7Ch - ENDX"), so a program
+    /// that clears it sees the next loop and not the rest of this one. Clay
+    /// Fighter 2 asks for the next piece of a sample by it (W43-04).
+    fn take_end(&mut self) -> bool {
+        std::mem::take(&mut self.ended)
     }
 
-    /// Hard stop, used when a non-looping sample ends.
+    /// What a block with the end flag and no loop flag does to the note.
     fn silence(&mut self) {
         self.keyed_on = false;
-        self.block = None;
         self.envelope.stage = EnvelopeStage::Release;
         self.envelope.level = 0;
     }
@@ -600,9 +603,10 @@ impl Voice {
     /// Produce the next output sample: resampled at the voice's pitch
     /// through the Gaussian filter, then scaled by the envelope.
     ///
-    /// `noise` replaces the BRR source entirely when the voice's noise
-    /// bit is set — the DSP substitutes the shared noise generator for
-    /// the sample stream rather than mixing it in.
+    /// `noise` replaces the sample when the voice's noise bit is set, but
+    /// the sample goes on underneath and its end still ends the note. The
+    /// pitch does not change noise, and it is not interpolated (fullsnes
+    /// "3Dh - NON").
     pub fn next_output(
         &mut self,
         aram: &[u8],
@@ -611,7 +615,7 @@ impl Voice {
         counter: u16,
         interp: Interpolation,
     ) -> i16 {
-        if self.envelope.is_silent() && !self.keyed_on {
+        if self.block.is_none() && !self.keyed_on {
             self.present = 0;
             return 0;
         }
@@ -622,24 +626,22 @@ impl Voice {
         let consumed = next >> 12;
         self.pitch_counter = (next & 0x0FFF) as u16;
         for _ in 0..consumed {
-            let s = if use_noise {
-                noise
-            } else {
-                self.next_raw(aram)
-            };
+            let s = self.next_raw(aram);
             self.history.rotate_left(1);
             self.history[3] = s;
         }
 
+        self.envelope.step(counter);
+        let level = i32::from(self.envelope.level);
+        if level == 0 {
+            self.present = 0;
+            return 0;
+        }
         let filtered = if use_noise {
-            // Noise is not resampled — it is already at the output rate.
-            self.history[3]
+            noise
         } else {
             gaussian(&self.history, self.pitch_counter)
         };
-
-        self.envelope.step(counter);
-        let level = i32::from(self.envelope.level);
         let out = ((i32::from(filtered) * level) >> 11) as i16;
         // Ticket W30-09: the presentation sample. Noise is not resampled,
         // so it has nothing to interpolate.
@@ -652,27 +654,29 @@ impl Voice {
         out
     }
 
-    /// Decode the next raw BRR sample, reading through `aram`.
+    /// Decode the next raw BRR sample, reading through `aram`. This goes on
+    /// after the note has ended: "BRR processing [...] continues even for
+    /// voices in the Release state" (fullsnes "7Ch - ENDX").
     fn next_raw(&mut self, aram: &[u8]) -> i16 {
-        if !self.keyed_on {
-            return 0;
-        }
         if self.block.is_none() || self.index >= 16 {
+            // Looked up when the last block is over, not when it begins: ENDX
+            // tells the program at its beginning, and what it then writes to
+            // `SRCN` is what plays next.
+            if self.block.is_some_and(|b| b.end) {
+                self.cursor = self.loop_addr;
+            }
             let mut raw = [0u8; 9];
             for (i, b) in raw.iter_mut().enumerate() {
                 *b = aram[usize::from(self.cursor.wrapping_add(i as u16)) % aram.len()];
             }
             let decoded = decode_brr(&raw, self.prev);
             self.prev = [decoded.samples[15], decoded.samples[14]];
+            self.cursor = self.cursor.wrapping_add(9);
             if decoded.end {
-                if decoded.loops {
-                    self.cursor = self.loop_addr;
-                } else {
+                self.ended = true;
+                if !decoded.loops {
                     self.silence();
-                    return 0;
                 }
-            } else {
-                self.cursor = self.cursor.wrapping_add(9);
             }
             self.block = Some(decoded);
             self.index = 0;
@@ -1550,14 +1554,14 @@ impl Dsp {
                 } else if self.koff_internal & bit != 0 {
                     self.voices[v].key_off();
                 }
+                let dir = usize::from(self.dir) * 256 + usize::from(self.voices[v].srcn) * 4;
+                let rd = |i: usize| -> u16 {
+                    let n = aram.len().max(1);
+                    u16::from(aram[i % n]) | (u16::from(aram[(i + 1) % n]) << 8)
+                };
+                self.voices[v].loop_addr = rd(dir + 2);
                 if self.kon_internal & bit != 0 {
-                    let dir = usize::from(self.dir) * 256 + usize::from(self.voices[v].srcn) * 4;
-                    let rd = |i: usize| -> u16 {
-                        let n = aram.len().max(1);
-                        u16::from(aram[i % n]) | (u16::from(aram[(i + 1) % n]) << 8)
-                    };
                     self.voices[v].start = rd(dir);
-                    self.voices[v].loop_addr = rd(dir + 2);
                     self.voices[v].key_on();
                     // "If KON, ENDX.x will be cleared in step S7."
                     self.endx_pending &= !bit;
@@ -1581,7 +1585,7 @@ impl Dsp {
                 // pitch, if applicable."
                 self.prev_out = out;
 
-                if self.voices[v].hit_end() {
+                if self.voices[v].take_end() {
                     self.endx_pending |= bit;
                 }
             }

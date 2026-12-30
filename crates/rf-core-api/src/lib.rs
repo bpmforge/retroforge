@@ -51,8 +51,8 @@ pub use rebuild::RebuildStats;
 pub use state_view::{StateReader, StateView, StateWriter};
 pub use triple_buffer::{triple_buffer, TripleBufferReader, TripleBufferWriter};
 pub use video::{
-    ColorMathOp, LineRegisters, Mode7Frame, Mode7Registers, OverlayPixel, PixelLayer, PpuPixel,
-    SubLine, SubPixel,
+    hires_main_dots, ColorMathOp, LineColorChange, LineRegisters, Mode7Frame, Mode7Registers,
+    OverlayPixel, PixelLayer, PpuPixel, SubLine, SubPixel,
 };
 pub use watch::{MemWatch, WatchAccess, WatchSpace, WatchTable, MAX_WATCHES};
 

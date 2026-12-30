@@ -1,27 +1,18 @@
 //! MDMA — general-purpose DMA (ticket W6-02a;
 //! `docs/design/EMULATION_CORES.md` §3.1, §3.2).
 //!
-//! ## Scope, stated because it is deliberately partial
-//!
-//! The acceptance is "MDMA basics **sufficient to boot libSFX fixture
-//! ROMs**"; full DMA/HDMA edge cases are W7 per §3.2. So this implements
-//! the eight channels, the seven transfer patterns, `$420B` triggering
-//! and the byte-by-byte cost — and does **not** implement HDMA, DMA/HDMA
-//! contention, or mid-transfer register writes.
-//!
-//! What it will not do is pretend: [`Dma::run`] transfers real bytes
-//! through the real bus, so a fixture that DMAs a tilemap gets the
-//! tilemap. A stub that cleared `$420B` and moved nothing would boot the
-//! same ROMs and report the same success while copying nothing at all.
+//! The eight channels, the transfer patterns and the time a transfer takes.
+//! The bytes move in `SnesBus::service_dma` and `SnesBus::hdma_run_line`.
 //!
 //! ## Cost
 //!
 //! 8 master cycles per byte, plus 8 for channel setup (§3.1). Returned
 //! rather than applied, because the CPU owns the clock and the bus should
-//! not silently advance it.
+//! not silently advance it; [`Pause`] turns that work into the time the
+//! CPU stands still.
 
 /// One DMA channel's registers (`$43x0`-`$43xB`).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct Channel {
     /// `$43x0` DMAPn — direction (bit 7), addressing mode, transfer
     /// pattern (bits 0-2).
@@ -47,6 +38,25 @@ pub struct Channel {
     /// Whether the current line should transfer (the repeat flag,
     /// resolved).
     pub do_transfer: bool,
+}
+
+impl Default for Channel {
+    /// As at power-on: every register reads `$FF` (fullsnes "SNES I/O
+    /// Map", `$43x0`-`$43xB`: "(FFh)"). It shows when a game switches HDMA
+    /// on in the middle of the very first frame.
+    fn default() -> Self {
+        Self {
+            control: 0xFF,
+            b_address: 0xFF,
+            a_address: 0xFF_FFFF,
+            count: 0xFFFF,
+            indirect_bank: 0xFF,
+            table_addr: 0xFFFF,
+            line_counter: 0xFF,
+            hdma_done: false,
+            do_transfer: false,
+        }
+    }
 }
 
 impl Channel {
@@ -100,6 +110,61 @@ pub struct Dma {
 pub const CYCLES_PER_BYTE: u64 = 8;
 /// Master cycles charged once per active channel.
 pub const CYCLES_PER_CHANNEL: u64 = 8;
+/// Master cycles charged once for a whole transfer.
+pub const OVERHEAD: u64 = 8;
+/// Transfers run on a clock of this many master cycles, counted from reset.
+pub const CLOCK: u64 = 8;
+/// Master cycles to load an indirect address (superfamicom.org wiki, "DMA
+/// and HDMA": "16 master cycles are taken to load it").
+pub const HDMA_INDIRECT_LOAD: u64 = 16;
+
+/// The time the CPU stands still for a transfer.
+///
+/// superfamicom.org wiki, "Timing": "after the pause, wait 2-8 master
+/// cycles to reach a whole multiple of 8 master cycles since reset. Then
+/// perform the DMA: 8 master cycles overhead and 8 master cycles per byte
+/// per channel, and an extra 8 master cycles overhead for the whole thing.
+/// Then wait 2-8 master cycles to reach a whole number of CPU Clock cycles
+/// since the pause", 0 not being an option for either wait. The same holds
+/// for HDMA. Checked against the reference with test cartridges
+/// (docs/TESTING.md, W43).
+#[derive(Debug, Clone, Copy)]
+pub struct Pause {
+    /// Master cycles up to the end of the transfer's own work.
+    held: u64,
+    /// Length of the CPU's next cycle.
+    next: u64,
+}
+
+impl Pause {
+    /// No transfer, no pause.
+    pub const NONE: Self = Self { held: 0, next: 1 };
+
+    /// A pause that starts at `clock`, counted from reset, for `work` master
+    /// cycles of channel setup and bytes, before a CPU cycle of `next`.
+    #[must_use]
+    pub fn new(clock: u64, work: u64, next: u64) -> Self {
+        let held = CLOCK - clock % CLOCK + OVERHEAD + work;
+        Self { held, next }
+    }
+
+    /// Master cycles until the CPU goes on.
+    #[must_use]
+    pub fn length(&self) -> u64 {
+        match self.held {
+            0 => 0,
+            held => (held / self.next + 1) * self.next,
+        }
+    }
+
+    /// HDMA takes the bus from the transfer for `work` cycles; returns how
+    /// much longer the pause gets.
+    pub fn extend(&mut self, work: u64) -> u64 {
+        let before = self.length();
+        self.held += OVERHEAD + work;
+        self.length() - before
+    }
+}
 
 impl Channel {
     /// Serialise one channel (ticket W7-09).

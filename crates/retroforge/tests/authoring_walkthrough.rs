@@ -85,10 +85,10 @@ fn walkthrough_annotate_export_decode_validate_golden() {
         ram(0x6029, 2, "u16", "player_x"),
         ram(0x602B, 2, "u16", "camera_x"),
         ram(0x602D, 1, "u8", "columns_streamed"),
-        rom(0x11CD, 16, "bytes", "metatile_table", Some(4)),
-        rom(0x11DD, 4, "bytes", "collision_table", None),
-        rom(0x11E9, 48, "bytes", "level_column_offset", Some(48)),
-        rom(0x1219, 246, "bytes", "level_rle_data", None),
+        rom(0x11D7, 16, "bytes", "metatile_table", Some(4)),
+        rom(0x11E7, 4, "bytes", "collision_table", None),
+        rom(0x11F3, 48, "bytes", "level_column_offset", Some(48)),
+        rom(0x1223, 246, "bytes", "level_rle_data", None),
     ];
     let annotate = t.elapsed();
 
@@ -116,7 +116,7 @@ fn walkthrough_annotate_export_decode_validate_golden() {
 kind = "metatile_screens"
 
 [decode.metatile]
-table = 0x11CD
+table = 0x11D7
 size = 4
 
 [decode.screens]
@@ -125,7 +125,7 @@ height = 14
 order = "column_rle"
 
 [decode.collision]
-table = 0x11DD
+table = 0x11E7
 bits = "solid,platform,hazard"
 "#;
     let authored = format!("{skeleton}\n{decode_section}");

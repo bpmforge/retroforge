@@ -93,12 +93,10 @@ pub fn original_rgba_with_math(
         let palette = palettes.get(row).and_then(Option::as_ref);
         let sub = subs.get(row).and_then(Option::as_ref);
         for (x, px) in line.iter().enumerate() {
-            let [r, g, b] = match (
-                palette,
-                sub.and_then(|s| Some((s.pixels.get(x)?, s.fixed_color))),
-            ) {
-                (Some(p), Some((sp, fixed))) => p.rgb_with_math(px.palette_index, sp, fixed),
-                _ => crate::palette::resolve_index(px.palette_index, palette),
+            let sub = sub.and_then(|s| Some((s.pixels.get(x)?, s.fixed_color)));
+            let [r, g, b] = match palette {
+                Some(p) => p.dot(px, x, line.len(), sub),
+                None => crate::palette::palette_index_to_rgb(px.palette_index),
             };
             out.extend_from_slice(&[r, g, b, 0xFF]);
         }

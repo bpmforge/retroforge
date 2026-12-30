@@ -76,6 +76,9 @@ fn an_edit_committed_while_paused_reaches_the_machine_and_one_sent_running_does_
         mem.poke = Some((0x0010, 0xAB));
         mem.status = None;
     }
+    // The panel hands its edit to the core when it is next drawn. Stepping
+    // before that would show the memory as it was before the edit.
+    harness.run_steps(1);
     // A paused core sends no frames, so the panel's snapshot only
     // refreshes when the session advances — step one scanline, the
     // smallest advance a paused debugger makes.
