@@ -54,8 +54,9 @@
 //!   true cycle count. A multiply therefore finishes in the same number of
 //!   instructions as before, so a game's wait-N-NOPs idiom stays correct.
 //! - The **SA-1 and Super FX** keep their own multipliers; their credit is
-//!   the scaled master time (`scaled + dma`), so a faster 65816 does not
-//!   starve them: per master second they still run what they always did.
+//!   the scaled master time with DMA, HDMA and refresh, so a faster 65816
+//!   does not starve them: per master second they still run what they
+//!   always did.
 //!
 //! ### Why not the other candidate: extra CPU-only time in vblank
 //!
@@ -77,7 +78,9 @@
 use rf_cart::{CartError, Cartridge, SnesMapMode};
 
 use crate::bus::SnesBus;
+use crate::cpu::speed::{Cycles, FAST, SLOW};
 use crate::cpu::{access_cycles, Cpu, CpuBus};
+use crate::dma::Pause;
 
 /// A whole SNES.
 pub struct SnesSystem {
@@ -87,13 +90,23 @@ pub struct SnesSystem {
     pub master_cycles: u64,
     /// An NMI edge seen but not yet dispatched.
     pub(crate) pending_nmi: bool,
-    /// The vblank NMI edge seen this instruction, dispatched after the
-    /// NEXT one (ticket W14-38): fullsnes "SNES Interrupts" says the
-    /// internal NMI flag is executed "around after the next opcode", not
-    /// at the end of the instruction that raised it. Between the two the
-    /// `$4210` flag is already readable, which is the window a
-    /// `LDA $4210 / BPL` wait loop needs to ever see it.
+    /// An NMI edge too close to the end of an instruction for the CPU to
+    /// see it there: dispatched after the next one (fullsnes "SNES
+    /// Interrupts": the internal NMI flag is executed "around after the
+    /// next opcode"; [`Self::pass_time`] has the exact rule).
     pub(crate) nmi_hold: bool,
+    /// The same for the H/V timer's flag, which is up but not yet seen.
+    pub(crate) irq_hold: bool,
+    /// Master cycles `WAI` still takes after the flag that ends it. Zero
+    /// between steps.
+    wake_cycles: u64,
+    /// How long before the end of the time last passed an interrupt flag
+    /// rose in it.
+    flag_age: u64,
+    /// The next row of the picture to hand out, and the frame it is in
+    /// ([`Self::take_drawn_row`]). Not saved: a restored machine starts at
+    /// row 0.
+    next_row: (u64, u16),
     /// Diagnostic only, not part of save state (ticket W14-24): the most
     /// recently executed instruction's bus-access count and the master
     /// cycles charged for it. Exists so a probe can measure exactly what
@@ -192,6 +205,10 @@ impl SnesSystem {
             master_cycles: 0,
             pending_nmi: false,
             nmi_hold: false,
+            irq_hold: false,
+            wake_cycles: 0,
+            flag_age: u64::MAX,
+            next_row: (0, 0),
             last_instr_accesses: 0,
             last_instr_master_cycles: 0,
             gsu_clock_multiplier: 1,
@@ -203,7 +220,6 @@ impl SnesSystem {
             rebuild: None,
             sa1_obs: crate::rebuild::sa1::Sa1Obs::default(),
         };
-        system.bus.fast_rom = header.fast_rom;
         // DSP-1 HLE (ticket W14-19; D-010, FR-CORE-038): `rf-cart`
         // (W14-18) already parsed the chip's bus window from the header;
         // this is the one place that turns it into a running chip. Every
@@ -234,11 +250,7 @@ impl SnesSystem {
         }
         // CX4 (ticket W19-02): `rf-cart` already identified the chip from
         // the header's chipset byte + extended-header sub-type; this wires
-        // up the register window/CX4RAM/CX4ROM state. The CX4's own
-        // program never executes (see `crate::cx4`'s module doc for why
-        // fullsnes's chapter does not document enough to run it) — the
-        // SNES CPU runs the cart's SNES-side code alone, same starting
-        // point SA-1/GSU slice 1 gave those chips.
+        // up the register window, CX4RAM and the processor.
         if matches!(header.coprocessor, rf_cart::Coprocessor::Cx4) {
             system.bus.install_cx4();
         }
@@ -330,6 +342,10 @@ impl SnesSystem {
             master_cycles: 0,
             pending_nmi: false,
             nmi_hold: false,
+            irq_hold: false,
+            wake_cycles: 0,
+            flag_age: u64::MAX,
+            next_row: (0, 0),
             last_instr_accesses: 0,
             last_instr_master_cycles: 0,
             gsu_clock_multiplier: 1,
@@ -357,15 +373,20 @@ impl SnesSystem {
         let hi = self.bus.read(0x00_FFFD);
         self.cpu.pc = u16::from(lo) | (u16::from(hi) << 8);
         self.cpu.pbr = 0;
-        self.master_cycles = 0;
+        self.master_cycles = crate::timing::RESET_CYCLES;
         self.pending_nmi = false;
         self.nmi_hold = false;
+        self.irq_hold = false;
+        self.wake_cycles = 0;
         self.cpu_overclock_remainder = 0;
         self.idle.clear();
         if let Some(sa1) = self.bus.sa1.as_mut() {
             sa1.idle.clear();
         }
-        self.bus.timing = crate::timing::Timing::new();
+        self.bus.timing = crate::timing::Timing::with_region(self.bus.timing.region);
+        self.bus.timing.line_cycles = crate::timing::RESET_CYCLES;
+        self.bus.owe_apu(crate::timing::APU_RESET_LEAD);
+        self.restart_rows();
         if let Some(x) = self.rebuild.as_deref_mut() {
             x.reset_frames();
         }
@@ -386,6 +407,10 @@ impl SnesSystem {
         self.bus.sa1_rom_contended = false;
         self.bus.sa1_bwram_contended = false;
         let fast_rom = self.bus.fast_rom;
+        // The CPU looks at its interrupt inputs before the last cycle of an
+        // instruction, so what an instruction does to the I flag in that
+        // cycle counts from the next one on (see `irq_masked` below).
+        let masked_before = self.cpu.flag(crate::cpu::flags::I);
         // Captured BEFORE `Cpu::step`, not after: an instruction that
         // itself halts the CPU (`WAI`/`STP`) must still be charged its
         // own real cycles (ticket W14-39's `internal_cycles` among them)
@@ -408,6 +433,7 @@ impl SnesSystem {
         // Ticket W36-08b: the executor's pre-step half, likewise peeks only.
         let rebuilding = self.rebuild_before();
         let mut counting = crate::cpu::AccessCost::new(&mut self.bus, fast_rom);
+        counting.clock_multiplier = self.cpu_clock_multiplier;
         let result = self.cpu.step(&mut counting);
         // **A HALTED CPU STILL BURNS TIME** (ticket W7-15).
         //
@@ -451,7 +477,15 @@ impl SnesSystem {
             counting.master_cycles + internal
         };
         let writes = counting.writes;
-        self.last_instr_accesses = counting.accesses;
+        let (opcode, last_cycle) = (counting.opcode, counting.last_cycle());
+        let cycles = if was_halted {
+            Cycles::IDLE
+        } else {
+            counting.cycles(self.cpu.internal_cycles)
+        };
+        let accesses = counting.accesses;
+        let full_price = was_halted || counting.apu_port_accesses > 0;
+        self.last_instr_accesses = accesses;
         // The instruction's own cost at the console's real clock, whatever
         // the CPU multiplier: this is what the probes measure.
         self.last_instr_master_cycles = spent;
@@ -462,14 +496,7 @@ impl SnesSystem {
         // An instruction that touches the APU I/O ports is also charged at
         // the real clock (`speed::is_apu_port`): the CPU-to-SPC700
         // handshake keeps the relative timing it has at 100%.
-        let scaled =
-            if was_halted || self.cpu_clock_multiplier <= 1 || counting.apu_port_accesses > 0 {
-                spent
-            } else {
-                let total = self.cpu_overclock_remainder + spent;
-                self.cpu_overclock_remainder = total % self.cpu_clock_multiplier;
-                total / self.cpu_clock_multiplier
-            };
+        let scaled = self.at_cpu_clock(spent, full_price);
         // Ticket W30-08: the idle observer, fed values already computed, in
         // master-clock cycles (`scaled`), so idle time is real console time.
         self.idle.observe(
@@ -479,8 +506,6 @@ impl SnesSystem {
             writes,
             was_waiting || (self.cpu.stopped && self.cpu.wai),
         );
-        self.master_cycles += scaled;
-
         // The math unit is "clocked by the CPU Clock" (fullsnes "SNES
         // Maths Multiply/Divide": "one needs the same amount of 'wait'
         // opcodes no matter if the CPU Clock is 3.5MHz or 2.6MHz") — a
@@ -499,7 +524,7 @@ impl SnesSystem {
         let math_cycles = if was_halted {
             1
         } else {
-            counting.accesses + u64::from(self.cpu.internal_cycles)
+            accesses + u64::from(self.cpu.internal_cycles)
         };
         // Ticket W36-08: the recorder's post-step half (the `counting`
         // borrow of the bus ends above). The CPU still holds the state the
@@ -511,61 +536,26 @@ impl SnesSystem {
             self.rebuild_after(before);
         }
         self.bus.tick_math(math_cycles as u32);
-        // The APU accrues debt with every master cycle the CPU spends —
-        // DMA included, because a transfer stalls the CPU and not the
-        // sound chip — and is settled at the end of every instruction
-        // (ticket W14-09; EMULATION_CORES.md §1, catch-up to the master
-        // cycle). It is never a free-running thread, but it was never
-        // meant to run only while the CPU stares at a port either.
-        self.bus.apu_debt += scaled;
-        let dma_cycles = self.bus.service_dma();
-        self.master_cycles += dma_cycles;
-        self.bus.apu_debt += dma_cycles;
-        // Ticket W37-00b: the per-scanline WRAM refresh stalls the bus (the
-        // CPU and DMA) for `REFRESH_CYCLES` at `REFRESH_AT` of every line;
-        // charged to whatever instruction or transfer spans that point.
-        // Without it the S-CPU ran about 2.9% fast (40 of 1364 master
-        // cycles per line), enough that a multi-frame load finished a frame
-        // early against a reference emulator and input movies drifted.
-        let refresh =
-            crate::timing::refresh_stall(self.bus.timing.line_cycles, scaled + dma_cycles);
-        self.master_cycles += refresh;
-        self.bus.apu_debt += refresh;
-        self.bus.catch_up_apu();
-
-        // Advance the frame clock by everything this instruction spent,
-        // DMA included — DMA halts the CPU but the raster keeps going,
+        // An interrupt the last instruction was too late to see.
+        let held_nmi = std::mem::take(&mut self.nmi_hold);
+        // DMA halts the CPU but the raster and the sound chip keep going,
         // and a model that froze time during a transfer would let a game
         // DMA through vblank without ever leaving it.
-        let irq_mode = self.bus.nmitimen.irq_mode();
-        let auto_joypad = self.bus.nmitimen.auto_joypad();
-        let timer = self.bus.irq;
-        // $2133's overscan bit moves the vblank boundary, and Timing owns
-        // that boundary while the PPU owns the register. Pushed here, once
-        // per write, rather than read every tick.
-        if self.bus.ppu.overscan_changed {
-            self.bus.ppu.overscan_changed = false;
-            let overscan = self.bus.ppu.setini.overscan;
-            self.bus.timing.set_overscan(overscan);
-        }
-        let mut left = scaled + dma_cycles + refresh;
-        let mut vblank_started = false;
-        // Law 8: every pass takes at least one cycle off `left`, and HDMA
-        // adds back at most 466 cycles per line and 210 per frame, less
-        // than the 1364 a line takes off.
-        while left > 0 {
-            let events = self
-                .bus
-                .timing
-                .advance(&mut left, auto_joypad, |dot, line| {
-                    timer.matches(irq_mode, dot, line)
-                });
-            vblank_started |= events.vblank_started;
-            let stall = self.line_events(events);
-            self.master_cycles += stall;
-            self.bus.apu_debt += stall;
-            left += stall;
-        }
+        let pause = match self.bus.service_dma() {
+            0 => Pause::NONE,
+            work => {
+                let (stop, next) = cycles.stop(scaled, self.next_cycles());
+                Pause::new(self.master_cycles + stop, work, next)
+            }
+        };
+        let first_idle = self.bus.timing.tail(scaled, pause.length(), internal);
+        let mut elapsed = self.pass_time(scaled, pause, last_cycle, cycles);
+        // An instruction that is only its opcode spends its first internal
+        // cycle fetching when an interrupt is waiting, at the price of a
+        // fetch (measured, docs/TESTING.md, W43).
+        let refetch = accesses == 1
+            && !was_halted
+            && self.flag_age >= first_idle + crate::timing::INTERRUPT_SETUP;
 
         // Delivery. NMI is edge-triggered on the vblank transition and
         // ignores the I flag; IRQ is level-ish and masked by it.
@@ -624,27 +614,22 @@ impl SnesSystem {
         // the enable-edge rule; the census only ever regressed under it.
         // See `docs/TESTING.md`'s dated entry for the full census diff.
         //
-        // W14-38: the flag-edge dispatch itself is taken one opcode AFTER
-        // the instruction that raised the flag. fullsnes "SNES Interrupts"
-        // (the internal NMI flag "gets cleared when the NMI gets executed,
-        // which should happen around after the next opcode"). Lagoon,
-        // Phalanx, Goal!, Zool (Beta) sit in `LDA $4210 / BPL` with NMI
-        // enabled while their handler also reads `$4210`; NMI at the end
-        // of the raising instruction let the handler always consume the
-        // flag first, so those loops never left. The edge cases the
-        // enable-edge tickets recorded (Terminator, Super Black Bass,
-        // Magical Drop II) all concern `$4200` writes, which this does not
-        // touch: the flag edge is still the only dispatch source.
-        if self.nmi_hold {
-            self.nmi_hold = false;
-            // Enable is re-checked at dispatch: a `$4200` write that
-            // cleared bit 7 inside the window cancels it.
-            if self.bus.nmitimen.nmi_enabled() {
-                self.pending_nmi = true;
-            }
-        }
-        if vblank_started && self.bus.nmitimen.nmi_enabled() {
-            self.nmi_hold = true;
+        // W14-38, refined by W43-03: the dispatch comes after the
+        // instruction that was running when the flag rose if the flag was
+        // up early enough before its last cycle, else after the next one
+        // ([`Self::pass_time`]). Lagoon, Phalanx, Goal!, Zool (Beta) sit in
+        // `LDA $4210 / BPL` with NMI enabled while their handler also reads
+        // `$4210`: they leave the loop when the flag rises just before the
+        // `LDA` reads it, which [`crate::timing::Timing::read_rdnmi`] sees.
+        // The edge cases the enable-edge tickets recorded (Terminator,
+        // Super Black Bass, Magical Drop II) all concern `$4200` writes,
+        // which this does not touch: the flag edge is still the only
+        // dispatch source.
+        //
+        // Enable is re-checked at dispatch: a `$4200` write that cleared
+        // bit 7 inside the window cancels it.
+        if held_nmi && self.bus.nmitimen.nmi_enabled() {
+            self.pending_nmi = true;
         }
         // Ticket W17-02 acceptance #3: "the SNES CPU's IRQ line ORed with
         // the SA-1-raised IRQ". `$2209` bit 7 (SCNT) is a second, level
@@ -666,43 +651,43 @@ impl SnesSystem {
         // doc), so this is always `false` in practice until W18-02+, but
         // the OR plumbing itself is what this ticket's acceptance pins.
         let gsu_irq_to_snes = self.bus.gsu.as_ref().is_some_and(|g| g.regs.irq_pending());
+        let irq = (self.bus.irq.fired && !self.irq_hold) || sa1_irq_to_snes || gsu_irq_to_snes;
+        // `CLI`, `SEI`, `PLP`, `REP` and `SEP` change the I flag in their
+        // last cycle, after the CPU has looked: one more instruction runs
+        // before the change counts (measured, docs/TESTING.md, W43). `RTI`
+        // restores the flags early enough.
+        let irq_masked = if matches!(opcode, 0x58 | 0x78 | 0x28 | 0xC2 | 0xE2) {
+            masked_before
+        } else {
+            self.cpu.flag(crate::cpu::flags::I)
+        };
         let resume = self.rebuild_resume_point();
+        let mut entry = 0;
         if self.pending_nmi {
             self.pending_nmi = false;
             // `$2209` bit 4 optionally redirects the SNES's own NMI vector
             // to `$220C`/`$220D` (fullsnes "...on SA-1 Side": this is a
             // vector override, not a second NMI source — the SNES's own
             // vblank NMI is still what fires).
-            match self
+            let vector = self
                 .bus
                 .sa1
                 .as_ref()
-                .and_then(|s| s.regs.snes_nmi_vector_override())
-            {
-                Some(vector) => self.cpu.interrupt_to_vector(&mut self.bus, vector),
-                None => self.cpu.interrupt(&mut self.bus, true),
-            }
+                .and_then(|s| s.regs.snes_nmi_vector_override());
+            entry = self.enter_interrupt(true, vector);
             self.coverage_note_interrupt(rf_core_api::InterruptKind::Nmi);
             self.rebuild_note_interrupt(resume);
-        } else if (self.bus.irq.fired || sa1_irq_to_snes || gsu_irq_to_snes)
-            && !self.cpu.flag(crate::cpu::flags::I)
-        {
+        } else if irq && !irq_masked {
             // Same override rule as NMI above, for `$2209` bit 6 / `$220E`-`$220F`.
-            match self
+            let vector = self
                 .bus
                 .sa1
                 .as_ref()
-                .and_then(|s| s.regs.snes_irq_vector_override())
-            {
-                Some(vector) => self.cpu.interrupt_to_vector(&mut self.bus, vector),
-                None => self.cpu.interrupt(&mut self.bus, false),
-            }
+                .and_then(|s| s.regs.snes_irq_vector_override());
+            entry = self.enter_interrupt(false, vector);
             self.coverage_note_interrupt(rf_core_api::InterruptKind::Irq);
             self.rebuild_note_interrupt(resume);
-        } else if (self.bus.irq.fired || sa1_irq_to_snes || gsu_irq_to_snes)
-            && self.cpu.flag(crate::cpu::flags::I)
-            && self.cpu.wai
-        {
+        } else if irq && self.cpu.wai {
             // W14-28: an IRQ that is masked by `I` is never dispatched
             // (the branch above), but per the WDC W65C816S datasheet
             // `WAI` does not wait for a *dispatched* interrupt -- it
@@ -722,13 +707,29 @@ impl SnesSystem {
             self.cpu.stopped = false;
             self.cpu.wai = false;
         }
+        let mut wake = std::mem::take(&mut self.wake_cycles);
+        if entry > 0 && refetch {
+            let next = (u32::from(start_pc.0) << 16) | u32::from(start_pc.1);
+            wake += u64::from(access_cycles(next, fast_rom) - crate::cpu::speed::FAST);
+        }
+        if entry + wake > 0 {
+            let spent = self.at_cpu_clock(entry + wake, false);
+            // Close enough to what an entry does: all but one of its cycles
+            // are accesses, most of them to slow memory.
+            let cycles = Cycles {
+                fetches: (spent / u64::from(SLOW)) as u8,
+                fetch: SLOW,
+                ..Cycles::default()
+            };
+            elapsed += self.pass_time(spent, Pause::NONE, u64::from(SLOW), cycles);
+        }
 
         // Ticket W17-02 acceptance #2: interleave the SA-1 on the master
-        // clock this instruction (DMA included, the same "spent" total the
-        // raster above advances by) rather than running it on its own,
+        // clock this instruction (the same `elapsed` total the raster above
+        // advances by) rather than running it on its own,
         // unsynchronised loop. Credit never accumulates while Reset is
         // held — see `Sa1State::credit`'s doc — so this loop's iteration
-        // count is bounded by `(spent + dma_cycles) * sa1_clock_multiplier / 2` (the cheapest
+        // count is bounded by `elapsed * sa1_clock_multiplier / 2` (the cheapest
         // possible SA-1 access cost), which proves it terminates without
         // an artificial cap (law 8): `cost` is always at least 2 UNLESS
         // Wait holds the core (`Sa1State::step` then returns 0 having done
@@ -738,7 +739,7 @@ impl SnesSystem {
         // is exactly the memory-bomb shape law 8 warns about, so the Wait
         // check runs every pass, before the loop would ever see a second
         // zero-cost iteration.
-        let master_this_step = scaled + dma_cycles;
+        let master_this_step = elapsed;
         // Disjoint field borrows (`bus.rom` alongside `bus.sa1`), not a
         // clone of a multi-megabyte ROM every instruction.
         let dot = self.bus.timing.dot();
@@ -791,8 +792,7 @@ impl SnesSystem {
 
         // Ticket W18-04 (D-014, slice 4 of 5): interleave the GSU on the
         // master clock exactly like SA-1's credit loop above — same
-        // `master_this_step` total (the 65C816 instruction plus its
-        // MDMA/HDMA). `bus.rom` is borrowed the same disjoint-field way
+        // `master_this_step` total. `bus.rom` is borrowed the same disjoint-field way
         // the SA-1 loop above already borrows it alongside `bus.sa1`.
         if let Some(gsu) = bus.gsu.as_mut() {
             // Ticket W30-01: the overclock is applied here, to the credit,
@@ -801,14 +801,154 @@ impl SnesSystem {
             gsu.run_credited(&bus.rom, master_this_step * self.gsu_clock_multiplier);
         }
 
+        if let Some(cx4) = bus.cx4.as_mut() {
+            let master_hz = bus.timing.region.master_clock_hz();
+            cx4.run(&bus.rom, master_this_step, master_hz);
+        }
+
         result
+    }
+
+    /// `spent` master cycles of CPU work as the rest of the machine sees
+    /// them (ticket W30-08): at CPU clock multiplier m it is `spent / m`,
+    /// with the remainder carried so no time is lost.
+    fn at_cpu_clock(&mut self, spent: u64, full_price: bool) -> u64 {
+        if full_price || self.cpu_clock_multiplier <= 1 {
+            return spent;
+        }
+        let total = self.cpu_overclock_remainder + spent;
+        self.cpu_overclock_remainder = total % self.cpu_clock_multiplier;
+        total / self.cpu_clock_multiplier
+    }
+
+    /// Lengths of the CPU's next two cycles: the opcode fetch and what
+    /// follows it. Peeks only.
+    fn next_cycles(&self) -> [u8; 2] {
+        if self.cpu.stopped {
+            return [FAST; 2];
+        }
+        let at = (u32::from(self.cpu.pbr) << 16) | u32::from(self.cpu.pc);
+        let fetch = access_cycles(at, self.bus.fast_rom);
+        if crate::cpu::speed::is_one_byte(self.bus.peek(at)) {
+            [fetch, FAST]
+        } else {
+            [fetch, fetch]
+        }
+    }
+
+    /// Push the return address and go to the handler; returns the master
+    /// cycles that takes. WDC W65C816S datasheet, table 5-7 "Hardware
+    /// Interrupts": a discarded opcode fetch, an internal cycle, the pushes
+    /// (the program bank in native mode only) and the vector's two bytes.
+    fn enter_interrupt(&mut self, nmi: bool, vector: Option<u16>) -> u64 {
+        let fast_rom = self.bus.fast_rom;
+        let next = (u32::from(self.cpu.pbr) << 16) | u32::from(self.cpu.pc);
+        let mut cost = u64::from(access_cycles(next, fast_rom)) + u64::from(FAST);
+        let mut counting = crate::cpu::AccessCost::new(&mut self.bus, fast_rom);
+        match vector {
+            Some(target) => {
+                self.cpu.interrupt_to_vector(&mut counting, target);
+                cost += 2 * u64::from(SLOW);
+            }
+            None => self.cpu.interrupt(&mut counting, nmi),
+        }
+        cost + counting.master_cycles
+    }
+
+    /// Let `cpu` master cycles of the CPU's own work go by, and after them
+    /// the `pause` in which a transfer held it. Returns the time that
+    /// really passed: the WRAM refresh (ticket W37-00b: the CPU and DMA
+    /// stop for [`crate::timing::REFRESH_CYCLES`] of every line; without it
+    /// the S-CPU ran about 2.9% fast) and HDMA come on top.
+    ///
+    /// `last_cycle` is the length of the CPU's last cycle: an interrupt flag
+    /// that rises less than [`crate::timing::INTERRUPT_SETUP`] before it is
+    /// held for one more instruction. `cycles` is that work cycle by cycle.
+    fn pass_time(&mut self, cpu: u64, mut pause: Pause, last_cycle: u64, cycles: Cycles) -> u64 {
+        let dma = pause.length();
+        // $2133 lives in the PPU, but its overscan bit moves the vblank
+        // boundary and its interlace bit the end of the frame. The first is
+        // pushed once per write.
+        if self.bus.ppu.overscan_changed {
+            self.bus.ppu.overscan_changed = false;
+            let overscan = self.bus.ppu.setini.overscan;
+            self.bus.timing.set_overscan(overscan);
+        }
+        self.bus.timing.interlace = self.bus.ppu.setini.interlace;
+        self.bus.timing.ahead = 0;
+
+        let in_time = self.bus.timing.tail(cpu, dma, last_cycle) + crate::timing::INTERRUPT_SETUP;
+        let mut left = cpu + dma;
+        let mut elapsed = left;
+        self.master_cycles += left;
+        // The APU accrues debt with every master cycle, DMA included,
+        // because a transfer stalls the CPU and not the sound chip
+        // (EMULATION_CORES.md §1, catch-up to the master cycle). What a
+        // register access has already paid is taken off.
+        let paid = std::mem::take(&mut self.bus.apu_prepaid);
+        self.bus.owe_apu(left - paid);
+        self.bus.catch_up_apu();
+
+        let irq_mode = self.bus.nmitimen.irq_mode();
+        let auto_joypad = self.bus.nmitimen.auto_joypad();
+        let timer = self.bus.irq;
+        let last_line = self.bus.timing.lines_per_frame() - 1;
+        self.irq_hold = false;
+        self.flag_age = u64::MAX;
+        // Law 8: every pass takes at least one cycle off `left`, and HDMA
+        // and the refresh add back at most 512 cycles per line and 216 per
+        // frame, less than the 1364 a line takes off.
+        while left > 0 {
+            let events = self
+                .bus
+                .timing
+                .advance(&mut left, |line| timer.position(irq_mode, line, last_line));
+            if events.vblank_started && auto_joypad {
+                let clock = self.master_cycles - left;
+                self.bus.timing.start_auto_joypad(clock);
+            }
+            let nmi = events.nmi && self.bus.nmitimen.nmi_enabled();
+            if nmi || events.irq {
+                self.flag_age = left + self.bus.timing.refresh_stall(left);
+            }
+            if (nmi || events.irq) && self.cpu.wai {
+                // `WAI` looks every cycle, and goes on after one more. Two
+                // cycles from the next one, or from the one after if the
+                // flag rose too close to it.
+                let cycle = u64::from(crate::cpu::speed::FAST);
+                let late = left < crate::timing::INTERRUPT_SETUP;
+                self.wake_cycles = cycle * (2 + u64::from(late));
+                self.pending_nmi |= nmi;
+            } else {
+                self.pending_nmi |= nmi && self.flag_age >= in_time;
+                self.nmi_hold |= nmi && self.flag_age < in_time;
+                self.irq_hold |= events.irq && self.flag_age < in_time;
+            }
+            let stall = match self.line_events(events) {
+                0 if events.refresh => crate::timing::REFRESH_CYCLES,
+                0 => 0,
+                // It takes the bus from a transfer that already has it.
+                work if left < pause.length() => pause.extend(work),
+                work => {
+                    let asked = cpu.saturating_sub(left - pause.length());
+                    let (stop, next) = cycles.stop(asked, self.next_cycles());
+                    let clock = self.master_cycles - left + stop.saturating_sub(asked);
+                    Pause::new(clock, work, next).length()
+                }
+            };
+            self.master_cycles += stall;
+            self.bus.owe_apu(stall);
+            left += stall;
+            elapsed += stall;
+        }
+        elapsed
     }
 
     /// What happens at one stop of the beam: a line starting, HDMA at the
     /// end of it, vblank, the auto-joypad window closing. Returns the
-    /// master cycles HDMA stole from the CPU.
+    /// master cycles HDMA works.
     fn line_events(&mut self, events: crate::timing::Events) -> u64 {
-        let mut stall = 0;
+        let mut work = 0;
         if events.irq {
             self.bus.irq.fired = true;
         }
@@ -820,7 +960,12 @@ impl SnesSystem {
             if let Some(sa1) = self.bus.sa1.as_mut() {
                 sa1.idle.frame_boundary();
             }
-            stall += self.bus.hdma_init();
+            // `$213E`'s flags are cleared at the end of vblank, but not in
+            // forced blank (fullsnes "213Eh").
+            if !self.bus.ppu.forced_blank {
+                self.bus.ppu.range_over = false;
+                self.bus.ppu.time_over = false;
+            }
             // Ticket W14-31: swap the just-elapsed frame's per-line
             // records into `completed_*` rather than wiping them — a
             // `Step::Frame`/`render_frame` composer only regains control
@@ -852,10 +997,14 @@ impl SnesSystem {
             // transfer is what this line is drawn with.
             self.bus.ppu.latch_line(line);
         }
+        if events.hdma_init {
+            work += self.bus.hdma_init();
+        }
         if events.hdma {
-            stall += self.bus.hdma_run_line();
+            work += self.bus.hdma_run_line();
         }
         if events.vblank_started {
+            self.bus.ppu.keep_picture_memory();
             if !self.bus.ppu.forced_blank {
                 self.bus.ppu.reload_oam_address();
             }
@@ -869,7 +1018,7 @@ impl SnesSystem {
         if events.auto_joypad_done {
             self.bus.auto_joypad_read();
         }
-        stall
+        work
     }
 
     /// Run up to `max_instructions`, stopping early if the CPU halts
@@ -894,47 +1043,57 @@ impl SnesSystem {
         Ok(max_instructions)
     }
 
-    /// Run until the start of the next vblank, then compose the visible
-    /// frame.
+    /// The next row of the picture whose line the beam has finished since the
+    /// last call, `None` once there is no such row (ticket W43-04).
     ///
-    /// Rendering at vblank rather than mid-frame is what makes the result
-    /// stable: a ROM sets registers during vblank and expects them to
-    /// hold for the frame, so composing at any other moment can catch a
-    /// half-updated tilemap.
+    /// Compose it at once: the picture used to be composed after the frame,
+    /// when the game had already loaded VRAM and OAM for the next one, so
+    /// every sprite was a frame early and a second set loaded half-way down
+    /// the picture replaced the first.
+    ///
+    /// Law 8: a call either hands out a row or moves on to the machine's own
+    /// frame, once.
+    pub fn take_drawn_row(&mut self) -> Option<u16> {
+        let now = self.bus.timing.frame;
+        let (frame, row) = self.next_row;
+        let left = row < self.bus.ppu.setini.visible_lines();
+        if left && (frame != now || self.bus.timing.line_drawn(row + 1)) {
+            self.next_row.1 += 1;
+            return Some(row);
+        }
+        if frame != now {
+            self.next_row = (now, 0);
+            return self.take_drawn_row();
+        }
+        None
+    }
+
+    /// Hand out the current frame's rows from the top again.
+    pub(crate) fn restart_rows(&mut self) {
+        self.next_row = (self.bus.timing.frame, 0);
+    }
+
+    /// Run to the end of the next vblank and return the picture before it,
+    /// each row composed as the beam left it.
     ///
     /// # Errors
     /// Propagates an unimplemented opcode.
     pub fn render_frame(&mut self, max_instructions: u64) -> Result<Vec<Vec<u8>>, u8> {
-        // Get into vblank...
         let start = self.bus.timing.frame;
         let mut n = 0;
-        while !self.bus.timing.in_vblank() && n < max_instructions {
-            self.step()?;
-            n += 1;
-        }
-        // ...and out again, so composition happens on a settled frame.
+        let mut frame = Vec::new();
+        self.restart_rows();
+        // Out of the vblank after `start`'s picture (or, called in vblank,
+        // of that one), so 224 or 239 rows as SETINI asks (ticket W7-06).
         while (self.bus.timing.in_vblank() || self.bus.timing.frame == start)
             && n < max_instructions
         {
             self.step()?;
             n += 1;
-        }
-
-        // 224 or 239 lines, as SETINI asks (ticket W7-06). A frame that
-        // always emitted 224 would silently crop the bottom 15 lines of
-        // an overscan game rather than letterbox it.
-        let visible = self.bus.ppu.setini.visible_lines();
-        let mut frame = Vec::with_capacity(usize::from(visible));
-        for y in 0..visible {
-            frame.push(
-                self.bus
-                    .ppu
-                    .render_scanline(y)
-                    .pixels
-                    .iter()
-                    .map(|p| p.palette_index)
-                    .collect(),
-            );
+            while let Some(y) = self.take_drawn_row() {
+                let line = self.bus.ppu.render_scanline(y);
+                frame.push(line.pixels.iter().map(|p| p.palette_index).collect());
+            }
         }
         Ok(frame)
     }

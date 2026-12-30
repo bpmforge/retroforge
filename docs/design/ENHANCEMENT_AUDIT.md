@@ -33,7 +33,7 @@ holds the tour after.
 
 | Feature | Ticket | Route in the app | Evidence |
 |---|---|---|---|
-| Sprite-limit bypass | W3-03 | Enhance › Features row (Enhanced mode) → `CoreCommand::SetSpriteOverlay` | verified (test): `sprite_overlay_mode_invariant` (state hashes identical on/off over 20 frames; off by default) |
+| Sprite-limit bypass | W3-03 | Enhance › Features row (Enhanced mode) → `CoreCommand::SetSpriteOverlay` | verified (test): `sprite_overlay_mode_invariant` (state hashes identical on/off over 20 frames; off by default). SNES since W43-04: before that its core always drew past the limits; `rf_snes::tests::ppu` covers both settings |
 | De-flicker (temporal) | W3-05 | Enhance › Features row → `SetDeflicker`; restored on reopen (app.rs ~2700) | verified (test): `deflicker_reaches_the_app` (pixels change) |
 | Generic ultrawide camera | W4-03e | View › Camera: Ultrawide | verified (code): app.rs:4092; `map_tab_is_fed` exercises the same stitcher feed |
 | Map tab (stitched canvas) | W10-02 | Enhance workspace › Map | verified (test): `map_tab_is_fed` |

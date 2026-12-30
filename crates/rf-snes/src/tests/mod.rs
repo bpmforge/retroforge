@@ -18,6 +18,7 @@
 mod apu;
 mod apu_ports;
 mod coverage;
+mod cx4;
 mod dma;
 mod dsp;
 mod dsp1_dma;
@@ -28,6 +29,7 @@ mod overclock;
 mod ppu;
 mod regs;
 mod rom_overrides;
+mod rows;
 mod sdd1_dma;
 mod system;
 mod timing;

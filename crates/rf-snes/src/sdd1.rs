@@ -29,8 +29,11 @@
 //!   `$E00000-$EFFFFF`/`$F00000-$FFFFFF`, "in 1MByte units" — resolved by
 //!   [`crate::mapping::sdd1_target`].
 //!
-//! No reset values are documented (unlike SA-1's explicit table) — every
-//! register starts zeroed, the same default OBC1's ambiguous ports use.
+//! No reset values are documented (unlike SA-1's explicit table). The bank
+//! registers must start at 0, 1, 2, 3, the ROM in order: Street Fighter
+//! Alpha 2 jumps into `$D2` and never writes them (W43-04; a reference
+//! emulator reports the same values). The rest start zeroed, the same
+//! default OBC1's ambiguous ports use.
 //!
 //! ## Memory map (fullsnes "S-DD1 Memory Map", `fullsnes.txt:10649-10656`)
 //!
@@ -134,7 +137,7 @@ impl Sdd1Regs {
             transfer_enable: 0,
             unknown2: 0,
             unknown3: 0,
-            banks: [0; 4],
+            banks: [0, 1, 2, 3],
         }
     }
 
@@ -281,15 +284,12 @@ impl Sdd1Decompressor {
     /// byte (the channel's DMA A-bus start address, already resolved
     /// through [`crate::mapping::sdd1_target`] to a ROM index).
     ///
-    /// Fullsnes's own pseudocode, transcribed literally including its
-    /// apparent gap: `input=[src], src=src+1` reads the header byte and
-    /// advances by one; the very next line reads `[src+1]` — i.e. the byte
-    /// AFTER the now-current `src`, not `src` itself — before advancing
-    /// `src` by one more. Read literally that skips the byte at
-    /// `start+1` (the header's second byte is never consumed by `init`);
-    /// this module does not correct that, per the clean-room mandate to
-    /// implement the documentation's description exactly rather than a
-    /// guessed "intended" reading.
+    /// Fullsnes writes `input=[src], src=src+1` and then
+    /// `(input SHL 11) OR ([src+1] SHL 3), src=src+1`. Taken literally that
+    /// skips the byte after the header and uses the one behind it twice. The
+    /// shifts say what is meant: the header's last bits and the eight that
+    /// follow them. Street Fighter Alpha 2's pictures come out right this
+    /// way and scrambled the other (W43-04).
     #[must_use]
     pub fn init(rom: &[u8], start: usize) -> Self {
         let len = rom.len().max(1);
@@ -303,8 +303,8 @@ impl Sdd1Decompressor {
             0x20 => (0x00C0, 0x0001),
             _ => (0x0180, 0x0003),
         };
-        let b1 = rom[(s + 1) % len];
-        let input = (u16::from(header) << 11) | (u16::from(b1) << 3);
+        let next = rom[s % len];
+        let input = (u16::from(header) << 11) | (u16::from(next) << 3);
         s += 1;
         Self {
             num_planes: mode.num_planes(),
@@ -502,11 +502,11 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
-    fn reset_state_is_all_zero() {
+    fn after_reset_nothing_decompresses_and_the_rom_lies_in_order() {
         let r = Sdd1Regs::new();
         assert_eq!(r.read(0x4800), 0);
         assert_eq!(r.read(0x4801), 0);
-        assert_eq!(r.read(0x4804), 0);
+        assert_eq!(r.banks(), [0, 1, 2, 3]);
         assert!(!r.channel_decompresses(0));
     }
 
@@ -558,8 +558,9 @@ mod tests {
         r.write(0x4801, 0x22);
         r.write(0x4802, 0x33);
         r.write(0x4803, 0x44);
-        r.write(0x4804, 0x01);
-        r.write(0x4807, 0x02);
+        for (port, bank) in (0x4804..).zip([5, 4, 7, 6]) {
+            r.write(port, bank);
+        }
 
         let mut stream = MemStream::default();
         r.save(&mut StateOut::new(&mut stream)).expect("save");
@@ -569,7 +570,7 @@ mod tests {
         assert_eq!(restored.read(0x4801), 0x22);
         assert_eq!(restored.read(0x4802), 0x33);
         assert_eq!(restored.read(0x4803), 0x44);
-        assert_eq!(restored.banks(), [0x01, 0x00, 0x00, 0x02]);
+        assert_eq!(restored.banks(), [5, 4, 7, 6]);
     }
 
     // ------------------------------------------------------------------
@@ -784,6 +785,21 @@ mod tests {
 
     /// Determinism: two decompressors built from the same ROM bytes at the
     /// same start address produce the same stream.
+    /// Worked by hand. The header's last four bits are zeros: four codewords
+    /// for "one likely bit", which are the first two dots of both planes.
+    /// Plane 0's third dot then needs a codeword of size 1 and finds `11` at
+    /// the start of the second byte: the unlikely bit, at once.
+    #[test]
+    fn the_stream_goes_on_in_the_byte_after_the_header() {
+        let mut d = Sdd1Decompressor::init(&[0x00, 0b1100_0000, 0, 0, 0, 0, 0, 0], 0);
+        assert_eq!(
+            d.next_byte(&[0x00, 0b1100_0000, 0, 0, 0, 0, 0, 0]) >> 5,
+            0b001
+        );
+        let mut d = Sdd1Decompressor::init(&[0x00, 0, 0b1100_0000, 0, 0, 0, 0, 0], 0);
+        assert_eq!(d.next_byte(&[0x00, 0, 0b1100_0000, 0, 0, 0, 0, 0]) >> 5, 0);
+    }
+
     #[test]
     fn decompression_is_deterministic() {
         let mut rom = vec![0u8; 256];

@@ -338,8 +338,9 @@ fn older_snes_chunks_still_load() {
             if &chunk.tag == b"PPU_" {
                 old.add_chunk(chunk.tag, version, payload.to_vec()).unwrap();
             } else if &chunk.tag == b"CART" {
-                // Version 1 stopped before the Super FX ROM buffer's bank.
-                let v1 = chunk.payload[..chunk.payload.len() - 1].to_vec();
+                // Version 1 stopped before the Super FX ROM buffer's bank and
+                // the CX4 flag.
+                let v1 = chunk.payload[..chunk.payload.len() - 2].to_vec();
                 old.add_chunk(chunk.tag, 1, v1).unwrap();
             } else {
                 old.add_chunk(chunk.tag, chunk.version, chunk.payload.clone())

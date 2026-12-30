@@ -126,11 +126,7 @@ struct LineRegs {
 /// composition resolves them (module doc).
 fn line_regs(ppu: &Ppu, y: u16) -> LineRegs {
     let idx = usize::from(y) + 1;
-    let state = if ppu.line_uses_completed(idx) {
-        ppu.completed_line_state[idx]
-    } else {
-        ppu.line_state.get(idx).copied().flatten()
-    };
+    let state = ppu.drawn_state(idx);
     match state {
         Some(s) => LineRegs {
             m: s.mode7,
@@ -281,7 +277,7 @@ fn render_rows(
     let width = out_width * scale;
     let pad = (out_width.saturating_sub(WIDTH) / 2) as i64;
     let total = (out_width * scale * ss) as i64;
-    let vram = &ppu.vram;
+    let vram = ppu.picture_memory().map_or(&ppu.vram, |m| &m.vram);
 
     for (r, out_row) in chunk.chunks_exact_mut(width * 4).enumerate() {
         let j = first_row + r;

@@ -98,9 +98,11 @@ fn master_cycles_per_gsu_cycle(clsr: u8) -> u64 {
 /// "SNES Cart GSU-n CPU Misc": "ROM Read: 5 cycles per byte at 21MHz, or 3
 /// cycles per byte at 10MHz", "RAM Write: 10 cycles per word at 21MHz", and
 /// "Possibly ROM/RAM-byte read/write are all having the same timing (3/5
-/// clks at 10/21MHz) (and RAM-word 6/10)"). The same chapter's LDW and LDB
-/// clocks agree with it at 10 MHz, and a black-box run of Mesen charges
-/// these figures for opcode bytes, cache lines and stores in both modes.
+/// clks at 10/21MHz) (and RAM-word 6/10)"). The LDW and LDB clocks it lists
+/// (7 and 6) agree with it at 10 MHz, and a black-box run of Mesen charges
+/// these figures for opcode bytes and cache lines in both modes. For data it
+/// does not: a load is free there, and `STW` waits for its first byte even
+/// when RAM is idle, where fullsnes says 1 clock. fullsnes is followed.
 fn bus_byte_cycles(clsr: u8) -> u32 {
     if clsr & 1 != 0 {
         5

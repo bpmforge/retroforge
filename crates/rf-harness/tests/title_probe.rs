@@ -1195,7 +1195,7 @@ fn probe() {
                 ],
             );
             if now != last {
-                let line = format!("n={n} cpu={:06X} A={:04X} spc={:04X} stop={} ipl={} boot={:?} in={:02x?} out={:02x?} ten={:?}", sys.cpu.pc24(), sys.cpu.a, apu.cpu.pc, apu.cpu.stopped, apu.ipl_enabled, apu.boot.state, now.0, now.1, now.2);
+                let line = format!("n={n} cpu={:06X} A={:04X} spc={:04X} stop={} ipl={} boot={:?} in={:02x?} out={:02x?} ten={:?}", sys.cpu.pc24(), sys.cpu.a, apu.cpu.pc, apu.cpu.stopped, apu.ipl_enabled, apu.boot, now.0, now.1, now.2);
                 ring.push_back(line);
                 if ring.len() > 40 {
                     ring.pop_front();

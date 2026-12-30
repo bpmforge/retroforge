@@ -57,8 +57,9 @@ requires a design doc, not a ticket.
    plausible post-Phase 9; the core/frontend seam is designed to allow it.
 10. **SNES enhancement chips deferred.** **Super FX (~16) lifted 2026-09-22
     (D-014, Brad), Wave 18;** the LoROM/HiROM gate was met 2026-09-17; **SA-1 (~34
-    games) lifted 2026-09-18 (D-013, Brad), Wave 17;** DSP-2/3/4, Cx4, S-DD1,
-    SPC7110, ST01x (1-3 games each) may never come. **DSP-1 (~13 games)
+    games) lifted 2026-09-18 (D-013, Brad), Wave 17;** DSP-2/3/4,
+    SPC7110, ST01x (1-3 games each) may never come. **Cx4 (2 games) runs since
+    2026-12-29 (W43-04).** **DSP-1 (~13 games)
     lifted from this deferral 2026-09-17** (Brad's ruling): the LoROM/HiROM
     gate condition was met (Phase 14 census: 1001/1265 SNES archives
     render, 0 crashes) and DSP-1 is the largest chip bucket with the

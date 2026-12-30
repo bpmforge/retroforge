@@ -280,6 +280,11 @@ fn dropped_sprites_go_to_the_overlay_and_never_into_the_pixel_stream() {
     // past where the survivors reach, so their overlay pixels are visible
     // rather than masked by a real sprite at the same x.
     let mut p = ppu_with_sprites(MAX_SPRITES_PER_LINE + 4, 0, false);
+    assert!(
+        !p.render_scanline(0).overlay.iter().any(|o| o.opaque),
+        "off unless asked for: the hardware's picture is the default"
+    );
+    p.sprite_overlay = true;
     let line = p.render_scanline(0);
 
     assert!(
@@ -288,6 +293,116 @@ fn dropped_sprites_go_to_the_overlay_and_never_into_the_pixel_stream() {
     );
     // The real stream still shows a surviving sprite at x=0.
     assert_eq!(line.pixels[0].layer, PixelLayer::Sprite);
+}
+
+/// Put sprite `i` at the signed 9-bit `x`.
+fn set_sprite_x(p: &mut Ppu, i: usize, x: i16) {
+    p.oam[i * 4] = x as u8;
+    let bit = 1 << (i % 4 * 2);
+    if x < 0 {
+        p.oam[0x0200 + i / 4] |= bit;
+    } else {
+        p.oam[0x0200 + i / 4] &= !bit;
+    }
+}
+
+/// Only what is on the screen counts toward either limit: a golf game parks
+/// five 64-wide sprites at X 255, one visible sliver each, and lost its
+/// frontmost picture to them. X -256 is the exception and counts in full.
+#[test]
+fn only_what_is_on_the_screen_counts_toward_the_limits() {
+    let mut p = ppu_with_sprites(6, 2, true);
+    set_sprite_x(&mut p, 0, 24);
+    for i in 1..6 {
+        set_sprite_x(&mut p, i, 255);
+    }
+    let line = p.render_scanline(0);
+    assert!(!p.time_over, "8 + 5 slivers");
+    assert_eq!(line.pixels[24].layer, PixelLayer::Sprite);
+
+    for i in 1..6 {
+        set_sprite_x(&mut p, i, -60); // half a sliver, still one
+    }
+    let _ = p.render_scanline(0);
+    assert!(!p.time_over);
+
+    for i in 1..6 {
+        set_sprite_x(&mut p, i, -256);
+    }
+    let line = p.render_scanline(0);
+    assert!(p.time_over, "40 slivers nobody sees");
+    assert_eq!(line.pixels[24].layer, PixelLayer::Backdrop);
+
+    // The count: 40 sprites beside the screen leave room for one on it.
+    let mut q = ppu_with_sprites(41, 0, false);
+    for i in 0..40 {
+        set_sprite_x(&mut q, i, -8);
+    }
+    set_sprite_x(&mut q, 40, 100);
+    let line = q.render_scanline(0);
+    assert!(!q.range_over && !q.time_over);
+    assert_eq!(line.pixels[100].layer, PixelLayer::Sprite);
+    for i in 0..40 {
+        set_sprite_x(&mut q, i, -256);
+    }
+    let _ = q.render_scanline(0);
+    assert!(q.range_over);
+}
+
+/// The budget runs out in the middle of a sprite: the last sprites get
+/// theirs first, and the one it ends in loses its rightmost columns, even
+/// when it is flipped.
+#[test]
+fn the_sliver_budget_runs_out_from_the_right() {
+    for flip in [0, 0x40] {
+        let mut p = ppu_with_sprites(5, 2, true);
+        for column in 0..8 {
+            p.vram.copy_within(32..64, 32 + column * 32); // tiles 1-8 alike
+        }
+        p.vram.copy_within(32..64, 0);
+        set_sprite_x(&mut p, 0, 0);
+        p.oam[3] |= flip;
+        for i in 1..5 {
+            set_sprite_x(&mut p, i, 128);
+        }
+        let line = p.render_scanline(0);
+        assert!(p.time_over);
+        let shown = (0..64).filter(|&x| line.pixels[x].layer == PixelLayer::Sprite);
+        assert_eq!(shown.collect::<Vec<_>>(), (0..16).collect::<Vec<_>>());
+    }
+}
+
+/// A restored sprite still goes behind a background in front of it.
+#[test]
+fn a_dropped_sprite_keeps_its_priority() {
+    let mut p = ppu_with_sprites(5, 2, true);
+    for i in 1..5 {
+        set_sprite_x(&mut p, i, 128);
+    }
+    set_sprite_x(&mut p, 0, -16); // two columns of six fit: 4-7 are lost
+    p.sprite_overlay = true;
+    p.bg_mode = 1;
+    p.bgs[0].enabled = true;
+    p.bgs[0].tilemap_base = 0x4000;
+    p.bgs[0].char_base = 0;
+    p.vram.copy_within(32..64, 5 * 32); // the first lost column's tile
+    for column in 0..32 {
+        set_tilemap(&mut p, 0x4000, column, 1);
+    }
+    let restored = |p: &mut Ppu| p.render_scanline(0).overlay.iter().any(|o| o.opaque);
+    assert!(!restored(&mut p), "priority 0 is behind BG1");
+    p.oam[3] |= 0x30;
+    assert!(restored(&mut p), "priority 3 is in front");
+}
+
+/// "The overflow flags are set (regardless of OBJ enable/disable in 212Ch)".
+#[test]
+fn the_limit_flags_do_not_depend_on_the_layer_being_on() {
+    let mut p = ppu_with_sprites(5, 2, true);
+    p.obj_enabled = false;
+    let line = p.render_scanline(0);
+    assert!(p.time_over);
+    assert!(line.pixels.iter().all(|q| q.layer == PixelLayer::Backdrop));
 }
 
 #[test]
@@ -518,7 +633,7 @@ fn an_offset_entry_applies_only_to_the_layers_it_names() {
     // An entry naming BG2 only.
     set_tilemap(&mut p, 0x0800, 0, 0x4000 | 12);
     assert_eq!(bg::offset_per_tile(&p, 0, 1).h, None, "BG1 not named");
-    assert_eq!(bg::offset_per_tile(&p, 1, 1).h, Some(12), "BG2 named");
+    assert_eq!(bg::offset_per_tile(&p, 1, 1).h, Some(8), "BG2 named");
 }
 
 /// Mode 4 packs the H/V selector into bit 15 of a SINGLE entry; modes 2
@@ -532,7 +647,7 @@ fn mode_4_uses_bit_15_to_choose_h_or_v_while_mode_2_uses_two_entries() {
     p.bg_mode = 4;
     set_tilemap(&mut p, 0x0800, 0, 0x2000 | 20); // bit 15 clear -> H
     let o = bg::offset_per_tile(&p, 0, 1);
-    assert_eq!((o.h, o.v), (Some(20), None));
+    assert_eq!((o.h, o.v), (Some(16), None));
     set_tilemap(&mut p, 0x0800, 0, 0x8000 | 0x2000 | 30); // bit 15 set -> V
     let o = bg::offset_per_tile(&p, 0, 1);
     assert_eq!((o.h, o.v), (None, Some(30)));
@@ -543,7 +658,7 @@ fn mode_4_uses_bit_15_to_choose_h_or_v_while_mode_2_uses_two_entries() {
     let o = bg::offset_per_tile(&p, 0, 1);
     assert_eq!(
         (o.h, o.v),
-        (Some(20), Some(30)),
+        (Some(16), Some(30)),
         "modes 2/6 read a separate vertical entry 32 words later"
     );
 }
@@ -558,6 +673,67 @@ fn column_zero_has_no_offset_entry() {
     set_tilemap(&mut p, 0x0800, 0, 0x2000 | 99);
     let o = bg::offset_per_tile(&p, 0, 0);
     assert_eq!((o.h, o.v), (None, None));
+}
+
+/// BG3's own scroll picks the row of offsets, so a game can keep several
+/// and change between them down the screen; the vertical one is a row below.
+#[test]
+fn bg3s_vertical_scroll_picks_the_row_of_offsets() {
+    let mut p = Ppu::new();
+    p.bg_mode = 2;
+    p.bgs[2].tilemap_base = 0x0800;
+    set_tilemap(&mut p, 0x0800, 32, 0x2000 | 40);
+    set_tilemap(&mut p, 0x0800, 4 * 32, 0x2000 | 80);
+    set_tilemap(&mut p, 0x0800, 5 * 32, 0x2000 | 90);
+    let at = |p: &Ppu| {
+        let o = bg::offset_per_tile(p, 0, 1);
+        (o.h, o.v)
+    };
+    assert_eq!(at(&p), (None, Some(40)));
+    p.bgs[2].vofs = 32;
+    assert_eq!(at(&p), (Some(80), Some(90)));
+
+    // Two maps tall: the row after the last is the second map's first.
+    p.bgs[2].tilemap_size = 2;
+    p.bgs[2].vofs = 31 * 8;
+    set_tilemap(&mut p, 0x0C00, 0, 0x2000 | 7);
+    assert_eq!(at(&p), (None, Some(7)));
+
+    // 16-dot entries: the same one is read for both.
+    p.bgs[2].vofs = 0;
+    p.bgs[2].tile_size_16 = true;
+    set_tilemap(&mut p, 0x0800, 0, 0x2000 | 24);
+    assert_eq!(at(&p), (Some(24), Some(24)));
+}
+
+/// A horizontal offset keeps the layer's fine scroll, and the columns are
+/// the layer's tiles: scrolled by 3, the first is 5 dots wide and the 33rd,
+/// which takes the last entry, shows at the right edge.
+#[test]
+fn offsets_follow_the_layers_fine_scroll() {
+    let mut p = Ppu::new();
+    p.forced_blank = false;
+    p.bg_mode = 2;
+    p.bgs[0].enabled = true;
+    p.bgs[0].char_base = 0x1000;
+    p.bgs[0].hofs = 3;
+    p.bgs[2].tilemap_base = 0x0800;
+    for row in 0..8 {
+        p.vram[(0x1000 + 16 + row) * 2] = 0xFF; // tile 1: solid
+    }
+    // Only the row below shows it, and only two columns are moved there.
+    set_tilemap(&mut p, 0x0800, 32, 0x2000 | 8);
+    set_tilemap(&mut p, 0x0800, 32 + 31, 0x2000 | 8);
+    for column in 0..32 {
+        set_tilemap(&mut p, 0, 32 + column, 1);
+    }
+    let line = p.render_scanline(0);
+    let shown: Vec<usize> = (0..WIDTH)
+        .filter(|&x| line.pixels[x].layer == PixelLayer::Background(0))
+        .collect();
+    assert_eq!(shown, (5..13).chain(253..256).collect::<Vec<_>>());
+    set_tilemap(&mut p, 0x0800, 0, 0x2000 | 0x17);
+    assert_eq!(bg::offset_per_tile(&p, 0, 1).h, Some(0x13));
 }
 
 /// `$2130` CGWSEL bit 0 selects direct colour.

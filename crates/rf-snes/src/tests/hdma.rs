@@ -133,36 +133,81 @@ fn indirect_mode_dereferences_the_table() {
     );
 }
 
-/// **HDMA initialises at the start of a FRAME, not when `$420C` is
-/// written.** A game that enables a channel mid-frame gets nothing until
-/// the next frame — which is what undisbeliever's `hdmaen_latch_test`
-/// checks.
-#[test]
-fn enabling_a_channel_mid_frame_does_not_transfer_until_the_next_init() {
+/// A frame that starts with `first` in `$420C`, then channel 1 switched on
+/// with its own registers set to `table` and `counter`. Returns the bytes it
+/// has moved after eight more lines.
+fn started_mid_frame(first: u8, counter: u8) -> Vec<u8> {
     let mut b = bus();
-    arm(&mut b, &[0x81, 0x99, 0x00], 0x00);
+    // Channel 0 pauses for 127 lines and writes to a port nothing answers.
+    arm(&mut b, &[0x7F, 0x00, 0x00], 0x00);
+    b.write(0x00_4301, 0x88);
+    let table = [
+        0x02, 0x77, 0x55, 0x11, 0x83, 0x21, 0x22, 0x23, 0x03, 0x31, 0x00,
+    ];
+    for (address, byte) in (0x00_1900..).zip(table) {
+        b.write(address, byte);
+    }
+    for (register, value) in (0x00_4310..).zip([0x00, 0x80, 0x00, 0x19, 0x00]) {
+        b.write(register, value);
+    }
+    for (register, value) in (0x00_4318..).zip([0x00, 0x19, counter]) {
+        b.write(register, value);
+    }
 
-    // Start the "frame" with the channel DISABLED: init marks it done.
-    b.write(0x00_420C, 0x00);
+    b.write(0x00_420C, first);
     b.hdma_init();
+    b.hdma_run_line();
+    b.write(0x00_420C, first | 0x02);
+    for _ in 0..8 {
+        b.hdma_run_line();
+    }
+    let moved = usize::from(b.wram_port.address as u16);
+    transferred(&b, moved)
+}
 
-    // Now enable it mid-frame. Hardware latches HDMAEN at init, so this
-    // channel stays inert for the rest of the frame — the behaviour
-    // undisbeliever's hdmaen_latch_test exists to check.
+/// fullsnes, "Starting HDMA midframe": the pointer and the counter are the
+/// program's, and nothing moves on the first line if no other channel ran.
+/// The rows were compared with a reference emulator (W43-04).
+#[test]
+fn a_channel_started_mid_frame_goes_on_from_its_own_registers() {
+    // The counter runs out at once and the table begins: a byte and a
+    // pause, then `$55` lines.
+    assert_eq!(started_mid_frame(0x00, 0x01), [0x77, 0x11]);
+    // With the repeat flag it moves a byte on each line it has left.
+    assert_eq!(started_mid_frame(0x00, 0x83), [0x02, 0x77, 0x11]);
+    // Zero is 128 lines, all with a byte.
+    assert_eq!(
+        started_mid_frame(0x00, 0x00),
+        [0x02, 0x77, 0x55, 0x11, 0x83, 0x21, 0x22]
+    );
+}
+
+/// With a channel on since the start of the frame, the first line moves a
+/// unit, so the table is read one byte further on.
+#[test]
+fn a_channel_started_after_another_moves_a_unit_at_once() {
+    assert_eq!(started_mid_frame(0x01, 0x01), [0x02, 0x55]);
+}
+
+/// A table that has ended stays ended, whatever the program writes, until
+/// the next frame.
+#[test]
+fn a_channel_that_has_ended_waits_for_the_next_frame() {
+    let mut b = bus();
+    arm(&mut b, &[0x00, 0x81, 0x99, 0x00], 0x00);
+    b.hdma_init();
+    b.write(0x00_4308, 0x01);
+    b.write(0x00_430A, 0x01);
     b.write(0x00_420C, 0x01);
     for _ in 0..4 {
         b.hdma_run_line();
     }
-    assert_eq!(
-        transferred(&b, 1),
-        vec![0x00],
-        "a channel enabled after init must not transfer this frame"
-    );
+    assert_eq!(transferred(&b, 1), [0x00]);
 
-    // The next frame's init picks it up.
+    b.dma.channels[0].a_address += 1;
     b.hdma_init();
     b.hdma_run_line();
-    assert_eq!(transferred(&b, 1), vec![0x99]);
+    assert_eq!(transferred(&b, 1), [0x99]);
 }
 
 /// A disabled channel is inert even after an init.
@@ -205,26 +250,28 @@ fn the_transfer_patterns_have_the_documented_shapes() {
     assert_eq!(pattern(7), pattern(3));
 }
 
-/// HDMA is charged for the bus it steals.
+/// HDMA is charged for the bus it steals: what its channels take, to which
+/// `Pause` adds the 8 cycles of getting there and the wait at both ends.
 #[test]
 fn hdma_costs_master_cycles() {
     let mut b = bus();
     arm(&mut b, &[0x02, 0x01, 0x00], 0x00);
-    assert_eq!(b.hdma_init(), 18 + 8);
-    assert_eq!(b.hdma_run_line(), 18 + 8 + 8, "one byte moves");
-    assert_eq!(b.hdma_run_line(), 18 + 8, "a pausing channel still costs");
+    assert_eq!(b.hdma_init(), 8);
+    assert_eq!(b.hdma_run_line(), 8 + 8, "one byte moves");
+    assert_eq!(b.hdma_run_line(), 8, "a pausing channel still costs");
     assert_eq!(b.hdma_run_line(), 0, "a finished one does not");
 
     // Eight indirect channels of four bytes that all reload: the 466 cycles
-    // the superfamicom.org wiki gives as the most HDMA can take per line.
+    // the superfamicom.org wiki gives as the most HDMA can take per line,
+    // 18 of them overhead.
     for ch in 0..8u32 {
         b.dma.channels[ch as usize] = b.dma.channels[0];
         b.write(0x00_4300 + (ch << 4), 0x44);
     }
     b.wram[0x0400..0x0407].copy_from_slice(&[0x01, 0x00, 0x05, 0x01, 0x00, 0x05, 0x00]);
     b.write(0x00_420C, 0xFF);
-    assert_eq!(b.hdma_init(), 18 + 8 * 24);
-    assert_eq!(b.hdma_run_line(), 466);
+    assert_eq!(b.hdma_init(), 8 * 24);
+    assert_eq!(b.hdma_run_line(), 466 - 18);
 }
 
 /// **HDMA and MDMA share one bus.** A channel doing HDMA is not available

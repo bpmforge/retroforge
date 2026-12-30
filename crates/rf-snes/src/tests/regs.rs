@@ -204,23 +204,34 @@ fn nmitimen_decodes_its_fields() {
     assert_eq!(NmiTimen(0x30).irq_mode(), IrqMode::Both);
 }
 
+/// fullsnes "H/V Events": "H=HTIME+3.5" with a horizontal compare, "H=2.5"
+/// without one.
 #[test]
 fn hv_irq_compares_only_what_its_mode_selects() {
-    let t = IrqTimer {
+    let mut t = IrqTimer {
         htime: 100,
         vtime: 200,
         fired: false,
     };
-    assert!(t.matches(IrqMode::Horizontal, 100, 5));
-    assert!(!t.matches(IrqMode::Horizontal, 101, 5));
-    assert!(t.matches(IrqMode::Vertical, 0, 200));
-    assert!(
-        !t.matches(IrqMode::Vertical, 50, 200),
-        "a V-only IRQ fires at the start of the line, not anywhere on it"
-    );
-    assert!(t.matches(IrqMode::Both, 100, 200));
-    assert!(!t.matches(IrqMode::Both, 100, 201));
-    assert!(!t.matches(IrqMode::Off, 100, 200));
+    assert_eq!(t.position(IrqMode::Horizontal, 5, 261), Some(414));
+    assert_eq!(t.position(IrqMode::Vertical, 200, 261), Some(10));
+    assert_eq!(t.position(IrqMode::Vertical, 201, 261), None);
+    assert_eq!(t.position(IrqMode::Both, 200, 261), Some(414));
+    assert_eq!(t.position(IrqMode::Both, 201, 261), None);
+    assert_eq!(t.position(IrqMode::Off, 200, 261), None);
+
+    t.htime = 0;
+    assert_eq!(t.position(IrqMode::Both, 200, 261), Some(10));
+
+    // The last dots of a line come up on the next one, and there is no dot
+    // 340 to compare with.
+    t.htime = 339;
+    assert_eq!(t.position(IrqMode::Both, 200, 261), None);
+    assert_eq!(t.position(IrqMode::Both, 201, 261), Some(6));
+    t.vtime = 261;
+    assert_eq!(t.position(IrqMode::Both, 0, 261), Some(6));
+    t.htime = 340;
+    assert_eq!(t.position(IrqMode::Horizontal, 5, 261), None);
 }
 
 /// `$4211` acknowledges on read — and `peek` must not.

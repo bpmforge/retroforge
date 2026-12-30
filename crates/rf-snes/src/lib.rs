@@ -9,6 +9,7 @@ pub mod core;
 pub mod coverage;
 pub mod cpu;
 pub mod cx4;
+pub mod cx4_cpu;
 pub mod debug;
 pub mod dma;
 pub mod dsp1;

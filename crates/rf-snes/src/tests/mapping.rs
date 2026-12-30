@@ -115,6 +115,13 @@ fn the_register_window_is_2000_to_5fff_in_system_banks_only() {
     ));
 }
 
+/// Games check their saves by a checksum, and that of zeros is right (W43-04).
+#[test]
+fn new_save_ram_does_not_pass_for_a_save() {
+    let bus = crate::bus::SnesBus::new(vec![0; 0x8000], 0x800, rf_cart::SnesMapMode::LoRom);
+    assert_eq!(bus.sram, [0xFF; 0x800]);
+}
+
 #[test]
 fn save_ram_lands_where_each_map_puts_it_and_is_open_when_absent() {
     // HiROM: $20-$3F:$6000-$7FFF.
@@ -122,10 +129,19 @@ fn save_ram_lands_where_each_map_puts_it_and_is_open_when_absent() {
         map(HiRom, 0x20, 0x6000, ROM_1M, 8192),
         Target::Sram(_)
     ));
-    // LoROM: banks $70-$7D below $8000.
+    // LoROM: banks $70-$7D and $F0-$FF below $8000, the same bytes in both.
+    // Big Sky Trooper looks for its save data at $F0.
+    for sram_len in [8192, 512 * 1024] {
+        for bank in 0x70..=0x7D {
+            let at = map(LoRom, bank, 0x1234, ROM_1M, sram_len);
+            let want = (usize::from(bank - 0x70) * 0x8000 + 0x1234) % sram_len;
+            assert_eq!(at, Target::Sram(want));
+            assert_eq!(map(LoRom, bank | 0x80, 0x1234, ROM_1M, sram_len), at);
+        }
+    }
     assert!(matches!(
-        map(LoRom, 0x70, 0x0000, ROM_1M, 8192),
-        Target::Sram(_)
+        map(LoRom, 0xF0, 0x8000, ROM_1M, 8192),
+        Target::Rom(_)
     ));
     // With no save RAM, those windows must not alias onto something else.
     assert_eq!(map(HiRom, 0x20, 0x6000, ROM_1M, 0), Target::Open);

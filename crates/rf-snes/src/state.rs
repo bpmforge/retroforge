@@ -223,10 +223,13 @@ impl crate::system::SnesSystem {
             StateRegion::Cpu => {
                 self.cpu.save(o)?;
                 o.u64(self.master_cycles)?;
-                // Bit 0: an NMI awaiting dispatch. Bit 1: the vblank edge's
-                // one-opcode delay (`nmi_hold`, W14-38). A state written
-                // before that field holds 0/1, which loads unchanged.
-                o.u8(u8::from(self.pending_nmi) | (u8::from(self.nmi_hold) << 1))?;
+                // Bit 0: an NMI awaiting dispatch. Bits 1 and 2: an NMI and
+                // an IRQ that rose too late for the last instruction
+                // (`nmi_hold`, W14-38; `irq_hold`, W43-03). A state written
+                // before a field was here has a 0 for it.
+                o.u8(u8::from(self.pending_nmi)
+                    | (u8::from(self.nmi_hold) << 1)
+                    | (u8::from(self.irq_hold) << 2))?;
                 let b = &self.bus;
                 o.u16(b.vram_address)?;
                 o.u16(b.vram_prefetch)?;
@@ -385,7 +388,13 @@ impl crate::system::SnesSystem {
                 }?;
                 // Version 2: the bank behind the Super FX ROM buffer, last
                 // so `migrate_cart_payload` only appends.
-                o.u8(self.bus.gsu.as_ref().map_or(0, |g| g.regs.rom_buffer_bank))
+                o.u8(self.bus.gsu.as_ref().map_or(0, |g| g.regs.rom_buffer_bank))?;
+                // Version 2 as well: the CX4's processor.
+                o.bool(self.bus.cx4.is_some())?;
+                match &self.bus.cx4 {
+                    Some(c) => c.cpu.save(o),
+                    None => Ok(()),
+                }
             }
         }
     }
@@ -410,6 +419,7 @@ impl crate::system::SnesSystem {
                 let nmi_bits = i.u8()?;
                 self.pending_nmi = nmi_bits & 1 != 0;
                 self.nmi_hold = nmi_bits & 2 != 0;
+                self.irq_hold = nmi_bits & 4 != 0;
                 self.bus.vram_address = i.u16()?;
                 self.bus.vram_prefetch = i.u16()?;
                 self.bus.vmain = i.u8()?;
@@ -432,6 +442,9 @@ impl crate::system::SnesSystem {
                 self.bus.hv.v_second = i.bool()?;
                 self.bus.hv.wrio = i.u8()?;
                 self.bus.timing.load(i)?;
+                let line_start = self.master_cycles.wrapping_sub(self.bus.timing.line_cycles);
+                self.bus.timing.line_phase = line_start % crate::dma::CLOCK;
+                self.restart_rows();
                 self.bus.joypads.load(i)?;
                 self.bus.manual_latch = i.bool()?;
                 self.bus.manual_shift[0] = i.u16()?;
@@ -550,6 +563,20 @@ impl crate::system::SnesSystem {
                 if let Some(g) = self.bus.gsu.as_mut() {
                     g.regs.restore_rom_buffer_bank(bank);
                 }
+                // Absent for every other cartridge, and in an upgraded
+                // version 1 state, whose CX4 never ran: it loads idle.
+                let cx4_cpu_present = i.bool()?;
+                if let Some(c) = self.bus.cx4.as_mut() {
+                    c.cpu = crate::cx4_cpu::Cx4Cpu::default();
+                    if cx4_cpu_present {
+                        c.cpu.load(i)?;
+                    }
+                } else if cx4_cpu_present {
+                    return Err(StateError::Corrupt(
+                        "the saved state has a CX4 processor and the mounted cartridge has none"
+                            .to_string(),
+                    ));
+                }
                 Ok(())
             }
         }
@@ -559,9 +586,10 @@ impl crate::system::SnesSystem {
 /// Upgrade a SNES `CART` payload from version 1 to version 2, for
 /// `rf_state::MigrationRegistry::register_for_console`.
 ///
-/// Version 2 (ticket W43-03) ends with the bank the Super FX ROM buffer was
+/// Version 2 (ticket W43-03) adds the bank the Super FX ROM buffer was
 /// filled from. A version 1 state cannot say, so it gets
-/// [`crate::gsu::ROM_BUFFER_BANK_UNKNOWN`], which loads as ROMBR.
+/// [`crate::gsu::ROM_BUFFER_BANK_UNKNOWN`], which loads as ROMBR. After it
+/// comes whether a CX4 processor follows (ticket W43-04): it does not.
 ///
 /// # Errors
 /// A message naming the version when it cannot be upgraded.
@@ -573,6 +601,7 @@ pub fn migrate_cart_payload(found_version: u16, payload: &[u8]) -> Result<Vec<u8
     }
     let mut out = payload.to_vec();
     out.push(crate::gsu::ROM_BUFFER_BANK_UNKNOWN);
+    out.push(0);
     Ok(out)
 }
 
@@ -847,8 +876,9 @@ mod tests {
         assert_eq!(gsu.regs.rom_buffer_bank, 0x05);
         assert_eq!(restored.bus.read(0x00_7000), 0x99);
 
-        // A version 1 state has no bank for the ROM buffer: ROMBR (0) it is.
-        let v1 = &stream.buf[..stream.buf.len() - 1];
+        // A version 1 state ends before the bank of the ROM buffer and the
+        // CX4 flag: ROMBR (0) it is.
+        let v1 = &stream.buf[..stream.buf.len() - 2];
         let mut old = MemStream {
             buf: migrate_cart_payload(1, v1).expect("migrates"),
             at: 0,
@@ -858,6 +888,51 @@ mod tests {
             .expect("load migrated cart");
         assert_eq!(restored.bus.gsu.as_ref().unwrap().regs.rom_buffer_bank, 0);
         assert!(migrate_cart_payload(0, v1).unwrap_err().contains("0"));
+    }
+
+    /// The CX4's processor is in the `Cart` region, and a version 1 state,
+    /// which has none, loads with the chip idle.
+    #[test]
+    fn cx4_processor_survives_a_cart_region_round_trip() {
+        let mut rom = gsu_lorom_image();
+        rom[0x7FBF] = 0x10;
+        rom[0x7FD6] = 0xF3;
+        let mut system = crate::SnesSystem::load(&rom).expect("CX4 cart loads");
+        system.bus.write(0x00_7F4D, 0x02);
+        system.bus.write(0x00_7F4F, 0x34);
+        let cpu = system.bus.cx4.as_ref().unwrap().cpu.clone();
+        assert!(cpu.running);
+
+        let mut stream = MemStream {
+            buf: Vec::new(),
+            at: 0,
+        };
+        system
+            .save_region(StateRegion::Cart, &mut stream)
+            .expect("save cart");
+        let mut idle = MemStream {
+            buf: Vec::new(),
+            at: 0,
+        };
+        cpu.save(&mut StateOut::new(&mut idle)).expect("save cpu");
+        let v1_len = stream.buf.len() - idle.buf.len() - 2;
+
+        let mut restored = crate::SnesSystem::load(&rom).expect("CX4 cart loads");
+        restored
+            .load_region(StateRegion::Cart, &mut stream)
+            .expect("load cart");
+        assert_eq!(restored.bus.cx4.as_ref().unwrap().cpu, cpu);
+
+        let mut old = MemStream {
+            buf: migrate_cart_payload(1, &stream.buf[..v1_len]).expect("migrates"),
+            at: 0,
+        };
+        restored
+            .load_region(StateRegion::Cart, &mut old)
+            .expect("load migrated cart");
+        let chip = restored.bus.cx4.as_ref().unwrap();
+        assert!(!chip.busy());
+        assert_eq!(chip.instruction_pointer, 0x34);
     }
 
     /// A plain cartridge's `Cart` region round-trips with `gsu` staying

@@ -350,8 +350,13 @@ impl Machine {
     }
 
     fn set_sprite_overlay(&mut self, enabled: bool) {
-        if let Some(bus) = self.nes_bus_mut() {
-            bus.set_sprite_overlay_enabled(enabled);
+        match self {
+            Machine::Nes(_) => {
+                if let Some(bus) = self.nes_bus_mut() {
+                    bus.set_sprite_overlay_enabled(enabled);
+                }
+            }
+            Machine::Snes(core) => core.system_mut().bus.ppu.sprite_overlay = enabled,
         }
     }
 
@@ -761,13 +766,16 @@ impl EmuStepper {
     }
 
     /// W35-16: the SNES object table (544 bytes) and the `$2101` size select, borrowed (reads only).
-    /// `None` on a NES session.
+    /// The table the last finished picture was drawn from (ticket W43-04),
+    /// so entry `n` is sprite `n` of that picture's dots. `None` on a NES
+    /// session.
     #[must_use]
     pub fn snes_oam_view(&self) -> Option<(&[u8], u8)> {
         match &self.machine {
             Machine::Snes(core) => {
                 let ppu = &core.system().bus.ppu;
-                Some((&ppu.oam[..], ppu.obj_size))
+                let oam = ppu.picture_memory().map_or(&ppu.oam[..], |m| &m.oam);
+                Some((oam, ppu.obj_size))
             }
             Machine::Nes(_) => None,
         }
@@ -855,10 +863,23 @@ impl EmuStepper {
             return None;
         };
         let view = self.machine.as_core_ref().state_view();
+        // At the end of a frame these go with its picture: the diorama cuts
+        // sprites out of it by their OAM boxes (ticket W43-04). Stopped
+        // anywhere else, a debugger wants the machine as it is.
+        let bus = &core.system().bus;
+        let drawn = bus.ppu.picture_memory().filter(|_| bus.timing.line == 0);
+        let (vram, oam, cgram) = match drawn {
+            Some(m) => (
+                m.vram.clone(),
+                m.oam.clone(),
+                m.cgram.iter().flat_map(|c| c.to_le_bytes()).collect(),
+            ),
+            None => (view.vram.to_vec(), view.oam.to_vec(), view.cgram.to_vec()),
+        };
         Some(crate::core_thread::SnesDebugFrame {
-            vram: view.vram.to_vec(),
-            cgram: view.cgram.to_vec(),
-            oam: view.oam.to_vec(),
+            vram,
+            cgram,
+            oam,
             ppu_regs: view.ppu_regs.to_vec(),
             aram: core.system().bus.apu.aram.clone(),
             mode7: core.system().bus.ppu.mode7,
@@ -921,9 +942,10 @@ impl EmuStepper {
         match &self.machine {
             Machine::Snes(core) => {
                 let ppu = &core.system().bus.ppu;
+                let drawn = ppu.picture_memory();
                 crate::tile_capture::snes_grids(&crate::tile_capture::SnesSource {
-                    vram: &ppu.vram,
-                    cgram: &ppu.cgram,
+                    vram: drawn.map_or(&ppu.vram, |m| &m.vram),
+                    cgram: drawn.map_or(&ppu.cgram, |m| &m.cgram),
                     mode: ppu.bg_mode,
                     layers: std::array::from_fn(|i| {
                         let b = &ppu.bgs[i];
@@ -967,9 +989,10 @@ impl EmuStepper {
     /// (`crate::sprite_capture`), for the player detector. Reads OAM only.
     pub fn sprite_boxes(&self, screen: (i32, i32), out: &mut Vec<rf_enhance::heights::SpriteBox>) {
         match &self.machine {
-            Machine::Snes(core) => {
-                let ppu = &core.system().bus.ppu;
-                crate::sprite_capture::snes_sprites(&ppu.oam, ppu.obj_size, screen, out);
+            Machine::Snes(_) => {
+                if let Some((oam, size)) = self.snes_oam_view() {
+                    crate::sprite_capture::snes_sprites(oam, size, screen, out);
+                }
             }
             Machine::Nes(_) => {
                 crate::sprite_capture::nes_sprites(
@@ -1355,18 +1378,19 @@ impl EmuStepper {
     }
 
     /// Whether the sprite-limit-bypass overlay is currently recording
-    /// (ticket W3-05a) — forwards `NesBus::sprite_overlay_enabled`. `false`
-    /// on a freshly opened ROM (law 6: a fresh install boots in Accuracy
-    /// Mode).
+    /// (ticket W3-05a). `false` on a freshly opened ROM (law 6: a fresh
+    /// install boots in Accuracy Mode).
     #[must_use]
     pub fn sprite_overlay_enabled(&self) -> bool {
-        self.machine
-            .nes_bus()
-            .is_some_and(rf_nes::NesBus::sprite_overlay_enabled)
+        match &self.machine {
+            Machine::Nes(_) => self
+                .machine
+                .nes_bus()
+                .is_some_and(rf_nes::NesBus::sprite_overlay_enabled),
+            Machine::Snes(core) => core.system().bus.ppu.sprite_overlay,
+        }
     }
 
-    /// Opt into (or out of) the sprite-limit-bypass overlay (ticket
-    /// W3-05a) — forwards `NesBus::set_sprite_overlay_enabled`.
     /// Ticket W11-03: ask the SNES core for a widened picture.
     ///
     /// A no-op on NES, and deliberately silent about it: widescreen is a
@@ -1781,6 +1805,8 @@ impl EmuStepper {
         Some(core.system().bus.ppu.ts & 0x0F)
     }
 
+    /// Opt into (or out of) showing the sprites the per-line limits drop
+    /// (ticket W3-05a), on either console.
     pub fn set_sprite_overlay_enabled(&mut self, enabled: bool) {
         self.overlay_requested = enabled;
         self.machine.set_sprite_overlay(enabled);

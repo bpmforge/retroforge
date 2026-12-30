@@ -371,7 +371,7 @@ fn smw_boot_timing_trace() {
             c.peek(0x2142),
             c.peek(0x2143),
             s.bus.apu.boot.transferred,
-            s.bus.apu.boot.state,
+            s.bus.apu.boot,
         );
         true
     })

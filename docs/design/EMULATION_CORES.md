@@ -209,8 +209,30 @@ below is NTSC-first; PAL is a Phase 7 config.
   ($4200) NMI/IRQ enables; H/V IRQ ($4207-$420A, $4211 ack); auto-joypad
   read (starts ~line 225, 3-4 lines, $4218-$421F; reading $4016 during
   auto-read quirk); WRAM port $2180-$2183.
-- Interrupt timing: NMI at V=225(240 overscan)/H≈0.5 with the $4210 read
-  race; IRQ per H/V compare with the one-dot-late quirk.
+- Interrupt timing (W43-03): the NMI flag rises at V=225 (240 with
+  overscan), H=0.5; the H/V timer's at H=HTIME+3.5, or H=2.5 without a
+  horizontal compare. The CPU takes an interrupt at the end of an
+  instruction if its flag was up 4 master cycles before the last cycle of
+  it, else after the next one. `CLI`, `SEI`, `PLP`, `REP` and `SEP` count
+  from one instruction later. `WAI` goes on two cycles after the first that
+  sees the flag.
+- The clock moves when an instruction is over, but what an instruction reads
+  is as of the read: `AccessCost` tells the bus how far in it is
+  (`CpuBus::elapsed`), and `$2137`, `$4210`, `$4212` and the sound ports
+  answer for that moment (a read samples 4 master cycles before its cycle
+  ends).
+- DMA and HDMA timing (W43-03, superfamicom.org wiki "Timing"): the CPU does
+  one more cycle, waits 2-8 master cycles for the 8-cycle DMA clock, stands
+  still for 8 + 8 per channel + 8 per byte (+ 16 per indirect load), and
+  waits up to a whole number of its next cycle's length (`dma::Pause`).
+  HDMA asks for the bus at H=276 of lines 0-224 and at H=4 of line 0 for its
+  tables. The WRAM refresh stops the CPU for 40 master cycles at 538, or 534
+  on the lines that start 4 cycles off that clock.
+- The automatic controller read starts at the first multiple of 256 master
+  cycles since power-on that is 132 or more into vblank, and lasts 4224.
+- `$420D` is 0 after reset: a cartridge with fast ROM runs at the slow speed
+  until its program says otherwise, whatever the header claims.
+- The first instruction runs at master cycle 186 of line 0 (measured).
 - Test gates: **SingleStepTests `65816`** JSON vectors first (native unit
   test — as of W14-39, `accesses + internal == cycles.len()` is checked
   exactly, not just registers and memory), then **gilyon/snes-tests
@@ -233,7 +255,8 @@ below is NTSC-first; PAL is a Phase 7 config.
   DMA-to-$2180 and $4300-region open-bus edge cases.
 - HDMA ($420C): per-scanline table walker — line counter reload semantics
   (repeat bit, 0x00 terminator), indirect mode bank register, **HDMA
-  init at start-of-frame and per-line timing windows**, HDMA/MDMA collision
+  init at start-of-frame and per-line timing windows**, a channel switched on
+  mid-frame goes on from its own $43x8-$43xA (W43-04), HDMA/MDMA collision
   (HDMA steals mid-MDMA). HDMA is what makes gradients/wavy effects and most
   split-screen HUDs work — it gates HUD-separation heuristics too
   (`ScrollWrite`+HDMA events feed rf-enhance).
@@ -272,7 +295,7 @@ majority of games; per-dot upgrade path documented in code).
 
 ### 3.4 APU — S-SMP (SPC700) + S-DSP
 
-- SPC700 @ 1.024 MHz nominal: full instruction set via **SingleStepTests
+- SPC700 @ 1.02528 MHz (`apu::SPC_HZ`; below): full instruction set via **SingleStepTests
   `spc700`** vectors; 64 KB ARAM; IPL boot ROM handshake ($FFC0-FFFF,
   readable/bankable via $F1); timers T0/T1 (8 kHz) T2 (64 kHz).
 - CPU↔APU ports $2140-$2143 ↔ $F4-$F7: the famous handshake protocols are
@@ -283,15 +306,19 @@ majority of games; per-dot upgrade path documented in code).
   ARAM with 8-tap FIR** (writes ARAM — games depend on this corruption
   behavior), main/echo volume, mute/reset flags. Sample-exact DSP is a
   Phase 7 accuracy item; v1 targets handshake correctness + clean audio.
-- Clock skew: real S-SMP runs ~1.0024 MHz (32040 Hz sample rate); config
-  carries exact vs nominal ratio (affects music tempo determinism).
+- Clock: a resonator of its own, so the ratio to the master clock differs
+  between consoles. 1,025,280 Hz, 32,040 samples a second, is what consoles
+  measure, not the nominal 1,024,000. It is the same in both regions.
+- Boot: `apu::boot` plays the boot ROM's part cycle by cycle from the
+  published listing (W43-03): `$AA`/`$BB` come 2,404 cycles after reset, and
+  every port access happens when the ROM makes it.
 - Test gates: SingleStepTests spc700 vectors, gilyon `spctest`, blargg SPC
   timing set (mirrored in higan snes-test-roms) in Phase 7.
 
 ### 3.5 Cartridge mapping
 
 - **LoROM** (mode $20): 32 KB banks at $8000-$FFFF, banks $00-$7D/$80-$FF,
-  SRAM at $70-$7D:0000-7FFF (size-masked mirrors).
+  SRAM at $70-$7D,$F0-$FF:0000-7FFF (size-masked mirrors).
 - **HiROM** (mode $21): 64 KB banks $C0-$FF (+ $40-$7D), SRAM at
   $20-$3F:6000-7FFF.
 - Header detection in `rf-cart`: score candidate headers at $7FC0/$FFC0
@@ -869,9 +896,9 @@ own W18-06 section.**
   production change). Full per-title exit codes: docs/TESTING.md's own
   W18-06 section.
 
-### 3.8 Capcom Cx4 (ticket W19-02): register window only, commands undocumented
+### 3.8 Capcom Cx4 (tickets W19-02, W43-04)
 
-**Cx4 (Mega Man X2, Mega Man X3 — 2 games, `crates/rf-snes/src/cx4.rs`).**
+**Cx4 (2 games in the library, `crates/rf-snes/src/cx4.rs` and `cx4_cpu.rs`).**
 A Hitachi HG51B169 RISC CPU (fullsnes "SNES Cart Capcom CX4"), architecturally
 the same class of chip as SA-1/GSU: it runs a *program from the cartridge's
 own SNES ROM* (`$7F49-$7F4B` Program ROM Base, e.g. `$02:8000` in Mega
@@ -908,54 +935,40 @@ directly, cited by section ("...I/O Ports"):**
 - The CX4ROM: 1024 24-bit values from six documented closed-form tables
   (Div/Sqrt/Sin/Asin/Tan/Cos), including the Div(0)/Cos(0)
   overflow-truncation rule fullsnes states explicitly.
-- The busy flag (`$7F5E` bit 6): fullsnes says it is set by a write to
-  `$7F47`/`$7F48`/`$7F4F` and clears "when the command has completed" —
-  with no program execution (below), there is no real completion event,
-  so this project models the transition as synchronous (set, then
-  immediately cleared within the same write) rather than leaving it stuck
-  set, which would hang any title's poll loop. Stated as a stub for
-  undocumented timing, not a claim of real hardware behaviour.
+- The busy flag (`$7F5E` bit 6): set while a program runs, a cache page
+  fills or a DMA transfer is under way.
 
-**What is undocumented, and why this ticket stops at the register
-window** (per the ticket's own acceptance: "if the chapter documents only
-the interface and not each command's algorithm... stop there"):
+**The processor (W43-04).** W19-02 stopped at the register window because
+fullsnes gives every opcode's encoding but leaves most flag effects, the ROM
+read sequence, two skip conditions and all timing blank, and guessing them
+is ruled out (law 5). They are now measured instead of guessed: cartridges
+written for this project ran every opcode on a spread of values in a
+reference emulator used as a black box (D-018), recording every register,
+flag and cycle count after each instruction. `cx4_cpu.rs` lists the facts
+that came out of it, and `crates/rf-snes/src/tests/cx4.rs` holds them as
+expected values. The chip runs on its own 20 MHz crystal, interleaved with
+the SNES CPU after each of its instructions, as SA-1 and GSU are.
 
-| Documented piece | Documentation quality |
+| Compared with the reference | Equal |
 |---|---|
-| Register/DMA/status window | Full — implemented above |
-| CX4ROM math tables | Full closed-form formulas — implemented above |
-| Opcode encodings (all ~40) | Full bit patterns given |
-| Opcode flag effects (N/Z/C) | Mostly `???`/unstated — only a handful of `<op>`-vs-`<imm>` variants get concrete letters |
-| ROM/vertex byte-read sequence (`612Eh`/`4000h`/`1C00h`) | Fullsnes states outright: "the exact meaning... is unknown (which one does what part?)" |
-| Two of eight `skip<cond>` conditions | `?` |
-| ~12 opcodes (`0400h`, `1800h`, `2000h`, `3800h`, `4400h`, `5C00h`, `7400h`, `A000h`, `A400h`, `E400h`, `F400h`, `F800h`) | Reserved, no stated effect |
-| `$7F48`/`$7F4C`/`$7F50-51`/`$7F52` | "Unknown" — `$7F48`'s own entry says its documented guess doesn't match how the real games use it |
-| All opcode/DMA timings | "100% unknown" |
-| The 26 named game-facing functions (`build_oam`, `scale_tiles`, `hires_sqrt`, `sqrt`, `propulsion`, `get_sin`, `get_cos`, `set_vector_length`, `triangle1`, `triangle2`, `pythagorean`, `arc_tan`, `trapeziod`, `multiply`, `transform_coordinates`, `scale_rotate1`, `transform_lines`, `scale_rotate2`, `draw_wireframe_without_clearing_buffer`, `draw_wireframe_with_clearing_buffer`, `disintergrate`, `wave`, plus the 4 `test_*` functions) | Name + entry address only (`0000:00`-`000E:89`) — **no register-level input/output semantics or algorithm for any of them**. `test_square` (`R1:R2=R0*R0`) and `test_set_r0_to_0Xh` are the only two given any stated behaviour at all, and even `test_square`'s is too thin (no operand width/sign rule) to implement with confidence rather than guess. |
+| Math table, all entries | 1,024 of 1,024 |
+| Instructions of the two games' own programs | 16,839 of 17,398 |
+| Instructions of the test cartridge | 2,639 of 2,843 |
 
-An opcode-level interpreter would need to guess the flag model,
-`finish ext_dta`'s exact split of work, the two unknown skip conditions
-and the reserved opcodes' effects — diverging from the real program on
-its first affected branch or ROM read. That is not "clean-room HLE of a
-documented command", it is guessing relocated to the opcode level, which
-NFR-011/law 5 forbid the same as guessing a whole function's algorithm.
-**Consequence: neither Mega Man X2 nor X3's Cx4-driven effects render**
-(wireframe intro, rotating boss sprites) — the SNES CPU runs the cartridge's
-own code as normal, but nothing the CX4 would have computed for it ever
-appears, since the CX4 never executes.
+The differences are known. In the games' programs they are the overflow flag
+after a subtraction (we use the signed-subtraction rule, the reference the
+addition one; neither game tests it) and cache fills the replay tool cannot
+set up. In the test cartridge they are operands neither game uses, where we
+follow fullsnes, and the carry of a shifted operand that no longer fits in
+24 bits.
 
-**Tests** (`crates/rf-snes/src/cx4.rs`, `crates/rf-cart/src/snes.rs`,
-`crates/rf-snes/src/tests/system.rs`): every CX4ROM table entry against
-hand-computed values from fullsnes's own formulas (exact for Div/Sqrt/Sin/
-Cos's documented endpoints, tolerance-bounded for Asin/Tan given fullsnes's
-own approximate domain notes); register read/write semantics (write-only
-ports read 0, 24-bit register masking, vector-shadow round-trip); the DMA
-transfer (documented direction only, wrapping destination); save/load
-round-trip preserving every field; chipset+extended-header detection
-(accepts `$F3`+`$FFBF=$10`, refuses `$F3` with any other sub-type, refuses
-other nibble-`$F` hw values); and an end-to-end `SnesSystem::load` test
-that writes the DMA ports through the ordinary bus and reads the
-transferred bytes back out of CX4RAM.
+Not modelled: the IRQ `stop` can raise (`$7F51` bit 0 clear; both games set
+it), and what `$7F4C` and `$7F52` do.
+
+**Tests**: `cx4.rs` (register semantics, DMA, tables against fullsnes's
+formulas, save/load), `tests/cx4.rs` (opcodes, flags, timing, cache, save in
+mid-program, a cartridge that starts its program and waits for it),
+`tests/system.rs` (DMA through the bus) and `rf-cart` (header detection).
 
 ### 3.7 OBC1 (OBJ Controller)
 

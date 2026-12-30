@@ -5393,4 +5393,4 @@ stories, 10 decisions).
   of a hi-res line came from the row below, and every SNES sprite was drawn
   one row too high. Checked dot for dot against Mesen on six interlaced
   test programs (0 dots differ) and by eye on 15 games. `$213F` bit 7 is
-  the field. Workspace: **4110 passing**, gate green.
+  the field. Workspace: **4109 passing**, gate green.

@@ -310,21 +310,11 @@ fn render_layer(
         if !widen && !(0..WIDTH as i32).contains(&sx) {
             continue;
         }
-        // Offset-per-tile replaces this column's scroll wholesale rather
-        // than adding to it (modes 2/4/6 only; a no-op elsewhere).
-        //
-        // **The OPT column stays in 256-space and an OPT-supplied scroll
-        // is NOT doubled**, while `bg.hofs` is. That is deliberate and it
-        // is the one asymmetry here: the OPT fetch happens once per eight
-        // DOTS at the dot rate, and `offset_per_tile` masks its index to
-        // the 32 columns that implies, so handing it a 512-space column
-        // would wrap it. Mode 6 is the only mode that is hires AND
-        // offset-per-tile, and no ROM in this suite uses it — so this
-        // pairing is UNVERIFIED and is written to leave the 256-space
-        // behaviour exactly as it was rather than to guess at hires.
-        let column = (sx.rem_euclid(256) / 8) as u16;
+        // Offset-per-tile replaces this column's scroll rather than adding
+        // to it (modes 2/4/6 only; a no-op elsewhere).
+        let column = (sx + i32::from(bg.hofs & 7)).div_euclid(8);
         let offsets = offset_per_tile(ppu, bg_index, column);
-        let hofs = offsets.h.unwrap_or_else(|| bg.hofs.wrapping_mul(scale));
+        let hofs = offsets.h.unwrap_or(bg.hofs).wrapping_mul(scale);
         let vofs = offsets.v.unwrap_or(bg.vofs);
 
         // Mosaic snaps the SOURCE coordinate, so a block of pixels all
@@ -477,51 +467,58 @@ pub fn fetch_pixel(ppu: &Ppu, char_base: u16, character: u16, px: u16, py: u16, 
 /// * bit 15 — **mode 4 only**: 0 = this entry is horizontal, 1 = vertical
 ///
 /// Modes 2 and 6 read TWO entries per column — horizontal first, then
-/// vertical 32 entries later — because their format has no bit-15
+/// vertical from the row below — because their format has no bit-15
 /// selector. Mode 4 reads one and lets bit 15 choose. Getting that
 /// difference wrong is the classic offset-per-tile bug: the picture
 /// looks almost right, with the vertical offsets applied horizontally.
+///
+/// BG3's map is read "following most of the same logic" as a visible
+/// layer (nesdev "Offset-per-tile"): its scroll picks the entry, so a game
+/// can keep several rows of offsets and switch between them down the
+/// screen with `$2112`; its size and tile size count too; and the vertical
+/// row is found by adding 8 to its vertical scroll.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ColumnOffset {
     pub h: Option<u16>,
     pub v: Option<u16>,
 }
 
-/// Resolve the offset entry covering screen column `column` for layer
+/// Resolve the offset entries for visible tile column `column` of layer
 /// `bg` (0 = BG1, 1 = BG2).
+///
+/// Columns are the layer's own tiles, so a fine-scrolled layer has a
+/// 33rd; the leftmost one "is not affected by the offsets" and entry 0
+/// belongs to the second. A horizontal value replaces the scroll "except
+/// for the low 3 bits" (nesdev "Offset-per-tile").
 #[must_use]
-pub fn offset_per_tile(ppu: &Ppu, bg: usize, column: u16) -> ColumnOffset {
+pub fn offset_per_tile(ppu: &Ppu, bg: usize, column: i32) -> ColumnOffset {
     let mut out = ColumnOffset::default();
     if !uses_offset_per_tile(ppu.bg_mode) || column == 0 {
-        // The first column has no preceding entry to read, so hardware
-        // leaves it on the layer's ordinary scroll.
         return out;
     }
-    let offset_layer = &ppu.bgs[2];
-    // BG3's own scroll selects which part of the offset table this
-    // column reads — the offsets scroll with it.
-    let index = (column - 1).wrapping_add(offset_layer.hofs / 8) & 0x1F;
-    let base = offset_layer.tilemap_base;
-    let applies = |entry: u16| entry & (0x2000 << bg) != 0;
+    let map = &ppu.bgs[2];
+    // Mode 6 doubles the dots and the tile width together, so a column is
+    // still one entry there.
+    let tall = if map.tile_size_16 { 16 } else { 8 };
+    let wide = if ppu.bg_mode == 6 { 8 } else { tall };
+    let x = ((column - 1) as u16)
+        .wrapping_mul(8)
+        .wrapping_add(map.hofs & !7);
+    let entry = |down: u16| {
+        let entry = tilemap_entry(ppu, map, x, map.vofs.wrapping_add(down), wide, tall);
+        (entry & (0x2000 << bg) != 0).then_some(entry)
+    };
+    let h = |entry: u16| (entry & 0x03F8) | (ppu.bgs[bg].hofs & 7);
+    let v = |entry: u16| entry & 0x03FF;
 
     if ppu.bg_mode == 4 {
-        let entry = ppu.vram_word(base.wrapping_add(index));
-        if applies(entry) {
-            if entry & 0x8000 == 0 {
-                out.h = Some(entry & 0x03FF);
-            } else {
-                out.v = Some(entry & 0x03FF);
-            }
+        match entry(0) {
+            Some(e) if e & 0x8000 != 0 => out.v = Some(v(e)),
+            e => out.h = e.map(h),
         }
     } else {
-        let h_entry = ppu.vram_word(base.wrapping_add(index));
-        let v_entry = ppu.vram_word(base.wrapping_add(index).wrapping_add(32));
-        if applies(h_entry) {
-            out.h = Some(h_entry & 0x03FF);
-        }
-        if applies(v_entry) {
-            out.v = Some(v_entry & 0x03FF);
-        }
+        out.h = entry(0).map(h);
+        out.v = entry(8).map(v);
     }
     out
 }

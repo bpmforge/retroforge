@@ -22,6 +22,11 @@ pub trait CpuBus {
     /// trap (a trace logger that used `read` would perturb the machine it
     /// was tracing).
     fn peek(&self, addr: u32) -> u8;
+
+    /// The instruction under way has taken `master` clocks by the end of
+    /// the access that follows. Told only before an APU port access, where
+    /// another processor's progress decides what the access sees.
+    fn elapsed(&mut self, _master: u64) {}
 }
 
 /// A flat 16 MiB bus, for unit tests.

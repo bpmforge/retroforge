@@ -96,6 +96,14 @@ pub fn access_cycles(addr: u32, fast_rom: bool) -> u8 {
     }
 }
 
+/// A read takes its value this many master cycles before its cycle ends; a
+/// write lands at the end. superfamicom.org wiki, "Timing": a write to
+/// `$4201` latches the beam "1 dot later than if the same memory access
+/// cycle were reading $2137". Measured too (docs/TESTING.md, W43): the
+/// vblank flag of `$4212`, up from H=0, reads 1 from an access that ends at
+/// clock 4 of the line on.
+pub const READ_SETUP: u64 = 4;
+
 /// A [`CpuBus`] wrapper that tallies the master-cycle cost of the
 /// accesses passing through it.
 ///
@@ -124,6 +132,19 @@ pub struct AccessCost<'a> {
     /// CPU overclock leaves an instruction that does so at its full
     /// master-cycle cost (see [`is_apu_port`]).
     pub apu_port_accesses: u64,
+    /// Ticket W30-08: the CPU overclock, which makes everything but the APU
+    /// ports happen this many times sooner. 1 is the console.
+    pub clock_multiplier: u64,
+    /// The first byte read, which for a running CPU is the opcode.
+    pub opcode: u8,
+    /// How many of the accesses fetched the instruction itself.
+    pub fetches: u64,
+    /// Cost of each of those.
+    fetch: u8,
+    /// Where the next byte of the instruction would come from.
+    next_byte: u32,
+    /// Cost of the latest access.
+    pub last: u8,
 }
 
 /// Ticket W30-08: whether `addr` is one of the APU I/O ports.
@@ -142,6 +163,70 @@ pub fn is_apu_port(addr: u32) -> bool {
     (bank & 0x40 == 0) && (0x2140..=0x217F).contains(&offset)
 }
 
+/// Whether `addr` is in the register window, `$2000-$5FFF` of the system
+/// banks, whose contents can depend on when within the instruction they are
+/// read.
+fn is_register(addr: u32) -> bool {
+    let bank = (addr >> 16) as u8;
+    let offset = (addr & 0xFFFF) as u16;
+    (bank & 0x40 == 0) && (0x2000..=0x5FFF).contains(&offset)
+}
+
+/// The CPU cycles of an instruction in the order most of them take: its
+/// bytes, then the internal cycles, then its other accesses, at their mean
+/// cost. Enough to say on which cycle a transfer stops the CPU.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Cycles {
+    pub fetches: u8,
+    pub fetch: u8,
+    pub internal: u8,
+    pub others: u8,
+    pub other: u8,
+}
+
+impl Cycles {
+    /// The one cycle a halted CPU counts at a time.
+    pub const IDLE: Self = Self {
+        fetches: 0,
+        fetch: 0,
+        internal: 1,
+        others: 0,
+        other: 0,
+    };
+
+    /// Where a transfer that asks for the bus `asked` master cycles into the
+    /// instruction gets it, and how long the CPU's cycle after it is. The
+    /// CPU finishes its cycle and does one more (superfamicom.org wiki,
+    /// "Timing": "the CPU gets one more CPU cycle before the pause"). `next`
+    /// is what follows the instruction: the next opcode's fetch and the
+    /// cycle after it.
+    #[must_use]
+    pub fn stop(&self, asked: u64, next: [u8; 2]) -> (u64, u64) {
+        let run = |len: u8, times: u8| std::iter::repeat_n(u64::from(len), times.into());
+        let mut cycles = run(self.fetch, self.fetches)
+            .chain(run(FAST, self.internal))
+            .chain(run(self.other, self.others))
+            .chain(next.map(u64::from));
+        let mut at = 0;
+        for length in cycles.by_ref() {
+            let start = at;
+            at += length;
+            if start >= asked {
+                break;
+            }
+        }
+        (at, cycles.next().unwrap_or(u64::from(FAST)))
+    }
+}
+
+/// Whether `opcode` is a whole instruction in one byte, so that the CPU's
+/// second cycle on it is an internal one: columns 8, A and B of the opcode
+/// table, `RTI` and `RTS` (WDC W65C816S datasheet, table 5-4).
+#[must_use]
+pub fn is_one_byte(opcode: u8) -> bool {
+    matches!(opcode & 0x0F, 0x08 | 0x0A | 0x0B) || matches!(opcode, 0x40 | 0x60)
+}
+
 impl<'a> AccessCost<'a> {
     pub fn new(inner: &'a mut dyn CpuBus, fast_rom: bool) -> Self {
         Self {
@@ -151,26 +236,73 @@ impl<'a> AccessCost<'a> {
             accesses: 0,
             writes: 0,
             apu_port_accesses: 0,
+            clock_multiplier: 1,
+            opcode: 0,
+            fetches: 0,
+            fetch: 0,
+            next_byte: 0,
+            last: 0,
         }
     }
 
-    fn charge(&mut self, addr: u32) {
+    /// `setup` is how long before the end of its cycle the access happens.
+    fn charge(&mut self, addr: u32, setup: u64) {
+        self.last = access_cycles(addr, self.fast_rom);
+        self.master_cycles += u64::from(self.last);
+        if self.fetches == self.accesses && (self.accesses == 0 || addr == self.next_byte) {
+            self.fetches += 1;
+            self.fetch = self.last;
+            self.next_byte = addr.wrapping_add(1);
+        }
+        self.accesses += 1;
         if is_apu_port(addr) {
             self.apu_port_accesses += 1;
+            self.inner.elapsed(self.master_cycles - setup);
+        } else if is_register(addr) {
+            self.inner
+                .elapsed((self.master_cycles - setup) / self.clock_multiplier.max(1));
         }
-        self.master_cycles += u64::from(access_cycles(addr, self.fast_rom));
-        self.accesses += 1;
+    }
+
+    /// The instruction's CPU cycles, `internal` of which touched no memory.
+    #[must_use]
+    pub fn cycles(&self, internal: u8) -> Cycles {
+        let fetching = self.fetches * u64::from(self.fetch);
+        Cycles {
+            fetches: self.fetches as u8,
+            fetch: self.fetch,
+            internal,
+            others: (self.accesses - self.fetches) as u8,
+            other: ((self.master_cycles - fetching)
+                .checked_div(self.accesses - self.fetches)
+                .unwrap_or(0)) as u8,
+        }
+    }
+
+    /// Master cycles of the instruction's last CPU cycle: an internal one
+    /// for the opcodes that end in it, else the last access.
+    #[must_use]
+    pub fn last_cycle(&self) -> u64 {
+        let ends_inside = self.accesses == 1
+            // Branches, `BRL`, `REP`, `SEP`, `RTS`, `MVP`, `MVN`.
+            || self.opcode & 0x1F == 0x10
+            || matches!(self.opcode, 0x80 | 0x82 | 0xC2 | 0xE2 | 0x60 | 0x44 | 0x54);
+        u64::from(if ends_inside { FAST } else { self.last })
     }
 }
 
 impl CpuBus for AccessCost<'_> {
     fn read(&mut self, addr: u32) -> u8 {
-        self.charge(addr);
-        self.inner.read(addr)
+        self.charge(addr, READ_SETUP);
+        let value = self.inner.read(addr);
+        if self.accesses == 1 {
+            self.opcode = value;
+        }
+        value
     }
 
     fn write(&mut self, addr: u32, value: u8) {
-        self.charge(addr);
+        self.charge(addr, 0);
         self.writes += 1;
         self.inner.write(addr, value);
     }

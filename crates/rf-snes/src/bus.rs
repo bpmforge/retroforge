@@ -20,7 +20,7 @@ use rf_cart::SnesMapMode;
 use crate::apu::spc700::{timing, ApuBus};
 use crate::apu::Apu;
 use crate::cpu::CpuBus;
-use crate::dma::{Dma, CYCLES_PER_BYTE, CYCLES_PER_CHANNEL, HDMA_INDIRECT_LOAD, HDMA_OVERHEAD};
+use crate::dma::{Dma, CYCLES_PER_BYTE, CYCLES_PER_CHANNEL, HDMA_INDIRECT_LOAD};
 use crate::mapping::{map, Target, WRAM_LEN};
 use crate::ppu::Ppu;
 use crate::regs::{IrqTimer, MathUnit, NmiTimen, WramPort};
@@ -98,7 +98,8 @@ pub struct SnesBus {
     pub open_bus: u8,
     pub ppu: Ppu,
     pub apu: Apu,
-    /// Master cycles the APU still owes.
+    /// Time the APU still owes, in master clocks times
+    /// [`crate::apu::SPC_HZ`] ([`Self::owe_apu`]).
     ///
     /// **The APU is never free-running** (§3.4). It is caught up
     /// immediately before any `$2140`-`$2143` access, so the CPU can only
@@ -116,6 +117,9 @@ pub struct SnesBus {
     /// surplus every time and ran the SPC700 at one instruction per owed
     /// cycle, 4.4x too fast (measured by the test that guards this).
     pub apu_overspent: u64,
+    /// Master clocks of the instruction under way that a port access has
+    /// already added to `apu_debt`; 0 between instructions.
+    pub(crate) apu_prepaid: u64,
     /// `$2137`/`$213C`/`$213D`/`$213F`/`$4201` H/V counter latch (W14-10).
     pub hv: crate::regs::HvLatch,
     /// True while an HDMA unit is transferring (ticket W7-15).
@@ -205,9 +209,8 @@ pub struct SnesBus {
     pub gsu: Option<crate::gsu::GsuState>,
     /// The CX4 board state (`None` for every cartridge that does not
     /// report [`rf_cart::Coprocessor::Cx4`]) — see [`Self::install_cx4`].
-    /// Ticket W19-02: the register window, CX4RAM, DMA ports and CX4ROM
-    /// math tables only — the CX4's own program never executes (see
-    /// `crate::cx4`'s module doc for why).
+    /// The SNES-side window is [`crate::cx4`], the processor
+    /// [`crate::cx4_cpu`].
     pub cx4: Option<crate::cx4::Cx4>,
 
     /// The OBC1's three registers (`None` for every cartridge that does
@@ -362,7 +365,11 @@ impl SnesBus {
             hdma_lanes: vec![0; 262],
             rom,
             rom_overrides: Vec::new(),
-            sram: vec![0; sram_len],
+            // Not zeros: a new cartridge's RAM holds leftovers, which a game
+            // rejects by their checksum, but the checksum of zeros is zero.
+            // Big Sky Trooper takes zeros for four saved games and skips
+            // its beginning (W43-04).
+            sram: vec![0xFF; sram_len],
             window_ram: None,
             wram: vec![0; WRAM_LEN],
             vram_address: 0,
@@ -379,6 +386,7 @@ impl SnesBus {
             ppu: Ppu::new(),
             apu: Apu::new(),
             apu_debt: 0,
+            apu_prepaid: 0,
             apu_overspent: 0,
             hv: crate::regs::HvLatch::default(),
             hdma_in_progress: false,
@@ -655,7 +663,7 @@ impl SnesBus {
             }
             // Safe to peek: reading a port has no side effect, and peek
             // must never trigger the catch-up that `read` does.
-            0x2140..=0x2143 => self.apu.cpu_read_port(usize::from(offset - 0x2140)),
+            0x2140..=0x217F => self.apu.cpu_read_port(usize::from(offset & 3)),
             0x4218..=0x421F => {
                 let port = ((offset - 0x4218) / 2) as usize;
                 let word = self.joypads.latched[port];
@@ -703,7 +711,7 @@ impl SnesBus {
             0x4210 => self.timing.read_rdnmi(),
             // $2137 SLHV: latch the beam; the read itself is open bus.
             0x2137 => {
-                let (dot, line) = (self.timing.dot(), self.timing.line);
+                let (line, dot) = self.timing.beam();
                 self.hv.latch(dot, line);
                 self.open_bus
             }
@@ -759,11 +767,12 @@ impl SnesBus {
                 }
                 v
             }
-            // $2140-$2143: catch the APU up FIRST, so what the CPU reads
-            // is a state the APU actually reached.
-            0x2140..=0x2143 => {
+            // $2140-$2143, "mirrored to 2144h..217Fh" (fullsnes "SNES I/O
+            // Map"): catch the APU up FIRST, so what the CPU reads is a
+            // state the APU actually reached.
+            0x2140..=0x217F => {
                 self.catch_up_apu();
-                self.apu.cpu_read_port(usize::from(offset - 0x2140))
+                self.apu.cpu_read_port(usize::from(offset & 3))
             }
             _ => self.read_register_pure(offset).unwrap_or(self.open_bus),
         }
@@ -796,9 +805,9 @@ impl SnesBus {
                     self.ppu.reload_oam_address();
                 }
             }
-            0x2140..=0x2143 => {
+            0x2140..=0x217F => {
                 self.catch_up_apu();
-                self.apu.cpu_write_port(usize::from(offset - 0x2140), value);
+                self.apu.cpu_write_port(usize::from(offset & 3), value);
             }
             0x2115 => self.vmain = value,
             0x2116 => {
@@ -849,7 +858,7 @@ impl SnesBus {
             // counters, the hardware's other route to what $2137 does.
             0x4201 => {
                 if self.hv.write_wrio(value) {
-                    let (dot, line) = (self.timing.dot(), self.timing.line);
+                    let (line, dot) = self.timing.beam();
                     self.hv.latch(dot, line);
                 }
             }
@@ -945,8 +954,9 @@ impl SnesBus {
         })
     }
 
-    /// Run any DMA armed by a `$420B` write, returning its master-cycle
-    /// cost. Called by the system after each instruction — DMA on
+    /// Run any DMA armed by a `$420B` write, returning the master cycles its
+    /// channels work, 0 when there is none ([`crate::dma::Pause`] has what
+    /// that costs the CPU). Called by the system after each instruction — DMA on
     /// hardware halts the CPU, so running it between instructions is the
     /// right granularity for a core that is not yet cycle-stepped.
     pub fn service_dma(&mut self) -> u64 {
@@ -1055,10 +1065,12 @@ impl SnesBus {
         moved
     }
 
+    /// Add `master` clocks to what the APU owes.
+    pub fn owe_apu(&mut self, master: u64) {
+        self.apu_debt += master * crate::apu::SPC_HZ;
+    }
+
     /// Run the APU forward by everything it is owed.
-    ///
-    /// The SPC700 runs at ~1.024 MHz against a 21.477 MHz master clock,
-    /// so one SPC cycle is about 21 master cycles.
     ///
     /// **Called after every CPU instruction, not only on a port access**
     /// (ticket W14-09). Until then this ran ONLY from the `$2140-$2143`
@@ -1081,15 +1093,16 @@ impl SnesBus {
     /// loop below stops the instant that edge is crossed and carries the
     /// unspent budget to the next call instead.
     pub fn catch_up_apu(&mut self) {
-        const MASTER_PER_SPC_CYCLE: u64 = 21;
+        // One SPC cycle in the units of `apu_debt`.
+        let cycle = u64::from(self.timing.region.master_clock_hz());
         // A sanity bound on one call, NOT a budget: the remainder is
         // carried to the next call, never dropped. With the debt settled
         // every instruction a call owes one to a few cycles; the largest
         // honest lump is a full-bank DMA at ~25k, well under this.
         const MAX_CYCLES_PER_CALL: u64 = 1 << 16;
-        let owed = self.apu_debt / MASTER_PER_SPC_CYCLE;
+        let owed = self.apu_debt / cycle;
         let owed = owed.min(MAX_CYCLES_PER_CALL);
-        self.apu_debt -= owed * MASTER_PER_SPC_CYCLE;
+        self.apu_debt -= owed * cycle;
         // Cycles already run ahead come out of this call's budget first.
         if self.apu_overspent >= owed {
             self.apu_overspent -= owed;
@@ -1220,7 +1233,7 @@ impl SnesBus {
             // back into `apu_debt` for the next call to draw on, rather
             // than being folded into `apu_overspent` (which means "ran
             // ahead of what was owed").
-            self.apu_debt += (spc_cycles - spent) * MASTER_PER_SPC_CYCLE;
+            self.apu_debt += (spc_cycles - spent) * cycle;
             self.apu_overspent = 0;
         } else {
             // Anything overspent comes out of the next catch-up, so the
@@ -1297,21 +1310,27 @@ impl SnesBus {
     ///
     /// Each enabled channel reloads its table pointer from `$43x2`-`$43x4`
     /// and reads its first line counter. This happens once per frame, not
-    /// once per enable — a game that sets `$420C` mid-frame does not get
-    /// a transfer until the next frame's init, which is what
-    /// `hdmaen_latch_test` checks.
+    /// once per enable: a channel switched on later goes on from the pointer
+    /// and the counter in `$43x8`-`$43xA`, which the program must have set
+    /// (fullsnes, "Starting HDMA midframe"). Street Fighter Alpha 2 starts
+    /// its windows on line 21 like that.
     ///
-    /// Returns the master cycles the CPU is paused for: "~18 master cycles,
-    /// plus 8 master cycles for each channel set for direct HDMA and 24
-    /// master cycles for each channel set for indirect HDMA"
-    /// (superfamicom.org wiki, "DMA and HDMA").
+    /// Such a channel moves a unit on its first line if a channel was on
+    /// here, and otherwise only counts. fullsnes saw both and is not sure
+    /// what decides; this is what a reference emulator does (W43-04).
+    ///
+    /// Returns the master cycles the channels work: "8 master cycles for
+    /// each channel set for direct HDMA and 24 master cycles for each
+    /// channel set for indirect HDMA" (superfamicom.org wiki, "DMA and
+    /// HDMA"); [`crate::dma::Pause`] has what that costs the CPU.
     pub fn hdma_init(&mut self) -> u64 {
-        let mut cycles = if self.hdmaen == 0 { 0 } else { HDMA_OVERHEAD };
+        let mut cycles = 0;
+        let any = self.hdmaen != 0;
         for ch in 0..8 {
             let enabled = self.hdmaen & (1 << ch) != 0;
             let c = &mut self.dma.channels[ch];
-            c.hdma_done = !enabled;
-            c.do_transfer = false;
+            c.hdma_done = false;
+            c.do_transfer = any;
             if !enabled {
                 continue;
             }
@@ -1357,7 +1376,8 @@ impl SnesBus {
 
     /// Run one scanline of HDMA for every enabled channel.
     ///
-    /// Returns the master-cycle cost. Called once per visible scanline —
+    /// Returns the master cycles the channels work, 0 when none is running.
+    /// Called once per visible scanline —
     /// HDMA is what makes gradients, wavy effects and most split-screen
     /// HUDs work, and it is the reason a mode-7 perspective demo looks
     /// like perspective rather than a flat rotated plane.
@@ -1380,9 +1400,6 @@ impl SnesBus {
             // "Each active channel incurs another 8 master cycles overhead
             // [...] whether or not a transfer actually occurs"
             // (superfamicom.org wiki, "DMA and HDMA").
-            if cycles == 0 {
-                cycles = HDMA_OVERHEAD;
-            }
             cycles += CYCLES_PER_CHANNEL;
             if self.dma.channels[ch].do_transfer {
                 // Ticket W13-02c: this is the moment a channel actually
@@ -1479,6 +1496,16 @@ impl SnesBus {
 }
 
 impl CpuBus for SnesBus {
+    /// Let the APU and the beam catch up to the moment of the register
+    /// access rather than to the start of the instruction: a `CMP $2140`
+    /// samples the port about 30 master clocks in, more than one SPC700
+    /// cycle, and a `LDA $4210` sees a vblank that began in that time.
+    fn elapsed(&mut self, master: u64) {
+        self.owe_apu(master.saturating_sub(self.apu_prepaid));
+        self.apu_prepaid = self.apu_prepaid.max(master);
+        self.timing.ahead = master;
+    }
+
     fn read(&mut self, addr: u32) -> u8 {
         let target = self.target(addr);
         // Ticket W17-04: note ROM/BW-RAM contention for this step's SA-1
@@ -1740,7 +1767,7 @@ impl CpuBus for SnesBus {
                     // modelled — see `crate::cx4::dma_transfer`'s doc.
                     // Needs `self.rom`, which `Cx4` does not hold.
                     if offset == 0x7F47 {
-                        crate::cx4::dma_transfer(c, self.mode, &self.rom, value);
+                        crate::cx4::dma_transfer(c, &self.rom, value);
                     }
                 }
             }

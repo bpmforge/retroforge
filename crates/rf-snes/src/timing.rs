@@ -112,6 +112,8 @@ impl Region {
 pub const VBLANK_START_LINE: u16 = 225;
 /// Dots the composer actually draws. Beyond this is hblank.
 pub const WIDTH_DOTS: u16 = 256;
+/// Where hblank starts (fullsnes "H=274: set hblank flag").
+pub const HBLANK_DOT: u16 = 274;
 /// First scanline of vblank with overscan (`$2133` bit 2) enabled.
 ///
 /// Overscan does not add lines to the frame — 262 is 262 either way. It
@@ -122,48 +124,89 @@ pub const WIDTH_DOTS: u16 = 256;
 pub const VBLANK_START_LINE_OVERSCAN: u16 = 240;
 /// Roughly three scanlines, per §3.1's "starts ~line 225, 3-4 lines".
 pub const AUTO_JOYPAD_CYCLES: u64 = 4224;
+/// The controller read does not start with vblank but at the next multiple
+/// of this many master cycles since power-on, so its place in the frame
+/// drifts. fullsnes "SNES Controllers": it "begins between H=32.5 and H=95.5
+/// of the first V-Blank scanline, and ends 4224 master cycles later ... it
+/// begins at H=74.5 on the first frame, and thereafter some multiple of 256
+/// cycles after the start of the previous read that falls within the
+/// observed range". Battle Grand Prix waits for the read with interrupts on
+/// and then has to catch the end of vblank within 46 cycles: with a read
+/// that ends at the same dot every frame it never does.
+pub const AUTO_JOYPAD_STEP: u64 = 256;
+/// The earliest start of the read after vblank starts, H=32.5 (see
+/// [`AUTO_JOYPAD_STEP`]; the first read's H=74.5 is 2 cycles short of a
+/// multiple of 256).
+const AUTO_JOYPAD_EARLIEST: u64 = 132;
+
+/// Master cycle of the first line at which the CPU runs its first
+/// instruction after power-on; measured on the reference (docs/TESTING.md,
+/// W43). It fixes the CPU's phase against the beam for good: a program that
+/// never waits for the beam meets every line where the console does.
+pub const RESET_CYCLES: u64 = 186;
+
+/// Master cycles the APU has already run by then. The console's sound chip
+/// has a crystal of its own, so any value would do; with this one both
+/// processors read each other's ports in the reference's order for longest.
+pub const APU_RESET_LEAD: u64 = 148;
 
 /// Master cycle within a scanline at which the S-CPU's WRAM refresh starts
-/// (ticket W37-00b). fullsnes "SNES Timings": "the CPU is paused for 40
-/// master cycles per scanline (DRAM refresh), at around H=538" — the
-/// whole bus stops, so the CPU and DMA lose the time while the raster,
-/// the APU and the math unit's wall clock carry on.
+/// (ticket W37-00b). superfamicom.org wiki, "Timing": it "begins at 538
+/// cycles into the first scanline of the first frame, and thereafter some
+/// multiple of 8 cycles after the previous pause that comes closest to 536",
+/// so it is 4 cycles earlier on the lines that start 4 cycles off that
+/// clock ([`Timing::refresh_stall`]). The whole bus stops, so the CPU and
+/// DMA lose the time while the raster, the APU and the math unit's wall
+/// clock carry on.
 pub const REFRESH_AT: u64 = 538;
 
 /// How long the refresh holds the bus each scanline (see [`REFRESH_AT`]).
 pub const REFRESH_CYCLES: u64 = 40;
 
-/// Master cycles of refresh stall owed for a span of `elapsed` master
-/// cycles that starts `line_cycles` into a scanline: [`REFRESH_CYCLES`]
-/// for every refresh point (`REFRESH_AT` of each line) the span crosses.
-/// Closed form, no loop.
-#[must_use]
-pub fn refresh_stall(line_cycles: u64, elapsed: u64) -> u64 {
-    // Positions measured from the refresh point of the line `line_cycles`
-    // belongs to (offset by one line so the subtraction never goes below
-    // zero); a point is crossed when the span reaches it.
-    let start = line_cycles + MASTER_PER_LINE - REFRESH_AT;
-    let end = start + elapsed;
-    (end / MASTER_PER_LINE - start / MASTER_PER_LINE) * REFRESH_CYCLES
-}
+/// Master cycle within a scanline at which HDMA asks for the bus (ticket
+/// W43-01). The CPU finishes its cycle and one more, which puts the
+/// transfer at the "H=278, V=0..224 HDMA transfers" of fullsnes "H/V
+/// Events". The bytes land in hblank, so they change the NEXT line.
+pub const HDMA_AT: u64 = 276 * MASTER_PER_DOT;
 
-/// Master cycle within a scanline at which HDMA transfers its units
-/// (ticket W43-01). fullsnes "H/V Events": "H=278, V=0..224 HDMA
-/// transfers". The bytes land in hblank, so they change the NEXT line.
-pub const HDMA_AT: u64 = 278 * MASTER_PER_DOT;
+/// Master cycle within line 0 at which HDMA asks for the bus to load its
+/// tables, likewise two CPU cycles before the "V=0, H=6 reload HDMA
+/// registers" of fullsnes.
+pub const HDMA_INIT_AT: u64 = 4 * MASTER_PER_DOT;
+
+/// Master cycle within the first line of vblank at which `$4210` bit 7
+/// rises. fullsnes "H/V Events": "H=0.5, V=225 set NMI flag".
+pub const NMI_FLAG_AT: u64 = 2;
+
+/// How long an interrupt flag must have been up before the last cycle of
+/// an instruction for the CPU to take it at the end of that instruction
+/// rather than after the next one (ticket W43-03).
+///
+/// Measured in a reference emulator with test cartridges that sweep NMI and
+/// H/V IRQ through every phase of a loop of 2- to 6-cycle instructions
+/// (docs/TESTING.md, W43): with the flag times of fullsnes "H/V Events",
+/// the interrupt was taken whenever the last cycle began 4 or more master
+/// clocks after the flag, and never when it began 2 or fewer after.
+pub const INTERRUPT_SETUP: u64 = 4;
 
 /// What advancing the clock produced.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Events {
-    /// Vblank began during this advance — the NMI edge.
+    /// The first line of vblank began.
     pub vblank_started: bool,
-    /// An H/V IRQ comparison matched.
+    /// `$4210` bit 7 rose ([`NMI_FLAG_AT`]) — the NMI edge.
+    pub nmi: bool,
+    /// The H/V timer raised its flag.
     pub irq: bool,
     /// The auto-joypad window just closed — the moment the controller
     /// state is latched into `$4218`-`$421F`.
     pub auto_joypad_done: bool,
-    /// A new frame began: HDMA must re-initialise from its tables.
+    /// A new frame began.
     pub frame_started: bool,
+    /// The beam reached [`HDMA_INIT_AT`] on line 0.
+    pub hdma_init: bool,
+    /// The WRAM refresh ([`REFRESH_AT`]) stops the bus now.
+    pub refresh: bool,
     /// A line before vblank began: its registers are latched now.
     pub visible_line_started: bool,
     /// The beam reached [`HDMA_AT`] on a line before vblank.
@@ -179,7 +222,8 @@ pub struct Timing {
     pub frame: u64,
     /// `$4210` bit 7. Set when vblank begins, cleared by reading it.
     pub nmi_flag: bool,
-    /// Master cycles remaining in the auto-joypad window.
+    /// Master cycles until the controller read is over, 0 when none is due.
+    /// It is under way in the last [`AUTO_JOYPAD_CYCLES`] of them.
     pub auto_joypad_remaining: u64,
     /// First vblank line: 225 normally, 240 with overscan (W7-06).
     ///
@@ -188,6 +232,16 @@ pub struct Timing {
     pub vblank_start: u16,
     /// NTSC or PAL (ticket W7-10).
     pub region: Region,
+    /// `$2133` bit 0, pushed by the system: it decides how long a frame is.
+    pub interlace: bool,
+    /// How far into the instruction being executed the CPU is, for the
+    /// registers that show the beam: the clock itself only moves when the
+    /// instruction is over. Zero between instructions.
+    pub(crate) ahead: u64,
+    /// `$4210` was read after the flag rose and before the clock got there.
+    nmi_acknowledged: bool,
+    /// The master clock since reset at the start of this line, modulo 8.
+    pub(crate) line_phase: u64,
 }
 
 impl Default for Timing {
@@ -217,6 +271,10 @@ impl Timing {
             nmi_flag: false,
             auto_joypad_remaining: 0,
             region,
+            interlace: false,
+            ahead: 0,
+            nmi_acknowledged: false,
+            line_phase: 0,
         }
     }
 
@@ -228,10 +286,60 @@ impl Timing {
         self.frame & 1 != 0
     }
 
-    /// Scanlines in a frame under the active region.
+    /// Scanlines in this frame: the region's, and one more in the first
+    /// field of an interlaced picture (fullsnes "H/V Events": "V=262/312
+    /// Extra scanline (occurs only in Interlace Field=0)").
     #[must_use]
     pub fn lines_per_frame(&self) -> u16 {
-        self.region.lines_per_frame()
+        self.region.lines_per_frame() + u16::from(self.interlace && !self.field())
+    }
+
+    /// Master cycles in the current line. fullsnes "H/V Events": "V=240
+    /// Short scanline in Non-interlaced 60Hz field=1", "V=311 Long scanline
+    /// in Interlaced 50Hz field=1", each by one dot.
+    #[must_use]
+    pub fn line_length(&self) -> u64 {
+        match (self.region, self.interlace, self.line) {
+            (Region::Ntsc, false, 240) if self.field() => MASTER_PER_LINE - MASTER_PER_DOT,
+            (Region::Pal, true, 311) if self.field() => MASTER_PER_LINE + MASTER_PER_DOT,
+            _ => MASTER_PER_LINE,
+        }
+    }
+
+    /// Where on this line the refresh starts ([`REFRESH_AT`]).
+    fn refresh_at(&self) -> u64 {
+        REFRESH_AT - self.line_phase
+    }
+
+    /// Master cycles of refresh stall owed for a span of `elapsed` master
+    /// cycles from here: [`REFRESH_CYCLES`] for every refresh point the span
+    /// crosses. Closed form, no loop; a span of several lines takes the
+    /// refresh to be at this line's place in all of them.
+    #[must_use]
+    pub fn refresh_stall(&self, elapsed: u64) -> u64 {
+        // Positions measured from the refresh point of this line (offset by
+        // one line so the subtraction never goes below zero); a point is
+        // crossed when the span reaches it.
+        let start = self.line_cycles + MASTER_PER_LINE - self.refresh_at();
+        let end = start + elapsed;
+        (end / MASTER_PER_LINE - start / MASTER_PER_LINE) * REFRESH_CYCLES
+    }
+
+    /// Line and master cycle at which the CPU is, [`Self::ahead`] included.
+    fn now(&self) -> (u16, u64) {
+        let at = self.line_cycles + self.ahead + self.refresh_stall(self.ahead);
+        match at.checked_sub(self.line_length()) {
+            None => (self.line, at),
+            Some(at) if self.line + 1 >= self.lines_per_frame() => (0, at),
+            Some(at) => (self.line + 1, at),
+        }
+    }
+
+    /// Line and dot at which the CPU is, for the `$2137` counter latch.
+    #[must_use]
+    pub fn beam(&self) -> (u16, u16) {
+        let (line, at) = self.now();
+        (line, (at / MASTER_PER_DOT) as u16)
     }
 
     /// Current dot within the scanline.
@@ -283,26 +391,63 @@ impl Timing {
 
     #[must_use]
     pub fn auto_joypad_busy(&self) -> bool {
-        self.auto_joypad_remaining > 0
+        let left = self.auto_joypad_remaining.saturating_sub(self.ahead);
+        (1..=AUTO_JOYPAD_CYCLES).contains(&left)
+    }
+
+    /// Schedule the controller read for a vblank that begins `clock` master
+    /// cycles after power-on.
+    pub fn start_auto_joypad(&mut self, clock: u64) {
+        let start = (clock + AUTO_JOYPAD_EARLIEST).next_multiple_of(AUTO_JOYPAD_STEP);
+        self.auto_joypad_remaining = start - clock + AUTO_JOYPAD_CYCLES;
     }
 
     /// `$4210` RDNMI — bit 7 is the vblank flag, **cleared by this read**.
     /// The low nibble is the CPU version (2 on every retail console).
     pub fn read_rdnmi(&mut self) -> u8 {
-        let v = (u8::from(self.nmi_flag) << 7) | 0x02;
+        let (line, at) = self.now();
+        if line < self.line {
+            // Vblank ended before the read.
+            self.nmi_flag = false;
+        }
+        let risen = line == self.vblank_start
+            && at >= NMI_FLAG_AT
+            && (self.line, self.line_cycles) < (line, NMI_FLAG_AT);
+        if risen {
+            self.nmi_acknowledged = true;
+        }
+        let v = (u8::from(self.nmi_flag || risen) << 7) | 0x02;
         self.nmi_flag = false;
         v
+    }
+
+    /// Master cycles from the start of the last `cycles` of the CPU's own
+    /// work to the end of a span of `cpu` cycles of it and then `dma` of a
+    /// transfer, with the WRAM refresh that falls in them.
+    #[must_use]
+    pub fn tail(&self, cpu: u64, dma: u64, cycles: u64) -> u64 {
+        let before = cpu.saturating_sub(cycles);
+        cpu - before + dma + self.refresh_stall(cpu + dma) - self.refresh_stall(before)
+    }
+
+    /// Whether the beam has finished drawing `line` of the current frame.
+    #[must_use]
+    pub fn line_drawn(&self, line: u16) -> bool {
+        self.line > line || (self.line == line && self.dot() >= HBLANK_DOT)
     }
 
     /// `$4212` HVBJOY — vblank, hblank and auto-joypad-busy flags.
     #[must_use]
     pub fn read_hvbjoy(&self) -> u8 {
+        let (line, at) = self.now();
         let mut v = 0;
-        if self.in_vblank() {
+        if line >= self.vblank_start {
             v |= 0x80;
         }
-        // Hblank is roughly dot 274 onward.
-        if self.dot() >= 274 {
+        // fullsnes "H/V Events": "H=1 clear hblank flag", "H=274 set hblank
+        // flag".
+        let dot = at / MASTER_PER_DOT;
+        if dot >= u64::from(HBLANK_DOT) || dot < 1 {
             v |= 0x40;
         }
         if self.auto_joypad_busy() {
@@ -311,82 +456,80 @@ impl Timing {
         v
     }
 
-    /// Advance by up to `left` master cycles, stopping early at the end of
-    /// a line and at [`HDMA_AT`], and leaving in `left` what remains. The
-    /// caller handles each stop's events and calls again, so a DMA that
-    /// lasts many lines still gets every line's events in order (ticket
-    /// W43-01): handed over as one batch, the last lines of a frame used up
-    /// the next frame's HDMA tables.
+    /// Advance by up to `left` master cycles, stopping early at the next
+    /// thing that happens on the line ([`Events`]) and leaving in `left`
+    /// what remains. The caller handles each stop and calls again, so a DMA
+    /// that lasts many lines still gets every line's events in order
+    /// (ticket W43-01), and `left` says how long before the end of the span
+    /// an interrupt flag rose.
     ///
-    /// Law 8: a call with `left > 0` always takes at least one cycle off it.
+    /// Law 8: a call with `left > 0` always takes at least one cycle off it,
+    /// because every stop is past `line_cycles`.
     ///
-    /// `irq_match` is asked once per dot crossed, so an H/V comparison
-    /// cannot be stepped over by a long instruction — which is exactly
-    /// how a coarser model loses IRQs that a game relies on.
-    pub fn advance(
-        &mut self,
-        left: &mut u64,
-        auto_joypad_enabled: bool,
-        mut irq_match: impl FnMut(u16, u16) -> bool,
-    ) -> Events {
+    /// `irq_at` gives the master cycle of a line at which the H/V timer
+    /// raises its flag ([`crate::regs::IrqTimer::position`]).
+    pub fn advance(&mut self, left: &mut u64, irq_at: impl Fn(u16) -> Option<u64>) -> Events {
         let mut events = Events::default();
+        if *left == 0 {
+            return events;
+        }
+        let from = self.line_cycles;
+        // `$2133` can shorten the line behind the beam's back.
+        let line_end = self.line_length().max(from + 1);
+        let irq = irq_at(self.line);
+        let hdma = (!self.in_vblank()).then_some(HDMA_AT);
+        let hdma_init = (self.line == 0).then_some(HDMA_INIT_AT);
+        let nmi = (self.line == self.vblank_start).then_some(NMI_FLAG_AT);
+        let joypad = (self.auto_joypad_remaining > 0).then_some(from + self.auto_joypad_remaining);
+        let refresh = self.refresh_at();
+        let stop = [irq, hdma, hdma_init, nmi, joypad, Some(refresh)]
+            .into_iter()
+            .flatten()
+            .filter(|&at| at > from)
+            .fold(line_end, u64::min);
 
-        while *left > 0 {
-            let to_next_dot = MASTER_PER_DOT - (self.line_cycles % MASTER_PER_DOT);
-            let chunk = (*left).min(to_next_dot);
-            self.line_cycles += chunk;
-            *left -= chunk;
-            if self.auto_joypad_remaining > 0 {
-                self.auto_joypad_remaining = self.auto_joypad_remaining.saturating_sub(chunk);
-                // Latching on the CLOSING EDGE, not "whenever idle".
-                // Software reads $4218 expecting the value sampled by the
-                // window that just finished; re-latching continuously
-                // would make the port track the controller in real time
-                // and quietly hide any bug in the window's timing.
-                if self.auto_joypad_remaining == 0 {
-                    events.auto_joypad_done = true;
-                }
-            }
+        let chunk = (*left).min(stop - from);
+        let at = from + chunk;
+        self.line_cycles = at;
+        *left -= chunk;
 
-            let line_ended = self.line_cycles >= MASTER_PER_LINE;
-            if line_ended {
-                self.line_cycles -= MASTER_PER_LINE;
-                self.line += 1;
-                if self.line >= self.region.lines_per_frame() {
-                    self.line = 0;
-                    self.frame += 1;
-                }
-                events.visible_line_started = !self.in_vblank();
-                if self.line == 0 {
-                    events.frame_started = true;
-                    // fullsnes "SNES Interrupts", $4210 RDNMI: "The flag
-                    // gets reset automatically at end of Vblank, and gets
-                    // also reset after reading from this register." Read-
-                    // on-clear (below) was already modelled; this is the
-                    // other half — a title that never reads $4210 during
-                    // one vblank must not see a stale flag carried into
-                    // the NEXT frame's active display (W14-35).
-                    self.nmi_flag = false;
-                }
-                if self.line == self.vblank_start {
-                    // The NMI edge. The flag latches here and stays set
-                    // until something reads $4210 — a game that never
-                    // reads it still sees it on the next poll.
-                    self.nmi_flag = true;
-                    events.vblank_started = true;
-                    if auto_joypad_enabled {
-                        self.auto_joypad_remaining = AUTO_JOYPAD_CYCLES;
-                    }
-                }
-            }
+        events.irq = irq == Some(at);
+        events.hdma = hdma == Some(at);
+        events.hdma_init = hdma_init == Some(at);
+        events.refresh = refresh == at;
+        if nmi == Some(at) {
+            // A read of $4210 later in the same instruction has already
+            // seen this flag and acknowledged it.
+            self.nmi_flag = !std::mem::take(&mut self.nmi_acknowledged);
+            events.nmi = true;
+        }
+        if joypad.is_some() {
+            self.auto_joypad_remaining -= chunk;
+            // Latching on the CLOSING EDGE, not "whenever idle". Software
+            // reads $4218 expecting the value sampled by the window that
+            // just finished; re-latching continuously would make the port
+            // track the controller in real time and quietly hide any bug in
+            // the window's timing.
+            events.auto_joypad_done = self.auto_joypad_remaining == 0;
+        }
 
-            if self.line_cycles.is_multiple_of(MASTER_PER_DOT) && irq_match(self.dot(), self.line) {
-                events.irq = true;
+        if at == line_end {
+            self.line_cycles = 0;
+            self.line_phase = (self.line_phase + line_end) % crate::dma::CLOCK;
+            self.line += 1;
+            if self.line >= self.lines_per_frame() {
+                self.line = 0;
+                self.frame += 1;
+                events.frame_started = true;
+                // fullsnes "SNES Interrupts", $4210 RDNMI: "The flag gets
+                // reset automatically at end of Vblank, and gets also reset
+                // after reading from this register." A title that never
+                // reads $4210 during one vblank must not see a stale flag
+                // carried into the NEXT frame's active display (W14-35).
+                self.nmi_flag = false;
             }
-            events.hdma = self.line_cycles == HDMA_AT && !self.in_vblank();
-            if line_ended || events.hdma {
-                break;
-            }
+            events.visible_line_started = !self.in_vblank();
+            events.vblank_started = self.line == self.vblank_start;
         }
         events
     }

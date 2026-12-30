@@ -54,8 +54,15 @@
 pub mod boot;
 pub mod dsp;
 
-/// SPC cycles per DSP sample: 1.024 MHz / 32 kHz.
 pub mod spc700;
+
+/// SPC700 cycles per second. The nominal 1.024 MHz comes from a ceramic
+/// resonator, not a crystal; consoles measure at 32,040 samples a second,
+/// 32 cycles each (nesdev forum "S-SMP/S-DSP timing",
+/// <https://nesdev.nes.science/f12/t17644.xhtml>). A game that uploads
+/// music while its picture runs depends on the difference: 47 KB take two
+/// more scanlines at the nominal clock.
+pub const SPC_HZ: u64 = 32_040 * 32;
 
 use spc700::{ApuBus, Spc700};
 
@@ -282,10 +289,7 @@ impl Apu {
         self.cpu = Spc700::new();
         self.ipl_enabled = true;
         self.boot = boot::IplBoot::new();
-        // The $AA/$BB the CPU polls for. Published at reset, before
-        // anything else: a CPU that never sees this pair concludes there
-        // is no APU at all.
-        self.ports_out = boot::IplBoot::ready_ports();
+        self.ports_out = [0; 4];
         let lo = self.read(0xFFFE);
         let hi = self.read(0xFFFF);
         self.cpu.pc = u16::from(lo) | (u16::from(hi) << 8);
@@ -387,10 +391,10 @@ impl Apu {
         if !self.in_ipl_window(self.cpu.pc) {
             return;
         }
-        // NOT `Ready` yet, and NOT `$AA`/`$BB` yet: the real ROM clears
-        // zero page first (`IPL_INIT_CYCLES`), and the echo of the jump's
-        // counter stays on port 0 for the 65816 to read meanwhile.
-        self.boot = boot::IplBoot::rebooting();
+        // NOT `$AA`/`$BB` yet: the real ROM clears zero page first
+        // (`IPL_INIT_CYCLES`), and the echo of the jump's counter stays on
+        // port 0 for the 65816 to read meanwhile.
+        self.boot = boot::IplBoot::entered_at(self.cpu.pc);
         // The HLE owns the machine again until it hands back.
         self.cpu.stopped = true;
     }
@@ -431,33 +435,14 @@ impl Apu {
 
     /// Advance the HLE boot handshake from the current port state.
     ///
-    /// Called once per APU instruction, which is what makes it equivalent
-    /// to the IPL's own polling loop.
+    /// Called once per SPC cycle while the handshake runs.
     pub(crate) fn poll_boot(&mut self) {
         if self.boot.is_running() {
             return;
         }
-        match self.boot.poll(self.ports_in) {
-            boot::BootAction::Echo(v) => self.ports_out[0] = v,
-            boot::BootAction::Publish => {
-                let ready = boot::IplBoot::ready_ports();
-                self.ports_out[0] = ready[0];
-                self.ports_out[1] = ready[1];
-            }
-            boot::BootAction::Store {
-                address,
-                value,
-                echo,
-            } => {
-                self.aram[usize::from(address)] = value;
-                self.ports_out[0] = echo;
-            }
-            boot::BootAction::Run { entry, echo } => {
-                // Echo FIRST, then hand over: the CPU is already spinning
-                // on `CMP $2140 / BNE` waiting for exactly this byte, and
-                // it never gets another chance to see it once the SPC700
-                // owns the ports.
-                self.ports_out[0] = echo;
+        match self.boot.poll(self.ports_in, &mut self.aram) {
+            boot::BootAction::Port { index, value } => self.ports_out[index] = value,
+            boot::BootAction::Run { entry } => {
                 // Hand over to the real SPC700 core. The IPL stays banked
                 // IN (ticket W14-10): fullsnes `$F1` — "bit 7: IPL ROM
                 // enable (0=Off, 1=On, initial value)" — and nothing but
@@ -471,8 +456,14 @@ impl Apu {
                 // read the CPU's `$FF` as STOP, and the 65816 waited for
                 // `$AA`/`$BB` for ever. With the window still mapped the
                 // jump lands in it and [`Apu::reenter_ipl`] does its job.
-                self.cpu.pc = entry;
-                self.cpu.stopped = false;
+                //
+                // fullsnes, "Boot ROM Disassembly": the program starts with
+                // "A=0, X=0, Y=0, SP=EFh, PSW=02h".
+                self.cpu = Spc700 {
+                    pc: entry,
+                    psw: 0x02,
+                    ..Spc700::new()
+                };
             }
             boot::BootAction::None => {}
         }
@@ -858,7 +849,7 @@ impl Apu {
         for v in &mut self.aux {
             *v = i.u8()?;
         }
-        self.boot.load(i)?;
+        self.boot.load(i, &mut self.aram)?;
         self.dsp.load(i)
     }
 }

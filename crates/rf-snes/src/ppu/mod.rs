@@ -406,6 +406,15 @@ impl SetIni {
     }
 }
 
+/// VRAM, OAM and CGRAM at the end of a picture
+/// ([`Ppu::picture_memory`]).
+#[derive(Debug, Clone)]
+pub struct PictureMemory {
+    pub vram: Vec<u8>,
+    pub oam: Vec<u8>,
+    pub cgram: [u16; CGRAM_ENTRIES],
+}
+
 /// What a sink needs to know about a hires line
 /// ([`rf_core_api::CoreSink::video_scanline_hires`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,6 +477,10 @@ pub struct Ppu {
     /// [`Ppu::render_scanline_masked`] and reset to [`WidenMask::ALL`]
     /// by every accuracy render, so it cannot leak between frames.
     pub widen_mask: WidenMask,
+    /// Report sprites the per-line limits dropped through
+    /// [`Scanline::overlay`] (an opt-in enhancement, off by default). Not
+    /// machine state.
+    pub sprite_overlay: bool,
     /// Ticket W32-03: render under the bsnes-hd widescreen convention (see
     /// `Ppu::set_wide_convention`). Presentation only and off by default;
     /// not part of the saved machine.
@@ -616,6 +629,10 @@ pub struct Ppu {
     line_cgram: std::sync::Arc<Vec<Option<[u16; CGRAM_ENTRIES]>>>,
     completed_line_cgram: std::sync::Arc<Vec<Option<[u16; CGRAM_ENTRIES]>>>,
 
+    /// The memories the last finished picture was drawn from; see
+    /// [`Self::picture_memory`]. Not saved.
+    picture: Option<std::sync::Arc<PictureMemory>>,
+
     /// `$213E` bit 6: more than 32 sprites on a line.
     pub range_over: bool,
     /// `$213E` bit 7: more than 34 tile slivers on a line.
@@ -653,6 +670,7 @@ impl Ppu {
     pub fn new() -> Self {
         Self {
             widen_mask: WidenMask::ALL,
+            sprite_overlay: false,
             wide_convention: false,
             convention_pad: None,
             vram: vec![0; 64 * 1024],
@@ -687,6 +705,7 @@ impl Ppu {
             line_cgram: std::sync::Arc::new(vec![None; VISIBLE_LINES_OVERSCAN as usize]),
             completed_line_cgram: std::sync::Arc::new(vec![None; VISIBLE_LINES_OVERSCAN as usize]),
             direct_color: false,
+            picture: None,
             range_over: false,
             time_over: false,
             bgofs_latch: 0,
@@ -955,11 +974,7 @@ impl Ppu {
     #[must_use]
     pub fn line_color_math_active(&self, y: u16) -> bool {
         let idx = usize::from(y + 1);
-        let state = if self.line_uses_completed(idx) {
-            self.completed_line_state[idx]
-        } else {
-            self.line_state.get(idx).copied().flatten()
-        };
+        let state = self.drawn_state(idx);
         let math = state.map_or(self.color_math, |s| s.color_math);
         (math.enable != 0 && math.prevent_mode != 3) || math.clip_mode != 0
     }
@@ -973,11 +988,7 @@ impl Ppu {
     #[must_use]
     pub fn line_registers(&self, y: u16) -> rf_core_api::LineRegisters {
         let idx = usize::from(y + 1);
-        let state = if self.line_uses_completed(idx) {
-            self.completed_line_state[idx]
-        } else {
-            self.line_state.get(idx).copied().flatten()
-        };
+        let state = self.drawn_state(idx);
         let (palette, brightness) = self.line_palette(y);
         let (bgs, tm, ts, math) = state
             .map_or((self.bgs, self.tm_bits(), self.ts, self.color_math), |s| {
@@ -1007,11 +1018,7 @@ impl Ppu {
     #[must_use]
     pub fn line_hires(&self, y: u16) -> Option<HiresLine> {
         let idx = usize::from(y + 1);
-        let state = if self.line_uses_completed(idx) {
-            self.completed_line_state[idx]
-        } else {
-            self.line_state.get(idx).copied().flatten()
-        };
+        let state = self.drawn_state(idx);
         let (mode, setini, field) = state.map_or((self.bg_mode, self.setini, self.field), |s| {
             (s.bg_mode, s.setini, s.field)
         });
@@ -1030,17 +1037,13 @@ impl Ppu {
     #[must_use]
     pub fn line_palette(&self, y: u16) -> ([u16; CGRAM_ENTRIES], u8) {
         let idx = usize::from(y + 1);
-        let (state, cgram) = if self.line_uses_completed(idx) {
-            (
-                self.completed_line_state[idx],
-                self.completed_line_cgram.get(idx).copied().flatten(),
-            )
+        let state = self.drawn_state(idx);
+        let cgram = if self.line_uses_completed(idx) {
+            &self.completed_line_cgram
         } else {
-            (
-                self.line_state.get(idx).copied().flatten(),
-                self.line_cgram.get(idx).copied().flatten(),
-            )
+            &self.line_cgram
         };
+        let cgram = cgram.get(idx).copied().flatten();
         let (forced_blank, brightness) = state.map_or((self.forced_blank, self.brightness), |s| {
             (s.forced_blank, s.brightness)
         });
@@ -1098,6 +1101,33 @@ impl Ppu {
         }
     }
 
+    /// Keep the memories as the picture that just ended was drawn from them
+    /// (ticket W43-04). Called as vblank starts, before the game's transfers
+    /// for the next picture.
+    pub fn keep_picture_memory(&mut self) {
+        let kept = self.picture.get_or_insert_with(|| {
+            std::sync::Arc::new(PictureMemory {
+                vram: Vec::new(),
+                oam: Vec::new(),
+                cgram: [0; CGRAM_ENTRIES],
+            })
+        });
+        let kept = std::sync::Arc::make_mut(kept);
+        kept.vram.clone_from(&self.vram);
+        kept.oam.clear();
+        kept.oam.extend_from_slice(&self.oam);
+        kept.cgram = self.cgram;
+    }
+
+    /// The memories the last finished picture was drawn from, `None` before
+    /// the first one. After a [`rf_core_api::Step::Frame`] the live ones
+    /// already belong to the next picture, so whatever is matched against
+    /// the picture (which sprite won a dot, where its tiles are) reads these.
+    #[must_use]
+    pub fn picture_memory(&self) -> Option<&PictureMemory> {
+        self.picture.as_deref()
+    }
+
     /// Move the frame that just finished into the `completed` snapshot the
     /// render path composes from, then reset the live buffers for the
     /// frame starting now (ticket W14-31).
@@ -1122,21 +1152,28 @@ impl Ppu {
         std::sync::Arc::make_mut(&mut self.line_cgram).fill(None);
     }
 
-    /// Does the just-completed frame carry its own record for hardware
-    /// line `idx`?
+    /// Whether hardware line `idx` is composed from the last completed
+    /// frame's records instead of the live ones.
     ///
-    /// The proxy for "which set should composition read for this line":
-    /// every line a full elapsed frame reaches gets latched (the
-    /// `visible_lines_crossed` loop in `SnesSystem::step` calls
-    /// `latch_line` for every one), so `completed_line_state[idx]` being
-    /// `Some` after `advance_line_state` means the OTHER two completed
-    /// buffers are the right source for this line too — all three are
-    /// always advanced together. `Some` is impossible before the first
-    /// `advance_line_state` ever runs, which is exactly when a direct
-    /// `Ppu::new()` test (no frame boundary crossed) needs this to say
-    /// "read the live buffer instead".
+    /// The live record wins (ticket W43-04): a row is composed as soon as
+    /// the beam has left it, when its line has just been latched. The
+    /// completed set is for a caller that composes after the frame, when
+    /// [`Self::advance_line_state`] has emptied the live one. With neither,
+    /// as in a bare `Ppu::new()` test, the current registers stand in.
     fn line_uses_completed(&self, idx: usize) -> bool {
-        matches!(self.completed_line_state.get(idx), Some(Some(_)))
+        matches!(self.line_state.get(idx), Some(None))
+            && matches!(self.completed_line_state.get(idx), Some(Some(_)))
+    }
+
+    /// The registers hardware line `idx` was latched with, from the set
+    /// [`Self::line_uses_completed`] picks; `None` if it has no record.
+    fn drawn_state(&self, idx: usize) -> Option<LineState> {
+        let set = if self.line_uses_completed(idx) {
+            &self.completed_line_state
+        } else {
+            &self.line_state
+        };
+        set.get(idx).copied().flatten()
     }
 
     /// Write a register, recording it as a mid-line event when `at` says
@@ -1283,11 +1320,7 @@ impl Ppu {
         // ever been swapped into `completed_*` yet, which is every W13-02
         // unit test that latches and composes against a bare `Ppu`
         // without a frame boundary in between.
-        let state = if self.line_uses_completed(idx) {
-            self.completed_line_state[idx]
-        } else {
-            self.line_state.get(idx).copied().flatten()
-        };
+        let state = self.drawn_state(idx);
         let Some(state) = state else {
             return false;
         };
@@ -1899,10 +1932,22 @@ impl Ppu {
                 // Only paint a dropped sprite where the real frame did not
                 // already put an opaque sprite: the enhancement layer
                 // restores what the CRT lost, it does not reorder what it
-                // kept.
-                if !matches!(pixels[x].layer, PixelLayer::Sprite) {
+                // kept. A background in front of the sprite stays there.
+                let (palette_index, priority) = dropped;
+                let shown = match pixels[x].layer {
+                    PixelLayer::Sprite => false,
+                    PixelLayer::Background(n) => self
+                        .priority_order()
+                        .into_iter()
+                        .find(|&slot| {
+                            slot == Slot::Obj(priority) || slot == Slot::Bg(n, pixels[x].priority)
+                        })
+                        .is_some_and(|slot| slot == Slot::Obj(priority)),
+                    _ => true,
+                };
+                if shown && !self.layer_masked(4, x) {
                     overlay[x] = OverlayPixel {
-                        palette_index: dropped,
+                        palette_index,
                         opaque: true,
                     };
                 }
@@ -2308,8 +2353,10 @@ impl Ppu {
         self.oam_reload = i.u16()?;
         self.open_bus1 = i.u8()?;
         self.open_bus2 = i.u8()?;
-        // A restored PPU must not serve last frame's latched lines.
+        // A restored PPU must not serve last frame's latched lines, nor the
+        // picture of the machine it replaced.
         self.clear_line_state();
+        self.picture = None;
         Ok(())
     }
 }

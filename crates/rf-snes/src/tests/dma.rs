@@ -264,3 +264,69 @@ fn vmain_translation_rotates_the_low_address_bits() {
         assert_eq!((b.read(0x00_2139), b.read(0x00_213A)), (0x12, 0x34));
     }
 }
+
+// ---------------------------------------------------------------------
+// How long a transfer stops the CPU (ticket W43-03)
+// ---------------------------------------------------------------------
+
+use crate::cpu::speed::Cycles;
+use crate::dma::Pause;
+
+/// The worked example of the superfamicom.org wiki, "Timing": three bytes
+/// before a slow or fast CPU cycle, at every phase of the 8-cycle clock.
+#[test]
+fn a_pause_waits_for_the_dma_clock_and_then_for_the_cpus() {
+    // 8 for the channel, 24 for its bytes.
+    let lengths = |next| [0, 2, 4, 6].map(|clock| Pause::new(clock, 8 + 24, next).length());
+    // 2-8 to get to the clock, 8 for the whole transfer, and then up to a
+    // multiple of the CPU's cycle that is never already there.
+    assert_eq!(lengths(6), [54, 48, 48, 48]);
+    assert_eq!(lengths(8), [56, 48, 48, 48]);
+    assert_eq!(lengths(12), [60, 48, 48, 48]);
+    assert_eq!(Pause::NONE.length(), 0);
+}
+
+/// HDMA that comes in the middle of a transfer makes the pause longer by
+/// its own work and overhead; the wait at the end is not paid twice.
+#[test]
+fn hdma_inside_a_transfer_extends_its_pause() {
+    for next in [6, 8, 12] {
+        let mut pause = Pause::new(2, 800, next);
+        let before = pause.length();
+        let more = pause.extend(16);
+        assert_eq!(pause.length(), before + more);
+        assert_eq!(pause.length(), Pause::new(2, 800 + 8 + 16, next).length());
+    }
+}
+
+/// "The CPU gets one more CPU cycle before the pause" (same page).
+#[test]
+fn the_cpu_does_one_more_cycle_before_a_transfer_stops_it() {
+    // `STA $420B` from slow memory: 8 8 8 6, then a `NOP`: 8 6.
+    let sta = Cycles {
+        fetches: 3,
+        fetch: 8,
+        internal: 0,
+        others: 1,
+        other: 6,
+    };
+    let next = [8, 6];
+    // The write asks at the end of the instruction: the `NOP`'s fetch is the
+    // cycle that still runs, and its internal cycle comes after the pause.
+    assert_eq!(sta.stop(30, next), (38, 6));
+    // Asked in the middle of the second fetch, the third still runs.
+    assert_eq!(sta.stop(12, next), (24, 6));
+    assert_eq!(sta.stop(8, next), (16, 8), "on the edge: the next one does");
+}
+
+/// fullsnes "SNES I/O Map": the channel registers hold `$FF` at power-on.
+#[test]
+fn the_channel_registers_read_ff_at_power_on() {
+    let b = bus();
+    for ch in 0..8 {
+        for reg in 0..=0xA {
+            let addr = 0x00_4300 | (ch << 4) | reg;
+            assert_eq!(b.peek(addr), 0xFF, "{addr:06X}");
+        }
+    }
+}

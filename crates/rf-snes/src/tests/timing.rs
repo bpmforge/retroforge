@@ -11,22 +11,12 @@ fn bus() -> SnesBus {
     SnesBus::new(vec![0; 32 * 1024], 0, SnesMapMode::LoRom)
 }
 
-/// Advance through every stop, and count the closing edges of the
-/// auto-joypad window on the way.
-fn advance_with(t: &mut Timing, cycles: u64, auto_joypad: bool) -> u32 {
-    let mut left = cycles;
-    let mut closes = 0;
-    while left > 0 {
-        closes += u32::from(
-            t.advance(&mut left, auto_joypad, |_, _| false)
-                .auto_joypad_done,
-        );
-    }
-    closes
-}
-
+/// Advance through every stop.
 fn advance(t: &mut Timing, cycles: u64) {
-    advance_with(t, cycles, false);
+    let mut left = cycles;
+    while left > 0 {
+        t.advance(&mut left, |_| None);
+    }
 }
 
 #[test]
@@ -44,10 +34,11 @@ fn vblank_begins_at_line_225_and_sets_the_nmi_flag() {
     assert!(!t.in_vblank());
     advance(&mut t, MASTER_PER_LINE * u64::from(VBLANK_START_LINE) - 1);
     assert!(!t.in_vblank(), "still rendering one cycle before line 225");
-    assert!(!t.nmi_flag);
     advance(&mut t, 2);
     assert!(t.in_vblank());
-    assert!(t.nmi_flag, "the NMI flag latches when vblank starts");
+    assert!(!t.nmi_flag, "the NMI flag rises at H=0.5, two cycles in");
+    advance(&mut t, 1);
+    assert!(t.nmi_flag);
 }
 
 /// **The `$4210` race.** Reading RDNMI clears the flag, and gilyon
@@ -59,7 +50,7 @@ fn vblank_begins_at_line_225_and_sets_the_nmi_flag() {
 #[test]
 fn reading_4210_clears_the_nmi_flag() {
     let mut t = Timing::new();
-    advance(&mut t, MASTER_PER_LINE * u64::from(VBLANK_START_LINE) + 1);
+    advance(&mut t, MASTER_PER_LINE * u64::from(VBLANK_START_LINE) + 2);
     assert!(t.nmi_flag);
 
     let first = t.read_rdnmi();
@@ -80,7 +71,7 @@ fn reading_4210_clears_the_nmi_flag() {
 #[test]
 fn the_nmi_flag_persists_until_something_reads_it() {
     let mut t = Timing::new();
-    advance(&mut t, MASTER_PER_LINE * u64::from(VBLANK_START_LINE) + 1);
+    advance(&mut t, MASTER_PER_LINE * u64::from(VBLANK_START_LINE) + 2);
     advance(&mut t, MASTER_PER_LINE * 10);
     assert!(t.nmi_flag, "still set ten scanlines later");
 }
@@ -93,7 +84,7 @@ fn the_nmi_flag_persists_until_something_reads_it() {
 #[test]
 fn the_nmi_flag_also_clears_at_end_of_vblank_even_if_never_read() {
     let mut t = Timing::new();
-    advance(&mut t, MASTER_PER_LINE * u64::from(VBLANK_START_LINE) + 1);
+    advance(&mut t, MASTER_PER_LINE * u64::from(VBLANK_START_LINE) + 2);
     assert!(t.nmi_flag, "set at vblank start");
 
     // Cross the frame wrap (line 261 -> 0) without ever reading $4210.
@@ -124,49 +115,56 @@ fn peeking_4210_does_not_acknowledge_the_vblank() {
 fn hvbjoy_reports_vblank_hblank_and_auto_joypad_busy() {
     let mut t = Timing::new();
     assert_eq!(t.read_hvbjoy() & 0x80, 0, "not in vblank at line 0");
-    advance(&mut t, MASTER_PER_LINE * u64::from(VBLANK_START_LINE) + 1);
+    advance(&mut t, MASTER_PER_LINE * u64::from(VBLANK_START_LINE) + 2);
     assert_eq!(t.read_hvbjoy() & 0x80, 0x80, "vblank flag");
 }
 
-/// Auto-joypad runs only when `$4200` bit 0 is set, occupies a window of
-/// about three scanlines, and reports busy for its duration.
+/// The controller read starts at the first multiple of 256 master cycles
+/// since power-on that is at least 132 cycles into vblank, and lasts 4224
+/// (fullsnes "SNES Controllers", see `AUTO_JOYPAD_STEP`).
 #[test]
-fn auto_joypad_runs_only_when_enabled_and_reports_busy() {
-    // Disabled: no window at all.
-    let mut off = Timing::new();
-    advance(&mut off, MASTER_PER_LINE * u64::from(VBLANK_START_LINE) + 1);
-    assert!(!off.auto_joypad_busy());
-    assert_eq!(off.read_hvbjoy() & 0x01, 0);
-
-    // Enabled: busy from the start of vblank for roughly three lines.
-    let mut on = Timing::new();
-    advance_with(
-        &mut on,
-        MASTER_PER_LINE * u64::from(VBLANK_START_LINE) + 1,
-        true,
-    );
-    assert!(on.auto_joypad_busy(), "the window opens with vblank");
-    assert_eq!(on.read_hvbjoy() & 0x01, 0x01, "$4212 bit 0 reports busy");
-
-    advance_with(&mut on, MASTER_PER_LINE * 4, true);
-    assert!(!on.auto_joypad_busy(), "and closes within four scanlines");
+fn the_controller_read_starts_on_its_own_256_cycle_grid() {
+    let vblank = MASTER_PER_LINE * u64::from(VBLANK_START_LINE);
+    let mut starts = Vec::new();
+    for frame in 0..4 {
+        let clock = vblank + frame * MASTER_PER_LINE * u64::from(LINES_PER_FRAME);
+        let mut t = Timing::new();
+        advance(&mut t, vblank);
+        t.start_auto_joypad(clock);
+        assert!(!t.auto_joypad_busy(), "it is only due");
+        let mut left = MASTER_PER_LINE * 4;
+        let (mut at, mut start, mut done) = (0, None, None);
+        while left > 0 {
+            let mut one = 1;
+            let events = t.advance(&mut one, |_| None);
+            left -= 1;
+            at += 1;
+            if t.auto_joypad_busy() {
+                assert_eq!(t.read_hvbjoy() & 0x01, 0x01, "$4212 bit 0 reports busy");
+                start.get_or_insert(at);
+            }
+            if events.auto_joypad_done {
+                assert_eq!(done, None, "one latch per read");
+                done = Some(at);
+            }
+        }
+        let start = start.expect("the read never started");
+        assert!((132..132 + 256).contains(&start), "at {start}");
+        assert_eq!((clock + start) % 256, 0);
+        assert_eq!(done, Some(start + 4224));
+        starts.push(start);
+    }
+    starts.dedup();
+    assert!(starts.len() > 1, "the start drifts from frame to frame");
 }
 
-/// The controller is latched on the window's CLOSING edge, not
-/// continuously.
-///
-/// Latching whenever idle would make `$4218` track the pad in real time
-/// and hide any error in the window's timing — the port would look right
-/// for the wrong reason.
+/// Nothing is read when nothing was scheduled.
 #[test]
-fn the_joypad_latches_on_the_closing_edge_of_the_window() {
+fn no_controller_read_without_auto_joypad() {
     let mut t = Timing::new();
-    let mut closes = 0;
-    // One whole frame with auto-joypad on: exactly one closing edge.
-    for _ in 0..u64::from(LINES_PER_FRAME) {
-        closes += advance_with(&mut t, MASTER_PER_LINE, true);
-    }
-    assert_eq!(closes, 1, "one latch per frame");
+    advance(&mut t, MASTER_PER_LINE * u64::from(VBLANK_START_LINE) + 600);
+    assert!(!t.auto_joypad_busy());
+    assert_eq!(t.read_hvbjoy() & 0x01, 0);
 }
 
 #[test]
@@ -180,20 +178,79 @@ fn the_latched_ports_are_what_4218_returns() {
     assert_eq!(b.read(0x00_4219), 0xAB, "JOY1H");
 }
 
-/// An H/V IRQ must not be stepped over by a long instruction: the
-/// comparison is asked once per dot crossed.
+/// An H/V IRQ must not be stepped over by a long instruction: the clock
+/// stops at it, and `left` tells how long before the end that was.
 #[test]
-fn hv_irq_is_checked_per_dot_not_per_instruction() {
+fn the_clock_stops_where_the_irq_timer_fires() {
     let mut t = Timing::new();
-    let mut hits = 0;
-    // Advance as far as one call goes, matching a single dot.
     let mut left = MASTER_PER_LINE;
-    let events = t.advance(&mut left, false, |dot, _| {
-        hits += u32::from(dot == 100);
-        dot == 100
-    });
-    assert!(events.irq);
-    assert_eq!(hits, 1, "dot 100 must be seen even inside a big advance");
+    let mut fired = Vec::new();
+    while left > 0 {
+        if t.advance(&mut left, |line| (line == 0).then_some(414)).irq {
+            fired.push((t.line_cycles, left));
+        }
+    }
+    assert_eq!(fired, [(414, MASTER_PER_LINE - 414)]);
+}
+
+/// Shortening the line the beam is on must not send the clock backwards:
+/// `$2133` can be written in the last dot of line 240.
+#[test]
+fn a_line_that_gets_shorter_under_the_beam_ends() {
+    let mut t = Timing::new();
+    t.interlace = true;
+    (t.frame, t.line, t.line_cycles) = (1, 240, MASTER_PER_LINE - 2);
+    t.interlace = false;
+    advance(&mut t, 1);
+    assert_eq!((t.line, t.line_cycles), (241, 0));
+}
+
+/// fullsnes "H/V Events": one dot less on line 240 of every second frame
+/// without interlace, one line more in the first field with it.
+#[test]
+fn frames_have_the_documented_lengths() {
+    use crate::timing::Region;
+    for (region, interlace, lengths) in [
+        (Region::Ntsc, false, [262 * 1364, 262 * 1364 - 4]),
+        (Region::Ntsc, true, [263 * 1364, 262 * 1364]),
+        (Region::Pal, false, [312 * 1364, 312 * 1364]),
+        (Region::Pal, true, [313 * 1364, 312 * 1364 + 4]),
+    ] {
+        let mut t = Timing::with_region(region);
+        t.interlace = interlace;
+        for (frame, length) in lengths.into_iter().enumerate() {
+            advance(&mut t, length - 1);
+            assert_eq!(t.frame, frame as u64, "{region:?} {interlace}");
+            advance(&mut t, 1);
+            assert_eq!((t.frame, t.line), (frame as u64 + 1, 0));
+        }
+    }
+}
+
+/// The registers that show the beam are read inside an instruction, before
+/// the clock gets there (ticket W43-03).
+#[test]
+fn a_read_sees_the_time_inside_its_instruction() {
+    let vblank = MASTER_PER_LINE * u64::from(VBLANK_START_LINE);
+    let mut t = Timing::new();
+    advance(&mut t, vblank - 10);
+    t.ahead = 11;
+    assert_eq!(t.read_hvbjoy() & 0x80, 0x80, "vblank has begun by then");
+    assert_eq!(t.beam(), (VBLANK_START_LINE, 0));
+    assert_eq!(t.read_rdnmi() & 0x80, 0, "but the NMI flag has not risen");
+    t.ahead = 12;
+    assert_eq!(t.read_rdnmi() & 0x80, 0x80, "here it has");
+
+    // That read acknowledged it: the flag does not come up again when the
+    // clock reaches it, but the NMI itself still happens.
+    t.ahead = 0;
+    let mut left = 20;
+    let mut nmi = false;
+    while left > 0 {
+        nmi |= t.advance(&mut left, |_| None).nmi;
+    }
+    assert!(nmi);
+    assert_eq!(t.read_rdnmi() & 0x80, 0);
 }
 
 /// A long DMA is one advance over many lines, and each line's events must
@@ -206,11 +263,12 @@ fn a_long_advance_yields_every_line_event_in_order() {
     let mut left = MASTER_PER_LINE * 41;
     let mut seen = Vec::new();
     while left > 0 {
-        let e = t.advance(&mut left, false, |_, _| false);
+        let e = t.advance(&mut left, |_| None);
         for (hit, name) in [
             (e.frame_started, "frame"),
             (e.vblank_started, "vblank"),
             (e.visible_line_started, "line"),
+            (e.hdma_init, "init"),
             (e.hdma, "hdma"),
         ] {
             if hit {
@@ -227,6 +285,7 @@ fn a_long_advance_yields_every_line_event_in_order() {
             ("vblank", 225),
             ("frame", 0),
             ("line", 0),
+            ("init", 0),
             ("hdma", 0),
             ("line", 1),
             ("hdma", 1),
@@ -567,9 +626,17 @@ fn only_a_visible_line_in_active_display_has_a_mid_line_position() {
     assert_eq!(t.mid_line_position(), None, "vblank writes are setup");
 }
 
-// ---- W37-00b: the per-scanline DRAM refresh stall ----------------------
+// ---- W37-00b, W43-03: the per-scanline DRAM refresh stall ---------------
 
-use crate::timing::{refresh_stall, REFRESH_AT, REFRESH_CYCLES};
+use crate::timing::{REFRESH_AT, REFRESH_CYCLES};
+
+/// The stall of a span of `elapsed` cycles from `from` on a line that starts
+/// on the 8-cycle grid.
+fn refresh_stall(from: u64, elapsed: u64) -> u64 {
+    let mut t = Timing::new();
+    t.line_cycles = from;
+    t.refresh_stall(elapsed)
+}
 
 #[test]
 fn a_span_that_reaches_the_refresh_point_owes_one_stall() {
@@ -592,23 +659,17 @@ fn a_span_over_several_lines_owes_one_stall_per_line() {
     );
 }
 
+/// The refresh keeps to a grid of 8 cycles that lines of 1364 do not, so it
+/// is at 538 and 534 in turn; the short line shifts the pattern by none.
 #[test]
-fn a_frame_cut_into_instruction_sized_spans_owes_forty_cycles_a_line() {
-    // Spans of 6 to 48 master cycles, the way instructions arrive.
-    let (mut pos, mut total, mut owed) = (0u64, 0u64, 0u64);
-    let frame = u64::from(LINES_PER_FRAME) * MASTER_PER_LINE;
-    let mut k = 0u64;
-    while total < frame {
-        // Every pass adds at least 6 to `total`, so this ends.
-        let span = 6 + (k * 7) % 43;
-        k += 1;
-        owed += refresh_stall(pos, span);
-        pos = (pos + span) % MASTER_PER_LINE;
-        total += span;
+fn the_refresh_comes_at_538_and_534_in_turn() {
+    let mut t = Timing::new();
+    let mut left = 4 * MASTER_PER_LINE;
+    let mut at = Vec::new();
+    while left > 0 {
+        if t.advance(&mut left, |_| None).refresh {
+            at.push(t.line_cycles);
+        }
     }
-    let lines = total / MASTER_PER_LINE;
-    assert!(
-        (lines * REFRESH_CYCLES..=(lines + 1) * REFRESH_CYCLES).contains(&owed),
-        "{owed} for {lines} lines"
-    );
+    assert_eq!(at, [538, 534, 538, 534]);
 }
