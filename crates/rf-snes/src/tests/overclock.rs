@@ -206,7 +206,7 @@ fn core_with(program: &[u8], configure: impl FnOnce(&mut SnesCore)) -> SnesCore 
 fn default_machine_is_byte_identical_to_the_pre_overclock_build() {
     const PINNED: [(u64, u64, u64, usize, u8, u8, u64); 4] = [
         (
-            7619164098540700375,
+            5592996029171548157,
             17085499001889628965,
             3322592713610917373,
             23931,
@@ -215,7 +215,7 @@ fn default_machine_is_byte_identical_to_the_pre_overclock_build() {
             10721050,
         ),
         (
-            12413218208203327267,
+            8690412946375051729,
             17085499001889628965,
             3322592713610917373,
             23931,
@@ -224,7 +224,7 @@ fn default_machine_is_byte_identical_to_the_pre_overclock_build() {
             10721040,
         ),
         (
-            2841725255384667934,
+            631576866642037578,
             17085499001889628965,
             3322592713610917373,
             23931,
@@ -233,7 +233,7 @@ fn default_machine_is_byte_identical_to_the_pre_overclock_build() {
             10721046,
         ),
         (
-            16609486426716940981,
+            8716461338062004815,
             17085499001889628965,
             3322592713610917373,
             23931,

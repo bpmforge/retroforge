@@ -897,8 +897,13 @@ impl SnesCore {
             }
             Step::Scanline | Step::Frame => {
                 // Run to a settled vblank and out the other side, which
-                // is what makes composition safe on this machine.
-                while !self.system.bus.timing.in_vblank() && instructions < self.budget {
+                // is what makes composition safe on this machine. One
+                // instruction can start a DMA that lasts through the whole
+                // vblank, so the frame number ends the wait as well.
+                while !self.system.bus.timing.in_vblank()
+                    && self.system.bus.timing.frame == start_frame
+                    && instructions < self.budget
+                {
                     let stepped = self.step_system(sink);
                     each(self);
                     if stepped.is_err() {

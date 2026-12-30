@@ -382,7 +382,10 @@ impl crate::system::SnesSystem {
                 match &self.bus.st010 {
                     Some(c) => c.save(o),
                     None => Ok(()),
-                }
+                }?;
+                // Version 2: the bank behind the Super FX ROM buffer, last
+                // so `migrate_cart_payload` only appends.
+                o.u8(self.bus.gsu.as_ref().map_or(0, |g| g.regs.rom_buffer_bank))
             }
         }
     }
@@ -542,10 +545,35 @@ impl crate::system::SnesSystem {
                         "ST010 presence in the saved state disagrees with the mounted cartridge"
                             .to_string(),
                     )),
+                }?;
+                let bank = i.u8()?;
+                if let Some(g) = self.bus.gsu.as_mut() {
+                    g.regs.restore_rom_buffer_bank(bank);
                 }
+                Ok(())
             }
         }
     }
+}
+
+/// Upgrade a SNES `CART` payload from version 1 to version 2, for
+/// `rf_state::MigrationRegistry::register_for_console`.
+///
+/// Version 2 (ticket W43-03) ends with the bank the Super FX ROM buffer was
+/// filled from. A version 1 state cannot say, so it gets
+/// [`crate::gsu::ROM_BUFFER_BANK_UNKNOWN`], which loads as ROMBR.
+///
+/// # Errors
+/// A message naming the version when it cannot be upgraded.
+pub fn migrate_cart_payload(found_version: u16, payload: &[u8]) -> Result<Vec<u8>, String> {
+    if found_version != 1 {
+        return Err(format!(
+            "SNES CART version {found_version} cannot be upgraded; only 1 can"
+        ));
+    }
+    let mut out = payload.to_vec();
+    out.push(crate::gsu::ROM_BUFFER_BANK_UNKNOWN);
+    Ok(out)
 }
 
 /// The map mode, as one byte.
@@ -798,6 +826,7 @@ mod tests {
         system.bus.write(0x00_301E, 0x34); // R15 LSB
         system.bus.write(0x00_301F, 0x12); // R15 MSB: commits, sets GO
         system.bus.write(0x00_7000, 0x99); // GSU RAM window
+        system.bus.gsu.as_mut().unwrap().regs.rom_buffer_bank = 0x05;
 
         let mut stream = MemStream {
             buf: Vec::new(),
@@ -815,7 +844,20 @@ mod tests {
         let gsu = restored.bus.gsu.as_ref().expect("GSU board installed");
         assert!(gsu.regs.go(), "GO must round-trip set");
         assert_eq!(gsu.regs.r15(), 0x1234);
+        assert_eq!(gsu.regs.rom_buffer_bank, 0x05);
         assert_eq!(restored.bus.read(0x00_7000), 0x99);
+
+        // A version 1 state has no bank for the ROM buffer: ROMBR (0) it is.
+        let v1 = &stream.buf[..stream.buf.len() - 1];
+        let mut old = MemStream {
+            buf: migrate_cart_payload(1, v1).expect("migrates"),
+            at: 0,
+        };
+        restored
+            .load_region(StateRegion::Cart, &mut old)
+            .expect("load migrated cart");
+        assert_eq!(restored.bus.gsu.as_ref().unwrap().regs.rom_buffer_bank, 0);
+        assert!(migrate_cart_payload(0, v1).unwrap_err().contains("0"));
     }
 
     /// A plain cartridge's `Cart` region round-trips with `gsu` staying

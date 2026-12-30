@@ -20,16 +20,16 @@
 //! **Versions are per console.** `TagInfo` carries one `current_version`
 //! per tag, which the NES owns; the SNES `PPU_` payload is an unrelated
 //! layout, so `rf_state::current_version_for(CONSOLE_SNES, tag)` consults
-//! `CONSOLE_VERSION_OVERRIDES`. SNES `PPU_` is **v5** (v4 + `$212D` TS) while
-//! NES `PPU_` stays v4 and byte-identical. SNES loads need
+//! `CONSOLE_VERSION_OVERRIDES`. SNES `PPU_` is **v6** and SNES `CART` **v2**
+//! while the NES chunks stay at the registry's versions, byte-identical. SNES loads need
 //! [`snes_migrations`] (or `save_state::nes_migrations`, which includes it)
-//! to read v4 states.
+//! to read older states.
 //!
 //! **State hash**: `Container::state_hash` digests `tag || version || len ||
-//! payload`, so a SNES state hash changes with this format bump (new
-//! version and one more payload byte). That is intended: the hash now also
-//! covers TS. SNES hashes are not comparable across the bump; NES hashes
-//! are untouched. Migrated v4 states hash as the v5 they become.
+//! payload`, so a SNES state hash changes with every format bump. That is
+//! intended: the hash covers each new field. SNES hashes are not comparable
+//! across a bump; NES hashes are untouched. A migrated state hashes as the
+//! version it becomes.
 
 use rf_core_api::StateError;
 use rf_snes::state::StateRegion;
@@ -73,12 +73,19 @@ fn chunk_version(tag: [u8; 4]) -> u16 {
 }
 
 /// The chunk migrations a SNES `.rfstate` load runs: `PPU_` v4 and v5 to
-/// v6; see [`rf_snes::ppu::migrate_ppu_payload`].
+/// v6 ([`rf_snes::ppu::migrate_ppu_payload`]) and `CART` v1 to v2
+/// ([`rf_snes::state::migrate_cart_payload`]).
 #[must_use]
 pub fn snes_migrations() -> rf_state::MigrationRegistry {
     let mut reg = rf_state::MigrationRegistry::new();
-    reg.register_for_console(CONSOLE_SNES, *b"PPU_", rf_snes::ppu::migrate_ppu_payload);
+    register_migrations(&mut reg);
     reg
+}
+
+/// Add the migrations [`snes_migrations`] names to `reg`.
+pub(crate) fn register_migrations(reg: &mut rf_state::MigrationRegistry) {
+    reg.register_for_console(CONSOLE_SNES, *b"PPU_", rf_snes::ppu::migrate_ppu_payload);
+    reg.register_for_console(CONSOLE_SNES, *b"CART", rf_snes::state::migrate_cart_payload);
 }
 
 #[derive(Default)]

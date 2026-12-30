@@ -323,7 +323,7 @@ const PPU_V5: &str = "0101007C01002001000000000100000000400100000000010000000000
 /// and are refused by name, not misparsed, where no migration is
 /// registered.
 #[test]
-fn older_snes_ppu_chunks_still_load() {
+fn older_snes_chunks_still_load() {
     let v5: Vec<u8> = PPU_V5
         .as_bytes()
         .chunks(2)
@@ -337,6 +337,10 @@ fn older_snes_ppu_chunks_still_load() {
         for chunk in c.chunks() {
             if &chunk.tag == b"PPU_" {
                 old.add_chunk(chunk.tag, version, payload.to_vec()).unwrap();
+            } else if &chunk.tag == b"CART" {
+                // Version 1 stopped before the Super FX ROM buffer's bank.
+                let v1 = chunk.payload[..chunk.payload.len() - 1].to_vec();
+                old.add_chunk(chunk.tag, 1, v1).unwrap();
             } else {
                 old.add_chunk(chunk.tag, chunk.version, chunk.payload.clone())
                     .unwrap();
@@ -356,11 +360,18 @@ fn older_snes_ppu_chunks_still_load() {
             let (decoded, warnings) = rf_state::Container::decode(&bytes, &reg).expect("migrates");
             assert_eq!(
                 warnings,
-                vec![rf_state::LoadWarning::Migrated {
-                    tag: *b"PPU_",
-                    from: version,
-                    to: 6
-                }]
+                vec![
+                    rf_state::LoadWarning::Migrated {
+                        tag: *b"PPU_",
+                        from: version,
+                        to: 6
+                    },
+                    rf_state::LoadWarning::Migrated {
+                        tag: *b"CART",
+                        from: 1,
+                        to: 2
+                    }
+                ]
             );
             let mut other = SnesSystem::load(&rom).expect("loads");
             other.bus.ppu.ts = 0x1F;

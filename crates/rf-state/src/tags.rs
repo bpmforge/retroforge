@@ -173,12 +173,16 @@ pub const CONSOLE_SNES: u8 = 1;
 /// that console only; every other pair uses the registry's. `rf-state`
 /// still interprets none of the bytes -- these are just numbers.
 ///
-/// - `(SNES, PPU_) = 5`: v4 was the shared number the SNES inherited from
+/// - `(SNES, PPU_) = 6`: v4 was the shared number the SNES inherited from
 ///   the NES; v5 appends `$212D` TS (the sub-screen layer enables), which
 ///   v4 never stored. Migrate v4 -> v5 with
 ///   `rf_snes::ppu::migrate_ppu_payload`. v6 stores the OAM reload value
-///   beside the OAM address (W43-01); the same function migrates v4 and v5.
-pub const CONSOLE_VERSION_OVERRIDES: &[(u8, [u8; 4], u16)] = &[(CONSOLE_SNES, *b"PPU_", 6)];
+///   beside the OAM address and the two open-bus values (W43-01); the same
+///   function migrates v4 and v5.
+/// - `(SNES, CART) = 2`: v2 appends the bank behind the Super FX ROM buffer
+///   (W43-03). Migrate with `rf_snes::state::migrate_cart_payload`.
+pub const CONSOLE_VERSION_OVERRIDES: &[(u8, [u8; 4], u16)] =
+    &[(CONSOLE_SNES, *b"PPU_", 6), (CONSOLE_SNES, *b"CART", 2)];
 
 /// The payload version this build writes and expects for `tag` in a
 /// container whose header says `console`, or `None` for an unknown tag.
