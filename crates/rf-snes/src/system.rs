@@ -924,13 +924,23 @@ impl SnesSystem {
                 self.nmi_hold |= nmi && self.flag_age < in_time;
                 self.irq_hold |= events.irq && self.flag_age < in_time;
             }
-            let stall = match self.line_events(events) {
+            let asked = cpu.saturating_sub(left.saturating_sub(pause.length()));
+            // The instruction has already run, so its `$420C` write shows
+            // here even if HDMA starts before it.
+            let enabled = self.bus.hdmaen;
+            if let Some((before, at)) = self.bus.hdmaen_before {
+                if asked <= at {
+                    self.bus.hdmaen = before;
+                }
+            }
+            let work = self.line_events(events);
+            self.bus.hdmaen = enabled;
+            let stall = match work {
                 0 if events.refresh => crate::timing::REFRESH_CYCLES,
                 0 => 0,
                 // It takes the bus from a transfer that already has it.
                 work if left < pause.length() => pause.extend(work),
                 work => {
-                    let asked = cpu.saturating_sub(left - pause.length());
                     let (stop, next) = cycles.stop(asked, self.next_cycles());
                     let clock = self.master_cycles - left + stop.saturating_sub(asked);
                     Pause::new(clock, work, next).length()
@@ -941,6 +951,7 @@ impl SnesSystem {
             left += stall;
             elapsed += stall;
         }
+        self.bus.hdmaen_before = None;
         elapsed
     }
 
@@ -950,7 +961,9 @@ impl SnesSystem {
     fn line_events(&mut self, events: crate::timing::Events) -> u64 {
         let mut work = 0;
         if events.irq {
-            self.bus.irq.fired = true;
+            // A read of $4211 later in the same instruction has already seen
+            // this flag and acknowledged it.
+            self.bus.irq.fired = !std::mem::take(&mut self.bus.irq.acknowledged);
         }
         if events.frame_started {
             // Ticket W13-02c: the lane view shows THIS frame, so the

@@ -454,3 +454,30 @@ fn a_frame_step_ends_when_one_dma_spans_the_whole_vblank() {
         assert_eq!(core.system().bus.timing.frame, before + 1);
     }
 }
+
+/// Ticket W43-05: a `$420C` write counts from its own bus cycle, the last of
+/// its instruction, so HDMA that asks for the bus before it still sees the
+/// old value (measured with undisbeliever's `hdmaen_latch_test`,
+/// docs/TESTING.md).
+#[test]
+fn hdma_that_starts_inside_the_enabling_store_does_not_see_it() {
+    const STORE: u64 = 8 + 8 + 8 + 6; // STA $420C from slow ROM
+    for (asked, runs) in [(2, false), (STORE, false), (STORE + 2, true)] {
+        let rom = super::overclock::plain(&[0x8D, 0x0C, 0x42, 0x80, 0xFE]); // STA $420C; BRA *
+        let mut core = crate::core::SnesCore::load(&rom).expect("loads");
+        let s = core.system_mut();
+        arm(&mut s.bus, &[0x81, 0xAB, 0x00], 0x00);
+        s.bus.hdma_init();
+        s.bus.write(0x00_420C, 0x00);
+        s.bus.hdmaen_before = None;
+        s.cpu.a = 0x01;
+        s.bus.timing.line = 100;
+        // The transfer asks for the bus this far into the store.
+        s.bus.timing.line_cycles = crate::timing::HDMA_AT - asked;
+        s.step().expect("steps");
+        assert_eq!(s.bus.hdmaen, 0x01);
+        s.step().expect("steps");
+        let ran = s.bus.wram_port.address != 0;
+        assert_eq!(ran, runs, "asked for {asked} cycles into the store");
+    }
+}

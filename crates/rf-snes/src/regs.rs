@@ -212,6 +212,8 @@ pub struct IrqTimer {
     pub vtime: u16,
     /// Latched when the comparison fires; cleared by reading `$4211`.
     pub fired: bool,
+    /// `$4211` was read after the flag rose and before the clock got there.
+    pub(crate) acknowledged: bool,
 }
 
 impl IrqTimer {
@@ -238,10 +240,29 @@ impl IrqTimer {
         (mode == IrqMode::Horizontal || counted == self.vtime).then_some(at)
     }
 
+    /// `$4207`-`$420A`: the low and high bytes of the two targets.
+    pub fn write_target(&mut self, offset: u16, value: u8) {
+        let target = if offset < 0x4209 {
+            &mut self.htime
+        } else {
+            &mut self.vtime
+        };
+        *target = if offset & 1 != 0 {
+            (*target & 0x100) | u16::from(value)
+        } else {
+            (*target & 0x0FF) | (u16::from(value & 1) << 8)
+        };
+        // The rise that a read looked ahead to may not come now.
+        self.acknowledged = false;
+    }
+
     /// `$4211` TIMEUP: returns the flag in bit 7 and **clears it** —
     /// reading acknowledges. A `peek` must not route here.
-    pub fn read_timeup(&mut self) -> u8 {
-        let v = u8::from(self.fired) << 7;
+    ///
+    /// `age` is [`crate::timing::Timing::risen_ago`] for this timer.
+    pub fn read_timeup(&mut self, age: Option<u64>) -> u8 {
+        let v = u8::from(self.fired || age.is_some()) << 7;
+        self.acknowledged |= age.is_some_and(|age| age >= crate::timing::FLAG_HOLD);
         self.fired = false;
         v
     }

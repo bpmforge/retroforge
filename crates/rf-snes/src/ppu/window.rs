@@ -360,11 +360,17 @@ impl Mosaic {
     /// `bg`'s mosaic block size in dots: 1 when mosaic is off for it.
     #[must_use]
     pub fn block(&self, bg: usize) -> usize {
-        if self.enable & (1 << bg) == 0 {
-            1
-        } else {
+        if self.covers(bg) {
             usize::from(self.size.max(1))
+        } else {
+            1
         }
+    }
+
+    /// Whether mosaic is on for `bg`, whatever the size.
+    #[must_use]
+    pub fn covers(&self, bg: usize) -> bool {
+        self.enable & (1 << bg) != 0
     }
 }
 

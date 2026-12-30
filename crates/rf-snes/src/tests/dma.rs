@@ -330,3 +330,41 @@ fn the_channel_registers_read_ff_at_power_on() {
         }
     }
 }
+
+/// Ticket W43-05: "any VRAM writes during horizontal-blank or active-display
+/// will be ignored" (nesdev "PPU registers", VMDATA), and the address steps
+/// all the same. A transfer that starts in time and runs over loses only the
+/// bytes that come too late.
+#[test]
+fn vram_takes_no_writes_while_the_picture_is_drawn() {
+    let mut b = bus();
+    b.write(0x00_2115, 0x80); // step after the high byte
+    let word = |b: &mut SnesBus, value: u16| {
+        b.write(0x00_2118, value as u8);
+        b.write(0x00_2119, (value >> 8) as u8);
+    };
+    b.ppu.forced_blank = false;
+    for (line, address) in [(0, 0), (100, 1), (224, 2), (225, 3), (261, 4)] {
+        b.timing.line = line;
+        assert_eq!(b.vram_address, address);
+        word(&mut b, 0x5A5A);
+        let written = b.ppu.vram_word(address) == 0x5A5A;
+        assert_eq!(written, line >= 225, "line {line}");
+    }
+    b.ppu.forced_blank = true;
+    b.timing.line = 100;
+    word(&mut b, 0x5A5A);
+    assert_eq!(b.ppu.vram_word(5), 0x5A5A);
+
+    // 1364 clocks to a line, 40 of them refresh, 8 to a byte: two lines are
+    // 331 bytes less the channel's own 8 clocks.
+    let mut b = bus();
+    b.write(0x00_2115, 0x80);
+    b.ppu.forced_blank = false;
+    b.timing.line = 260;
+    b.wram[0x0100..0x0300].fill(0x5A);
+    transfer(&mut b, 0x01, 0x18, 0x00_0100, 0x200);
+    assert_eq!(b.vram_address, 0x100);
+    let written = b.ppu.vram.iter().filter(|&&v| v == 0x5A).count();
+    assert_eq!(written, 330);
+}

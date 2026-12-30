@@ -178,6 +178,11 @@ pub const HDMA_INIT_AT: u64 = 4 * MASTER_PER_DOT;
 /// rises. fullsnes "H/V Events": "H=0.5, V=225 set NMI flag".
 pub const NMI_FLAG_AT: u64 = 2;
 
+/// How long after it rises a flag stays up whatever reads it: a read of
+/// `$4210` or `$4211` in that time returns it and does not clear it
+/// (measured, docs/TESTING.md, W43-05).
+pub const FLAG_HOLD: u64 = 4;
+
 /// How long an interrupt flag must have been up before the last cycle of
 /// an instruction for the CPU to take it at the end of that instruction
 /// rather than after the next one (ticket W43-03).
@@ -239,7 +244,7 @@ pub struct Timing {
     /// instruction is over. Zero between instructions.
     pub(crate) ahead: u64,
     /// `$4210` was read after the flag rose and before the clock got there.
-    nmi_acknowledged: bool,
+    pub(crate) nmi_acknowledged: bool,
     /// The master clock since reset at the start of this line, modulo 8.
     pub(crate) line_phase: u64,
 }
@@ -325,14 +330,24 @@ impl Timing {
         (end / MASTER_PER_LINE - start / MASTER_PER_LINE) * REFRESH_CYCLES
     }
 
-    /// Line and master cycle at which the CPU is, [`Self::ahead`] included.
+    /// Line and master cycle at which the CPU, or the transfer that holds
+    /// it, is: [`Self::ahead`] included, however many lines that is.
     fn now(&self) -> (u16, u64) {
         let at = self.line_cycles + self.ahead + self.refresh_stall(self.ahead);
-        match at.checked_sub(self.line_length()) {
-            None => (self.line, at),
-            Some(at) if self.line + 1 >= self.lines_per_frame() => (0, at),
-            Some(at) => (self.line + 1, at),
-        }
+        let Some(at) = at.checked_sub(self.line_length()) else {
+            return (self.line, at);
+        };
+        let lines = u64::from(self.line) + 1 + at / MASTER_PER_LINE;
+        let line = lines % u64::from(self.lines_per_frame());
+        (line as u16, at % MASTER_PER_LINE)
+    }
+
+    /// Whether the PPU leaves VRAM alone at this moment even with the
+    /// picture on: from the first line of vblank to the end of the frame
+    /// (measured, docs/TESTING.md, W43-05).
+    #[must_use]
+    pub fn vram_is_free(&self) -> bool {
+        self.now().0 >= self.vblank_start
     }
 
     /// Line and dot at which the CPU is, for the `$2137` counter latch.
@@ -405,20 +420,29 @@ impl Timing {
     /// `$4210` RDNMI — bit 7 is the vblank flag, **cleared by this read**.
     /// The low nibble is the CPU version (2 on every retail console).
     pub fn read_rdnmi(&mut self) -> u8 {
-        let (line, at) = self.now();
-        if line < self.line {
+        if self.now().0 < self.line {
             // Vblank ended before the read.
             self.nmi_flag = false;
         }
-        let risen = line == self.vblank_start
-            && at >= NMI_FLAG_AT
-            && (self.line, self.line_cycles) < (line, NMI_FLAG_AT);
-        if risen {
-            self.nmi_acknowledged = true;
-        }
-        let v = (u8::from(self.nmi_flag || risen) << 7) | 0x02;
+        let age = self.risen_ago(|line| (line == self.vblank_start).then_some(NMI_FLAG_AT));
+        self.nmi_acknowledged |= age.is_some_and(|age| age >= FLAG_HOLD);
+        let v = (u8::from(self.nmi_flag || age.is_some()) << 7) | 0x02;
         self.nmi_flag = false;
         v
+    }
+
+    /// How long ago a flag that rises at master cycle `position` of a line
+    /// rose, if it did so between the start of this instruction and the
+    /// moment the CPU is at ([`Self::ahead`]).
+    pub(crate) fn risen_ago(&self, position: impl Fn(u16) -> Option<u64>) -> Option<u64> {
+        let (line, at) = self.now();
+        let ahead = |at: u64| position(self.line).filter(|&p| self.line_cycles < p && p <= at);
+        if line == self.line {
+            return ahead(at).map(|p| at - p);
+        }
+        let here = position(line).filter(|&p| p <= at).map(|p| at - p);
+        let length = self.line_length();
+        here.or_else(|| ahead(length).map(|p| length - p + at))
     }
 
     /// Master cycles from the start of the last `cycles` of the CPU's own

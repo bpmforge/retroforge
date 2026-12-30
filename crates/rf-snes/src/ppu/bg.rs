@@ -321,27 +321,24 @@ fn render_layer(
         // fetch the same texel. Snapping the output instead would blur
         // rather than blockify.
         //
-        // **The snap is taken in the SAME space the fetch walks** — 512
-        // on a true-hires line, 256 otherwise — so a size-N block is N
-        // half-dots of one colour.
-        //
-        // The alternative (snap the dot, then scale) was tried and is
-        // wrong, which MosaicMode5 shows directly: it makes both
-        // half-dots of a block resolve to the same *pair* of source
-        // pixels rather than the same pixel, so every block fills with a
-        // two-colour vertical stripe instead of a flat colour. That is a
-        // mosaic that does not mosaic. Checked by rendering both and
-        // looking at them, not by argument — the reasoning for the wrong
-        // one was perfectly plausible.
+        // "Mosaic is always counted in full-pixels; so a mosaic size of 1x1
+        // (which is normally same as mosaic disabled) acts as 2x1
+        // half-pixels in true h-hires mode (and as 2x2 half-pixels in true
+        // hv-hires mode, reportedly?)" (fullsnes "Hires Notes"; the
+        // reference emulator does both). So a block's half-dots, and its
+        // two fields, all show the first one.
         // `sx as u16` truncates a negative column to the top of the
         // 16-bit range, which is exactly the wrap the tilemap addressing
         // wants: column -1 fetches the tile at 65535, and `world_x`
         // masks down to the map's own size. So the left-hand extra
         // columns show the scenery that is genuinely to the left.
-        let mx = ppu.mosaic.snap(
-            bg_index,
-            (sx as u16).wrapping_mul(scale).wrapping_add(half_dot),
-        );
+        let (half_dot, field) = if ppu.mosaic.covers(bg_index) {
+            (0, 0)
+        } else {
+            (half_dot, u16::from(ppu.field))
+        };
+        let mx = ppu.mosaic.snap(bg_index, sx as u16).wrapping_mul(scale);
+        let mx = mx.wrapping_add(half_dot);
         let my = ppu.mosaic.snap_line(bg_index, y);
         let world_x = mx.wrapping_add(hofs);
         // Interlace gives a true-hires background twice the lines, each
@@ -349,7 +346,7 @@ fn render_layer(
         // counted in half-pixels" then (fullsnes "Hires Notes"; nesdev
         // "PPU registers", SETINI).
         let my = if hires && ppu.setini.interlace {
-            my * 2 + u16::from(ppu.field)
+            my * 2 + field
         } else {
             my
         };

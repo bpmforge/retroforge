@@ -238,8 +238,12 @@ fn a_read_sees_the_time_inside_its_instruction() {
     assert_eq!(t.read_hvbjoy() & 0x80, 0x80, "vblank has begun by then");
     assert_eq!(t.beam(), (VBLANK_START_LINE, 0));
     assert_eq!(t.read_rdnmi() & 0x80, 0, "but the NMI flag has not risen");
-    t.ahead = 12;
-    assert_eq!(t.read_rdnmi() & 0x80, 0x80, "here it has");
+    // Ticket W43-05: for its first 4 clocks no read clears it.
+    for ahead in [12, 15, 16] {
+        t.ahead = ahead;
+        assert_eq!(t.read_rdnmi() & 0x80, 0x80, "here it has");
+        assert_eq!(t.nmi_acknowledged, ahead == 16);
+    }
 
     // That read acknowledged it: the flag does not come up again when the
     // clock reaches it, but the NMI itself still happens.
@@ -251,6 +255,22 @@ fn a_read_sees_the_time_inside_its_instruction() {
     }
     assert!(nmi);
     assert_eq!(t.read_rdnmi() & 0x80, 0);
+}
+
+/// `$4211` does the same (ticket W43-05): a program that polls it sees the
+/// timer's flag at once, clears it, and does not see it again.
+#[test]
+fn a_timer_read_sees_the_flag_inside_its_instruction() {
+    let mut b = bus();
+    b.write(0x00_4209, 100);
+    b.write(0x00_4200, 0x20); // V-IRQ at line 100, clock 10
+    b.timing.line = 99;
+    b.timing.line_cycles = MASTER_PER_LINE - 10;
+    for (ahead, set) in [(19, false), (20, true), (23, true), (24, true)] {
+        b.timing.ahead = ahead;
+        assert_eq!(b.read(0x00_4211) & 0x80 != 0, set, "{ahead} clocks in");
+        assert_eq!(b.irq.acknowledged, ahead == 24);
+    }
 }
 
 /// A long DMA is one advance over many lines, and each line's events must

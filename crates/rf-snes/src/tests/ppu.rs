@@ -1653,6 +1653,37 @@ fn an_interlaced_hires_background_shows_every_other_row_per_field() {
     assert_eq!(p.render_scanline(0).pixels[0].palette_index, 2);
 }
 
+/// Ticket W43-05: "mosaic is always counted in full-pixels; so a mosaic size
+/// of 1x1 [...] acts as 2x1 half-pixels in true h-hires mode (and as 2x2
+/// half-pixels in true hv-hires mode, reportedly?)" (fullsnes "Hires Notes").
+#[test]
+fn hires_mosaic_counts_whole_dots() {
+    let mut p = mode5_row_ppu(0x01);
+    // Every column of the tile its own colour: half-dot `x` is `x % 8 + 1`.
+    for row in 0..16usize {
+        for plane in 0..4usize {
+            let bits = (0..8u8).fold(0, |b, x| (b << 1) | ((x + 1) >> plane & 1));
+            p.vram[(row / 8) * 32 + (plane / 2) * 16 + (row % 8) * 2 + plane % 2] = bits;
+        }
+    }
+    let halves = |p: &mut Ppu| -> Vec<u8> {
+        let line = p.render_scanline(0);
+        line.pixels[..8].iter().map(|px| px.palette_index).collect()
+    };
+    assert_eq!(halves(&mut p), [1, 2, 3, 4, 5, 6, 7, 8]);
+    p.write_register(0x2106, 0x01); // size 1x1, BG1
+    assert_eq!(halves(&mut p), [1, 1, 3, 3, 5, 5, 7, 7]);
+    p.write_register(0x2106, 0x11); // size 2x2, BG1
+    assert_eq!(halves(&mut p), [1, 1, 1, 1, 5, 5, 5, 5]);
+
+    // Both fields show the first one's row.
+    let mut p = mode5_row_ppu(0x01);
+    p.write_register(0x2106, 0x01);
+    let first = p.render_scanline(0).pixels[0].palette_index;
+    p.field = true;
+    assert_eq!(p.render_scanline(0).pixels[0].palette_index, first);
+}
+
 /// Ticket W43-02: a sprite at Y 0 starts on the picture's first row, because
 /// line V=YLOC collects the sprites of the line after it (fullsnes, OBJ
 /// overflow timing).

@@ -101,6 +101,13 @@ use sha2::{Digest, Sha256};
 /// and the 8bpp map is the castle. The previous hashes had pinned frames
 /// whose per-line record was only partly latched.
 ///
+/// Re-pinned 2026-12-30 (tickets W43-01 to W43-05): 14 of these ROMs draw a
+/// different frame since the SNES fixes. Each one was compared dot for dot
+/// with a reference emulator run as a black box, at the full size of the
+/// hi-res ones: all 32 are equal to it, StarWars and the 8bpp castle after
+/// allowing for a zoom and a scroll that start on another frame (table in
+/// docs/TESTING.md).
+///
 /// Hashing **palette indices, not colours**, matches
 /// `rf_harness::golden_frame`'s rule: the golden is about the pixels the
 /// PPU produced, not about how a renderer later resolves CGRAM.
@@ -144,7 +151,7 @@ const GOLDENS: &[(&str, &str)] = &[
     // the capture instant. Dumped and looked at: the castle, intact.
     (
         "8x8BGMap8BPP32x32.sfc",
-        "371b59c994ea1aa5a840bd91a6412c90468265ab35d81bfe1d9df9675a57e08c",
+        "372f8f917779b8c6b0fa49b811f8a8b7369d4573a9ed22077d5dbe587e8c5a68",
     ),
     (
         "8x8BGMap8BPP32x64.sfc",
@@ -176,7 +183,7 @@ const GOLDENS: &[(&str, &str)] = &[
     // ground plane receding to a horizon, verified by eye.
     (
         "Perspective.sfc",
-        "e6a6cc83829199684ed8ad9ed63537260293bcb4a3f1b679846ab4f1d51afbc5",
+        "635e3dcae0a540517b940d288fba8ed60e881b4531bed3c7eda72a6faf36df80",
     ),
     // Windows and mosaic (W7-05's amended criterion 4). Each was
     // rendered to a PNG and LOOKED AT before its hash was pinned, and
@@ -187,21 +194,21 @@ const GOLDENS: &[(&str, &str)] = &[
     // pixels sampled every 28 lines) and the cathedral shows through it.
     (
         "WindowHDMA.sfc",
-        "6433d77d31634c7d65adcd4f24e97573ea359436ffe96a4c3cbf41076ad74afc",
+        "f20fe5a7268b3393b55c0c31d52502a2465ceafffeff98f2a8deeef31c84f353",
     ),
     // WindowMultiHDMA draws a 2x2 grid of visible quadrants: two windows
     // splitting each line, and HDMA blanking a band of lines between the
     // upper and lower halves.
     (
         "WindowMultiHDMA.sfc",
-        "e146e983a45726e39f2abc99211b47cc3fe0d25d9d6b0e341a976e34cc4bd419",
+        "c63fb6be523431382ce38d87d0e38e65d554ea84c868540522a3efccd237b21b",
     ),
     // MosaicMode3 at a block size of 8: the landscape photograph is
     // visibly blockified. See `capture_plan` for why the harness has to
     // hold a button to get here at all.
     (
         "MosaicMode3.sfc",
-        "d76be84ccfb54d54a45b691a3758c3a87f808806ece0cd72676b46f894c82a67",
+        "56970f430bf63bc86e2a41e77f82320ce5ecf3020ba509a6f3011107059ef3ec",
     ),
     // HDMA (W7-07's amended criterion 4). Two of the four are pinned;
     // the RedSpace pair is in EXCLUDED with evidence -- see there, because
@@ -229,7 +236,7 @@ const GOLDENS: &[(&str, &str)] = &[
     // one mode applied to all 224 lines.
     (
         "Mode7HDMA.sfc",
-        "17911817330b88afb34cd29c47e6f517684ff78b6162015619726f99c4f7c75a",
+        "f743fa7ec17227f9ec831337f49533feee9ca2d8b53605b1c9b52d16b8bc95a6",
     ),
     // StarWars (W7-04), unblocked twice over: W7-15's clock fix let the
     // demo run at all, and this ticket found that M7HOFS/M7VOFS were
@@ -239,7 +246,7 @@ const GOLDENS: &[(&str, &str)] = &[
     // the reference is a different frame of a zoom animation.
     (
         "StarWars.sfc",
-        "df9ee82194df24ea9bf61faa334d6fb0b3eab4f9624e95d89ea06b2aced5c60e",
+        "e17ee08907fc843fe728a89b58cfe8f8ca8e4e188c347f41b05eed8296dd16eb",
     ),
     // Breadth (W7-13), both VERIFIED PIXEL-EXACT against PeterLemon's own
     // shipped reference screenshot -- see the module doc. The HiColor set
@@ -283,40 +290,40 @@ const GOLDENS: &[(&str, &str)] = &[
     // this, deliberately swapping the half-dot order left all nine gate
     // commands AND this suite green, because every mode 5/6 ROM was on
     // the excluded list -- the hires path had no coverage at all.
-    // MosaicMode5.sfc: the moogle again under mosaic -- FLAT blocks of one colour, which is the check that mattered here (see the mosaic note in bg.rs: the wrong space to snap in fills every block with a two-colour stripe instead).
+    // MosaicMode5.sfc: the moogle again under mosaic -- FLAT blocks of one colour, counted in whole dots (see the mosaic note in bg.rs), so 2 half-dots by 2 field lines at size 1.
     (
         "MosaicMode5.sfc",
-        "fe81d51a98a3b5db87a7f7f43dc5d174d04c518164ca745da27d97956e5996d0",
+        "35d7b105c86db2fb152a332edfb42ce7e275272ea8f3c8874a3767a06c331aee",
     ),
     // InterlaceFont.sfc: the full printable-ASCII chart, sharp: ! through @ on the top row, A-Z, then a-z. Its whole purpose is 512-dot text and every glyph is correctly formed.
     (
         "InterlaceFont.sfc",
-        "91e6eb452f69150a5132807733123fa9b9e24552e4f5c3f49848ad5d996202a1",
+        "640a56cbf3f2b00d7fdbbdb12214971edfb7be13b64778ae3bf0a13fc9c5cfcb",
     ),
     // InterlaceMoogle.sfc: a moogle's head with its red pompom, clean edges, no column striping.
     (
         "InterlaceMoogle.sfc",
-        "f79457795f7500ac6f15cf70e68a80096ea3f1bb3953ea54167191ea1644ee0e",
+        "7129335d8720c70c9904040ca3904377ae82ab0913b900f628f0e6e92b311ca5",
     ),
     // InterlaceMystHDMA.sfc: the Myst rocket-ship island against a pale sky, with the HDMA gradient behind it.
     (
         "InterlaceMystHDMA.sfc",
-        "59890c4751083acaa8be3b10005752016534788bb4626d77444e3f8cea17f48f",
+        "6ff51b5170eedd15709045cdbcbbb431291db58fb4616e5cf5f4b82c7865701c",
     ),
     // InterlaceRPG.sfc: an RPG world map inside an ornate status frame, party sprite on the peak.
     (
         "InterlaceRPG.sfc",
-        "f3ed84a9615bdbe82d0b796df1e8141413bf29fe3a7c47c8fc48843c3ee1eaa4",
+        "f3fcd5434406795ab98dd372f5c8b2aec06de37cab28e01e4f2465a7e4f7acbb",
     ),
     // InterlaceScroll.sfc: a tiled star field, every tile identical and aligned.
     (
         "InterlaceScroll.sfc",
-        "919fc197aac3a5ae5f032518a08407a6f3a490d4a92daa4b930b324c456a7295",
+        "9a5a3e2a8f7f6d0d08384520430bf145a1c65d8f07ce10c4a9bc5076d7d1d476",
     ),
     // InterlaceSimpsonsHDMA.sfc: Homer and Marge on the couch against the pink wall.
     (
         "InterlaceSimpsonsHDMA.sfc",
-        "61b4ac1d86957fd213820fbef52d61a46574d492560d2c25735aa75683b7538c",
+        "740e01f25728c38c8c014a75e3d905e310a8220abf56261323bdb83820eab9fb",
     ),
     // ---- HiColor, promoted from EXCLUDED (W7-13 criterion 1) ----
     //

@@ -46,16 +46,20 @@ const GOLDENS: &[(&str, &str)] = &[
     // across two runs, so they are honest regression detectors for
     // everything EXCEPT the thing they were written to test.
     //
+    // Re-pinned 2026-12-30 (tickets W43-01 to W43-05): sprites no longer
+    // sit one line high. Both are now equal, colour for colour, to the
+    // picture of a reference emulator run as a black box.
+    //
     // When W7-15's criterion 1 lands, these hashes must DIVERGE. Two
     // equal hashes here is the cheapest available measure of how much
     // per-dot work is left.
     (
         "hdma-2100-glitch.sfc",
-        "eac00c983c3758b79963fca384e9202cb1326dc077a5086af08b4bddfb29ea76",
+        "4cdd5c99db1dc89b744d1e93e24fec4357c680f8470c3f3823296aafa0eabb8c",
     ),
     (
         "hdma-21ff-glitch.sfc",
-        "eac00c983c3758b79963fca384e9202cb1326dc077a5086af08b4bddfb29ea76",
+        "4cdd5c99db1dc89b744d1e93e24fec4357c680f8470c3f3823296aafa0eabb8c",
     ),
 ];
 
@@ -203,6 +207,10 @@ const EXCLUDED: &[(&str, &str)] = &[
 /// the hammer loop used to run evenly every ~42. A reference emulator run
 /// as a black box shows exactly that shape on `inidisp_hammer_0f` (42-
 /// master spacing, one 82 gap across hClock 538). Pixel hashes unchanged.
+///
+/// Re-pinned 2026-12-30 (tickets W43-03 and W43-05): the clock follows the
+/// documented rules more closely (short line, refresh position, the hold of
+/// `$4210`), so each write lands a few dots from where it did.
 const WRITE_GOLDENS: &[(&str, &str)] = &[
     // Re-pinned 2026-09-20 (ticket W14-47): still exactly ONE write on
     // one line (line 89), but the dot moved from 31 to 30 (n=97819 ->
@@ -237,7 +245,7 @@ const WRITE_GOLDENS: &[(&str, &str)] = &[
         // which is the strongest available confirmation that reverting
         // the rule restored main's own timing rather than coincidentally
         // producing a third, different trace.
-        "ec428d365cbc5603c529a1aed56e5397250e8b82bb5237a02c2d10efa14ee9d5",
+        "a757adb6bc1f8d1fbe782d91072d30aac12855e0de5da91722311190e1aaad7d",
     ),
     // 5,460 writes across all 224 lines (was 1,988 over 70) — now
     // identical to the record `inidisp_hammer_0f00.sfc` used to have,
@@ -245,7 +253,7 @@ const WRITE_GOLDENS: &[(&str, &str)] = &[
     // timing regimes, one shared record).
     (
         "inidisp_hammer_0f.sfc",
-        "de73b868560273f96b86c2a47a4623b34dc8c6c7880f6aa63094f203c1e35fea",
+        "0630f27161689303701f959cfd8344da15c03bcbe887ad73b452f63ceef870e7",
     ),
     // 3,765 writes across 177 lines -- and now IDENTICAL to
     // `inidisp_hammer_0f0f`, `inidisp_hammer_0f8f_fast` (both still
@@ -254,24 +262,24 @@ const WRITE_GOLDENS: &[(&str, &str)] = &[
     // corrected pacing collapses all four into one record).
     (
         "inidisp_hammer_0f00.sfc",
-        "ebf0c610a4229424bf731f732d5eefdeee89c90d4d80ee56d173e363ef9e7759",
+        "faa4ef240fdf72d3c30f46957a1e11479e73e0a117371fad15850ec6f8c6bd8c",
     ),
     // 2,225 writes across 146 lines (was 1,724 over 101).
     (
         "inidisp_hammer_0f8f.sfc",
-        "7e4794919c785409583b9960bf1c2da3fae391ad26f54be96074d4fa62e47a93",
+        "f5d7869ef3e434786baa880f94f8fdc379d8b31a8d0ed866f18dd72f7fcd665b",
     ),
     // 3,765 across 177 lines -- now identical to the 0f00 group above;
     // see that entry's note.
     (
         "inidisp_hammer_0f_long.sfc",
-        "147b125f924496ffd1ab3ab431b3af661c5949ad392d8ad10473d0bdc6068a5d",
+        "039d6faafecc04a5a48e83f132b7c7ee9bf636393239fdc2ab88b0d81457b974",
     ),
     // 1,943 writes across 127 lines (was 1,844 over 108) -- and this one
     // still never leaves forced blank.
     (
         "inidisp_hammer_8f0f.sfc",
-        "abae3b19a4765eedf8fe1fb6d027daaf47b340f2a04995e64b4b586f4197c8f5",
+        "a40f3a5cc306b4afb7e051da7299263a4dcd891ab5755779d3941b0f5cce53b2",
     ),
 ];
 

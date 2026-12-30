@@ -211,7 +211,7 @@ fn hv_irq_compares_only_what_its_mode_selects() {
     let mut t = IrqTimer {
         htime: 100,
         vtime: 200,
-        fired: false,
+        ..IrqTimer::default()
     };
     assert_eq!(t.position(IrqMode::Horizontal, 5, 261), Some(414));
     assert_eq!(t.position(IrqMode::Vertical, 200, 261), Some(10));

@@ -153,6 +153,10 @@ pub struct SnesBus {
     /// `$420C` HDMAEN. HDMA itself is W7-07; this records what a ROM
     /// asked for so a mode-7 golden can say WHY it renders flat.
     pub hdmaen: u8,
+    /// What `$420C` held before this instruction wrote it, and how far into
+    /// the instruction the write came: HDMA that starts earlier in it does
+    /// not see the new value.
+    pub(crate) hdmaen_before: Option<(u8, u64)>,
     /// `$420B` write that is pending execution.
     pending_dma: u8,
     /// Ticket W13-02h: the events this core has produced and not yet
@@ -397,6 +401,7 @@ impl SnesBus {
             manual_latch: false,
             manual_shift: [0; 2],
             hdmaen: 0,
+            hdmaen_before: None,
             pending_dma: 0,
             dsp_window: None,
             dsp1: None,
@@ -705,7 +710,14 @@ impl SnesBus {
         match offset {
             // $4211 TIMEUP: reading ACKNOWLEDGES and clears. This is why
             // `peek` cannot share this path.
-            0x4211 => self.irq.read_timeup(),
+            0x4211 => {
+                let (timer, mode) = (self.irq, self.nmitimen.irq_mode());
+                let last_line = self.timing.lines_per_frame() - 1;
+                let age = self
+                    .timing
+                    .risen_ago(|line| timer.position(mode, line, last_line));
+                self.irq.read_timeup(age)
+            }
             // $4210 RDNMI: reading CLEARS the vblank flag. gilyon
             // cputest's wait_for_vblank depends on it — see timing.rs.
             0x4210 => self.timing.read_rdnmi(),
@@ -818,17 +830,17 @@ impl SnesBus {
                 self.vram_address = (self.vram_address & 0x00FF) | (u16::from(value) << 8);
                 self.reload_vram_prefetch();
             }
-            0x2118 => {
-                let at = self.vram_index();
-                self.ppu.vram[at] = value;
-                if self.vmain & 0x80 == 0 {
-                    self.step_vram_address();
+            // "The VRAM can only be written to in vertical-blank or
+            // force-blank. Any VRAM writes during horizontal-blank or
+            // active-display will be ignored" (nesdev "PPU registers",
+            // VMDATA). The address steps all the same.
+            0x2118 | 0x2119 => {
+                let high = offset == 0x2119;
+                if self.ppu.forced_blank || self.timing.vram_is_free() {
+                    let at = self.vram_index() + usize::from(high);
+                    self.ppu.vram[at] = value;
                 }
-            }
-            0x2119 => {
-                let at = self.vram_index() + 1;
-                self.ppu.vram[at] = value;
-                if self.vmain & 0x80 != 0 {
+                if high == (self.vmain & 0x80 != 0) {
                     self.step_vram_address();
                 }
             }
@@ -842,6 +854,7 @@ impl SnesBus {
             0x2183 => self.wram_port.set_high(value),
             0x4200 => {
                 self.nmitimen = NmiTimen(value);
+                self.irq.acknowledged = false;
                 // Disabling the H/V IRQ deasserts the line (ticket
                 // W14-10). fullsnes, $4211 TIMEUP: the flag "is reset
                 // ... on disabling IRQs via 4200h"; bsnes clears its
@@ -867,12 +880,12 @@ impl SnesBus {
             0x4204 => self.math.wrdiv = (self.math.wrdiv & 0xFF00) | u16::from(value),
             0x4205 => self.math.wrdiv = (self.math.wrdiv & 0x00FF) | (u16::from(value) << 8),
             0x4206 => self.math.start_divide(value),
-            0x4207 => self.irq.htime = (self.irq.htime & 0x100) | u16::from(value),
-            0x4208 => self.irq.htime = (self.irq.htime & 0x0FF) | (u16::from(value & 1) << 8),
-            0x4209 => self.irq.vtime = (self.irq.vtime & 0x100) | u16::from(value),
-            0x420A => self.irq.vtime = (self.irq.vtime & 0x0FF) | (u16::from(value & 1) << 8),
+            0x4207..=0x420A => self.irq.write_target(offset, value),
             0x420B => self.pending_dma = value,
-            0x420C => self.hdmaen = value,
+            0x420C => {
+                self.hdmaen_before = Some((self.hdmaen, self.timing.ahead));
+                self.hdmaen = value;
+            }
             0x420D => self.fast_rom = value & 1 != 0,
             0x4016 => {
                 // Strobe: while high, the shift registers reload.
@@ -969,6 +982,7 @@ impl SnesBus {
             if enabled & (1 << ch) == 0 {
                 continue;
             }
+            self.timing.ahead += CYCLES_PER_CHANNEL;
             cycles += CYCLES_PER_CHANNEL + self.run_channel(ch) * CYCLES_PER_BYTE;
         }
         cycles
@@ -1044,6 +1058,7 @@ impl SnesBus {
                 let v = self.read(a);
                 self.write(b, v);
             }
+            self.timing.ahead += CYCLES_PER_BYTE;
             // Only the low 16 bits step; DMA does not cross banks.
             let low = ((a as u16) as i32 + step) as u16;
             a = (a & 0x00FF_0000) | u32::from(low);
