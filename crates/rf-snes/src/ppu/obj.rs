@@ -177,9 +177,10 @@ pub fn render_objects(ppu: &Ppu, y: u16, width: usize, widen: bool) -> ObjScanli
         return out;
     }
 
-    // Priority rotation: evaluation starts at the sprite OAMADDR selects.
+    // Priority rotation: evaluation starts at the sprite OAMADDR selects
+    // (the value written, bits 7-1: fullsnes "2102h/2103h").
     let first = if ppu.oam_priority_rotation {
-        ((ppu.oam_addr >> 1) & 0x7F) as u8
+        ((ppu.oam_reload >> 1) & 0x7F) as u8
     } else {
         0
     };

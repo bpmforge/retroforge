@@ -717,6 +717,10 @@ impl SnesBus {
                 self.wram_port.advance();
                 v
             }
+            // $2138 RDOAM and $213B RDCGRAM: each read steps the address,
+            // as a write does.
+            0x2138 => self.ppu.read_oam(),
+            0x213B => self.ppu.read_cgram(self.open_bus),
             // $2139/$213A VMDATALREAD/VMDATAHREAD (fullsnes "PPU Video
             // Memory (VRAM)"): these return the PREFETCH LATCH, not the
             // word at the current address. On the byte VMAIN bit 7
@@ -764,7 +768,17 @@ impl SnesBus {
                 } else {
                     self.timing.mid_line_position()
                 };
+                let was_blank = self.ppu.forced_blank;
                 self.ppu.write_register_at(offset, value, at);
+                // fullsnes "2102h/2103h": the vblank reload of the OAM
+                // address also happens "when deactivating forced blank
+                // anytime during the first scanline of vblank".
+                if was_blank
+                    && !self.ppu.forced_blank
+                    && self.timing.line == self.timing.vblank_start
+                {
+                    self.ppu.reload_oam_address();
+                }
             }
             0x2140..=0x2143 => {
                 self.catch_up_apu();
@@ -780,14 +794,14 @@ impl SnesBus {
                 self.reload_vram_prefetch();
             }
             0x2118 => {
-                let at = (self.vram_address as usize * 2) % self.ppu.vram.len();
+                let at = self.vram_index();
                 self.ppu.vram[at] = value;
                 if self.vmain & 0x80 == 0 {
                     self.step_vram_address();
                 }
             }
             0x2119 => {
-                let at = (self.vram_address as usize * 2 + 1) % self.ppu.vram.len();
+                let at = self.vram_index() + 1;
                 self.ppu.vram[at] = value;
                 if self.vmain & 0x80 != 0 {
                     self.step_vram_address();
@@ -1214,8 +1228,30 @@ impl SnesBus {
 
     /// Load the VRAM read latch from the word at `vram_address`.
     fn reload_vram_prefetch(&mut self) {
-        let at = (self.vram_address as usize * 2) % self.ppu.vram.len();
+        let at = self.vram_index();
         self.vram_prefetch = u16::from(self.ppu.vram[at]) | (u16::from(self.ppu.vram[at + 1]) << 8);
+    }
+
+    /// Index into `ppu.vram` of the low byte of the word `$2118`/`$2119`
+    /// and the read prefetch reach.
+    ///
+    /// VMAIN bits 2-3 translate the address first: fullsnes "2115h -
+    /// VMAIN" has it rotate the lower 8, 9 or 10 bits left by three, so a
+    /// game can write a bitmap row by row and have it land tile by tile.
+    /// The register keeps its own value ("applied only temporarily upon
+    /// memory accesses, it doesn't affect the value in Port 2116h-17h").
+    fn vram_index(&self) -> usize {
+        let address = usize::from(self.vram_address);
+        let word = match (self.vmain >> 2) & 0x03 {
+            0 => address,
+            n => {
+                let bits = 7 + usize::from(n);
+                let mask = (1 << bits) - 1;
+                let low = address & mask;
+                (address & !mask) | ((low << 3 | low >> (bits - 3)) & mask)
+            }
+        };
+        word * 2 % self.ppu.vram.len()
     }
 
     /// VMAIN bits 0-1 select the address increment: 1, 32, 128, 128

@@ -487,3 +487,32 @@ fn a_manual_pad_read_after_auto_read_starts_past_the_button_bits() {
     b.write(0x00_4016, 0);
     assert_eq!(pad_bits(&mut b, 0x00_4016, 4), vec![1, 0, 0, 1]);
 }
+
+/// `$213B` reads the word `$2121` points at, low byte first, and shares
+/// the first/second flip-flop with `$2122`.
+#[test]
+fn cgram_reads_back_through_213b() {
+    let mut b = bus();
+    b.write(0x00_2121, 5);
+    for v in [0x34, 0x12, 0x78, 0x56] {
+        b.write(0x00_2122, v);
+    }
+    b.write(0x00_2121, 5);
+    let got: Vec<u8> = (0..4).map(|_| b.read(0x00_213B) & 0x7F).collect();
+    assert_eq!(got, [0x34, 0x12, 0x78, 0x56]);
+
+    // One read leaves the flip-flop on the high byte; `$2121` resets it.
+    b.read(0x00_213B);
+    b.write(0x00_2121, 5);
+    assert_eq!(b.read(0x00_213B), 0x34);
+}
+
+#[test]
+fn oam_reads_back_through_2138() {
+    let mut b = bus();
+    for v in [1, 2, 3, 4] {
+        b.write(0x00_2104, v);
+    }
+    b.write(0x00_2102, 1);
+    assert_eq!((b.read(0x00_2138), b.read(0x00_2138)), (3, 4));
+}

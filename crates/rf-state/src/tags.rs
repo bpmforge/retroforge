@@ -176,8 +176,9 @@ pub const CONSOLE_SNES: u8 = 1;
 /// - `(SNES, PPU_) = 5`: v4 was the shared number the SNES inherited from
 ///   the NES; v5 appends `$212D` TS (the sub-screen layer enables), which
 ///   v4 never stored. Migrate v4 -> v5 with
-///   `rf_snes::ppu::migrate_ppu_payload`.
-pub const CONSOLE_VERSION_OVERRIDES: &[(u8, [u8; 4], u16)] = &[(CONSOLE_SNES, *b"PPU_", 5)];
+///   `rf_snes::ppu::migrate_ppu_payload`. v6 stores the OAM reload value
+///   beside the OAM address (W43-01); the same function migrates v4 and v5.
+pub const CONSOLE_VERSION_OVERRIDES: &[(u8, [u8; 4], u16)] = &[(CONSOLE_SNES, *b"PPU_", 6)];
 
 /// The payload version this build writes and expects for `tag` in a
 /// container whose header says `console`, or `None` for an unknown tag.

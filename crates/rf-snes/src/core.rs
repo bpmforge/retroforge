@@ -797,14 +797,14 @@ impl SnesCore {
         set(
             0x01,
             ((ppu.obj_size & 0x07) << 5)
-                | (((ppu.obj_name_select >> 13) as u8 & 0x03) << 3)
-                | ((ppu.obj_name_base >> 14) as u8 & 0x07),
+                | ((ppu.obj_name_select as u8 & 0x03) << 3)
+                | (ppu.obj_name_base as u8 & 0x07),
         );
         // $2102/$2103 OAMADDL/H — the word address, plus the rotation bit.
-        set(0x02, (ppu.oam_addr >> 1) as u8);
+        set(0x02, ppu.oam_reload as u8);
         set(
             0x03,
-            ((ppu.oam_addr >> 9) as u8 & 0x01) | (u8::from(ppu.oam_priority_rotation) << 7),
+            ((ppu.oam_reload >> 8) as u8 & 0x01) | (u8::from(ppu.oam_priority_rotation) << 7),
         );
         // $2105 BGMODE: tile sizes in bits 4-7, BG3 priority in 3, mode in 0-2.
         let mut bgmode = (ppu.bg_mode & 0x07) | (u8::from(ppu.bg3_priority) << 3);

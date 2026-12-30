@@ -232,3 +232,35 @@ fn vram_readback_returns_the_prefetch_latch_and_reloads_before_incrementing() {
     let _ = b.read(0x00_2139);
     assert_eq!(b.vram_address, before);
 }
+
+/// fullsnes "2115h - VMAIN" gives the three translations as bit patterns;
+/// this checks one address of each against its own table row.
+#[test]
+fn vmain_translation_rotates_the_low_address_bits() {
+    // (VMAIN, address written to $2116/$2117, word the byte lands in)
+    for (vmain, port, word) in [
+        // none
+        (0x80u8, 0b0101_0101_1010_0001u16, 0b0101_0101_1010_0001u16),
+        // aaaaaaaaYYYxxxxx -> aaaaaaaaxxxxxYYY
+        (0x84, 0b0101_0101_1010_0001, 0b0101_0101_0000_1101),
+        // aaaaaaaYYYxxxxxP -> aaaaaaaxxxxxPYYY
+        (0x88, 0b0101_0101_1010_0001, 0b0101_0101_0000_1110),
+        // aaaaaaYYYxxxxxPP -> aaaaaaxxxxxPPYYY
+        (0x8C, 0b0101_0101_1010_0001, 0b0101_0101_0000_1011),
+    ] {
+        let mut b = bus();
+        b.write(0x00_2115, vmain);
+        b.write(0x00_2116, port as u8);
+        b.write(0x00_2117, (port >> 8) as u8);
+        b.write(0x00_2118, 0x12);
+        b.write(0x00_2119, 0x34);
+        let at = usize::from(word) * 2;
+        assert_eq!(b.ppu.vram[at..at + 2], [0x12, 0x34], "VMAIN {vmain:02X}");
+        assert_eq!(b.vram_address, port + 1, "the register is not translated");
+
+        // Reads go through the same translation.
+        b.write(0x00_2116, port as u8);
+        b.write(0x00_2117, (port >> 8) as u8);
+        assert_eq!((b.read(0x00_2139), b.read(0x00_213A)), (0x12, 0x34));
+    }
+}

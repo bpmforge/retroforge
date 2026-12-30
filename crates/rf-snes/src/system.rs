@@ -603,6 +603,9 @@ impl SnesSystem {
             let line = self.bus.timing.line;
             self.bus.ppu.latch_line(line);
         }
+        if events.vblank_started && !self.bus.ppu.forced_blank {
+            self.bus.ppu.reload_oam_address();
+        }
         if events.auto_joypad_done {
             self.bus.auto_joypad_read();
         }

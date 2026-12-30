@@ -199,11 +199,14 @@ fn core_with(program: &[u8], configure: impl FnOnce(&mut SnesCore)) -> SnesCore 
 /// frame ends a few master cycles later), while video, audio, NMI count and
 /// work done stay exactly the pre-overclock values. Still a comparison
 /// against the build before the overclock plumbing, not a self-comparison.
+///
+/// Re-pinned for ticket W43-01 (`PPU_` v6 stores the OAM reload value): only
+/// the state hash moves, because the payload has a new layout.
 #[test]
 fn default_machine_is_byte_identical_to_the_pre_overclock_build() {
     const PINNED: [(u64, u64, u64, usize, u8, u8, u64); 4] = [
         (
-            2900243004634852721,
+            7619164098540700375,
             17085499001889628965,
             3322592713610917373,
             23931,
@@ -212,7 +215,7 @@ fn default_machine_is_byte_identical_to_the_pre_overclock_build() {
             10721050,
         ),
         (
-            5708542737912139829,
+            12413218208203327267,
             17085499001889628965,
             3322592713610917373,
             23931,
@@ -221,7 +224,7 @@ fn default_machine_is_byte_identical_to_the_pre_overclock_build() {
             10721040,
         ),
         (
-            7061622125700991210,
+            2841725255384667934,
             17085499001889628965,
             3322592713610917373,
             23931,
@@ -230,7 +233,7 @@ fn default_machine_is_byte_identical_to_the_pre_overclock_build() {
             10721046,
         ),
         (
-            221239786516649221,
+            16609486426716940981,
             17085499001889628965,
             3322592713610917373,
             23931,

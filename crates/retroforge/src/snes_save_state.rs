@@ -72,8 +72,8 @@ fn chunk_version(tag: [u8; 4]) -> u16 {
     })
 }
 
-/// The chunk migrations a SNES `.rfstate` load runs: `PPU_` v4 -> v5
-/// appends `$212D` TS as `0x00`; see [`rf_snes::ppu::migrate_ppu_payload`].
+/// The chunk migrations a SNES `.rfstate` load runs: `PPU_` v4 and v5 to
+/// v6; see [`rf_snes::ppu::migrate_ppu_payload`].
 #[must_use]
 pub fn snes_migrations() -> rf_state::MigrationRegistry {
     let mut reg = rf_state::MigrationRegistry::new();

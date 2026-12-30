@@ -124,9 +124,21 @@ pub struct LineState {
     pub mode7: mode7::Mode7,
     pub bg_mode: u8,
     pub bg3_priority: bool,
-    /// Per-layer scroll, the other thing HDMA is routinely used for.
-    pub hofs: [u16; 4],
-    pub vofs: [u16; 4],
+    /// Every background register: scroll, tile map and character bases,
+    /// map size and tile size (`$2105` bits 4-7, `$2107`-`$2114`).
+    ///
+    /// The bases joined the scroll in ticket W43-01. They are ordinary
+    /// `$21xx` ports, which HDMA may write before each line (fullsnes
+    /// "H-DMA": "transfers are automatically invoked on H-Blank"), and
+    /// games change them there to draw a text box or a status bar from a
+    /// different map. Read live, the last value of the frame was used for
+    /// every line, so those panels showed another panel's tiles.
+    pub bgs: [BgLayer; 4],
+    /// `$2101` OBSEL, for the same reason (ticket W43-01): sprite size,
+    /// name base and name select.
+    pub obj_size: u8,
+    pub obj_name_base: u16,
+    pub obj_name_select: u16,
     /// Windows, colour math and mosaic (ticket W7-05's criterion 4).
     ///
     /// **Added because three test ROMs proved they were missing.** W7-07
@@ -463,8 +475,14 @@ pub struct Ppu {
     /// `$212C` bit 4.
     pub obj_enabled: bool,
 
-    /// `$2102`/`$2103` — OAM address, and the priority-rotation bit that
-    /// decides which sprite is evaluated first.
+    /// `$2102`/`$2103` — the 9-bit OAM word address as written, and the
+    /// priority-rotation bit that decides which sprite is evaluated first.
+    ///
+    /// fullsnes "2102h/2103h": this is a RELOAD value. It is copied to
+    /// [`Self::oam_addr`] when either port is written and again at the
+    /// start of vblank.
+    pub oam_reload: u16,
+    /// The 10-bit BYTE address the OAM data ports use and step.
     pub oam_addr: u16,
     pub oam_priority_rotation: bool,
 
@@ -581,8 +599,12 @@ pub struct Ppu {
     bgofs_latch: u8,
     bghofs_latch: u8,
     cgram_addr: u8,
-    cgram_latch: Option<u8>,
-    oam_latch: Option<u8>,
+    /// Whether the next `$2122`/`$213B` access is the second (high) byte.
+    cgram_second: bool,
+    /// The low byte `$2122` holds until its high byte arrives.
+    cgram_low: u8,
+    /// The even byte `$2104` holds until its odd byte arrives.
+    oam_low: u8,
 }
 
 impl Default for Ppu {
@@ -608,6 +630,7 @@ impl Ppu {
             obj_name_base: 0,
             obj_name_select: 0,
             obj_enabled: false,
+            oam_reload: 0,
             oam_addr: 0,
             oam_priority_rotation: false,
             forced_blank: true,
@@ -633,8 +656,9 @@ impl Ppu {
             bgofs_latch: 0,
             bghofs_latch: 0,
             cgram_addr: 0,
-            cgram_latch: None,
-            oam_latch: None,
+            cgram_second: false,
+            cgram_low: 0,
+            oam_low: 0,
         }
     }
 
@@ -655,9 +679,13 @@ impl Ppu {
                 self.obj_name_select = u16::from((value >> 3) & 0x03);
                 self.obj_name_base = u16::from(value & 0x07);
             }
-            0x2102 => self.oam_addr = (self.oam_addr & 0x0100) | u16::from(value),
+            0x2102 => {
+                self.oam_reload = (self.oam_reload & 0x0100) | u16::from(value);
+                self.reload_oam_address();
+            }
             0x2103 => {
-                self.oam_addr = (self.oam_addr & 0x00FF) | (u16::from(value & 1) << 8);
+                self.oam_reload = (self.oam_reload & 0x00FF) | (u16::from(value & 1) << 8);
+                self.reload_oam_address();
                 self.oam_priority_rotation = value & 0x80 != 0;
             }
             0x2104 => self.write_oam(value),
@@ -681,7 +709,7 @@ impl Ppu {
             0x210D..=0x2114 => self.write_scroll(offset, value),
             0x2121 => {
                 self.cgram_addr = value;
-                self.cgram_latch = None;
+                self.cgram_second = false;
             }
             0x2122 => self.write_cgram(value),
             0x211A..=0x2120 => self.mode7.write_register(offset, value),
@@ -764,13 +792,69 @@ impl Ppu {
     }
 
     fn write_cgram(&mut self, value: u8) {
-        match self.cgram_latch.take() {
-            None => self.cgram_latch = Some(value),
-            Some(low) => {
-                self.cgram[usize::from(self.cgram_addr)] = u16::from(low) | (u16::from(value) << 8);
-                self.cgram_addr = self.cgram_addr.wrapping_add(1);
-            }
+        if self.cgram_second {
+            self.cgram[usize::from(self.cgram_addr)] =
+                u16::from(self.cgram_low) | (u16::from(value) << 8);
+        } else {
+            self.cgram_low = value;
         }
+        self.step_cgram();
+    }
+
+    /// `$213B` RDCGRAM: low byte, then the high seven bits. The top bit
+    /// of the second read is open bus.
+    ///
+    /// It shares its first/second flip-flop with `$2122` (fullsnes "2121h
+    /// - CGADD": a write there "resets the 1st/2nd access flipflop (for
+    /// 2122h/213Bh)").
+    pub(crate) fn read_cgram(&mut self, open_bus: u8) -> u8 {
+        let word = self.cgram[usize::from(self.cgram_addr)];
+        let value = if self.cgram_second {
+            (word >> 8) as u8 & 0x7F | open_bus & 0x80
+        } else {
+            word as u8
+        };
+        self.step_cgram();
+        value
+    }
+
+    fn step_cgram(&mut self) {
+        if self.cgram_second {
+            self.cgram_addr = self.cgram_addr.wrapping_add(1);
+        }
+        self.cgram_second = !self.cgram_second;
+    }
+
+    /// Point the OAM data ports back at the address last written to
+    /// `$2102`/`$2103`.
+    ///
+    /// fullsnes "2102h/2103h": rendering uses the address register for its
+    /// own purposes, so the PPU "reinitializes the Address from the Reload
+    /// value" at the start of vblank, but only when not in forced blank.
+    /// Games set the address once and count on this every frame; without
+    /// it each frame's sprite list lands after the last one's.
+    pub(crate) fn reload_oam_address(&mut self) {
+        self.oam_addr = self.oam_reload << 1;
+    }
+
+    /// Where the OAM byte at the current address lives. fullsnes: OAM is
+    /// `$220` bytes, "addresses 220h..3FFh are mirrors of 200h..21Fh".
+    fn oam_index(&self) -> usize {
+        match usize::from(self.oam_addr) {
+            at @ 0..=0x1FF => at,
+            at => 0x200 | at & 0x1F,
+        }
+    }
+
+    fn step_oam(&mut self) {
+        self.oam_addr = self.oam_addr.wrapping_add(1) & 0x03FF;
+    }
+
+    /// `$2138` RDOAM: the byte at the current address, low or high table.
+    pub(crate) fn read_oam(&mut self) -> u8 {
+        let value = self.oam[self.oam_index()];
+        self.step_oam();
+        value
     }
 
     /// `$2104` OAM write.
@@ -780,26 +864,18 @@ impl Ppu {
     /// every byte. Getting this wrong leaves every other sprite's Y
     /// coordinate stale.
     fn write_oam(&mut self, value: u8) {
-        let addr = usize::from(self.oam_addr) * 2 % OAM_LEN;
-        if self.oam_addr >= 0x0100 {
-            // High table: one byte per address, committed immediately.
-            let at = 0x0200 + usize::from(self.oam_addr & 0x1F);
-            if at < OAM_LEN {
-                self.oam[at] = value;
-            }
-            self.oam_addr = self.oam_addr.wrapping_add(1) & 0x01FF;
-            return;
+        let at = self.oam_index();
+        let odd = at & 1 == 1;
+        if !odd {
+            self.oam_low = value;
         }
-        match self.oam_latch.take() {
-            None => self.oam_latch = Some(value),
-            Some(low) => {
-                if addr + 1 < OAM_LEN {
-                    self.oam[addr] = low;
-                    self.oam[addr + 1] = value;
-                }
-                self.oam_addr = self.oam_addr.wrapping_add(1) & 0x01FF;
-            }
+        if at >= 0x200 {
+            self.oam[at] = value;
+        } else if odd {
+            self.oam[at - 1] = self.oam_low;
+            self.oam[at] = value;
         }
+        self.step_oam();
     }
 
     /// Latch the current registers as line `y`'s state.
@@ -812,18 +888,10 @@ impl Ppu {
                 mode7: self.mode7,
                 bg_mode: self.bg_mode,
                 bg3_priority: self.bg3_priority,
-                hofs: [
-                    self.bgs[0].hofs,
-                    self.bgs[1].hofs,
-                    self.bgs[2].hofs,
-                    self.bgs[3].hofs,
-                ],
-                vofs: [
-                    self.bgs[0].vofs,
-                    self.bgs[1].vofs,
-                    self.bgs[2].vofs,
-                    self.bgs[3].vofs,
-                ],
+                bgs: self.bgs,
+                obj_size: self.obj_size,
+                obj_name_base: self.obj_name_base,
+                obj_name_select: self.obj_name_select,
                 windows: self.windows,
                 color_math: self.color_math,
                 mosaic: self.mosaic,
@@ -870,19 +938,13 @@ impl Ppu {
             self.line_state.get(idx).copied().flatten()
         };
         let (palette, brightness) = self.line_palette(y);
-        let (hofs, vofs, tm, ts, math) = state.map_or(
-            (
-                std::array::from_fn(|i| self.bgs[i].hofs),
-                std::array::from_fn(|i| self.bgs[i].vofs),
-                self.tm_bits(),
-                self.ts,
-                self.color_math,
-            ),
-            |s| (s.hofs, s.vofs, s.tm, s.ts, s.color_math),
-        );
+        let (bgs, tm, ts, math) = state
+            .map_or((self.bgs, self.tm_bits(), self.ts, self.color_math), |s| {
+                (s.bgs, s.tm, s.ts, s.color_math)
+            });
         rf_core_api::LineRegisters {
-            hofs,
-            vofs,
+            hofs: bgs.map(|bg| bg.hofs),
+            vofs: bgs.map(|bg| bg.vofs),
             tm,
             ts,
             math_enable: math.enable,
@@ -1179,18 +1241,15 @@ impl Ppu {
         self.mode7 = state.mode7;
         self.bg_mode = state.bg_mode;
         self.bg3_priority = state.bg3_priority;
-        for (i, bg) in self.bgs.iter_mut().enumerate() {
-            bg.hofs = state.hofs[i];
-            bg.vofs = state.vofs[i];
-        }
+        self.bgs = state.bgs;
+        self.obj_size = state.obj_size;
+        self.obj_name_base = state.obj_name_base;
+        self.obj_name_select = state.obj_name_select;
         self.windows = state.windows;
         self.color_math = state.color_math;
         self.mosaic = state.mosaic;
         self.forced_blank = state.forced_blank;
         self.brightness = state.brightness;
-        for (i, bg) in self.bgs.iter_mut().enumerate() {
-            bg.enabled = state.tm & (1 << i) != 0;
-        }
         self.obj_enabled = state.tm & 0x10 != 0;
         self.ts = state.ts;
         true
@@ -2055,11 +2114,10 @@ impl Ppu {
     /// module doc. It is per-frame scratch, cleared at frame start, and
     /// states are taken at frame boundaries only.
     ///
-    /// The three write-twice latches (`bgofs_latch`, `bghofs_latch`,
-    /// `cgram_latch`, `oam_latch`) ARE saved, and the two `Option` ones as
-    /// present-flag plus value: "no byte pending" and "a pending zero" are
-    /// different machines, and conflating them makes the next write to
-    /// `$2122` or `$2104` land as a whole word instead of half of one.
+    /// The write-twice state (`bgofs_latch`, `bghofs_latch`, and the held
+    /// low byte plus first/second position of the CGRAM and OAM ports) IS
+    /// saved: without it the next write to `$2122` or `$2104` lands as the
+    /// wrong half of a word.
     pub(crate) fn save(
         &self,
         o: &mut crate::state::StateOut,
@@ -2095,13 +2153,15 @@ impl Ppu {
         o.u8(self.bgofs_latch)?;
         o.u8(self.bghofs_latch)?;
         o.u8(self.cgram_addr)?;
-        o.opt_u8(self.cgram_latch)?;
-        o.opt_u8(self.oam_latch)?;
-        // `$212D` TS, appended LAST so a v4 payload is a strict prefix of
-        // a v5 one (`PPU_` v5, SNES only; see `migrate_ppu_payload`). It
+        o.bool(self.cgram_second)?;
+        o.u8(self.cgram_low)?;
+        o.u8(self.oam_low)?;
+        // `$212D` TS: `PPU_` v5 (SNES only; see `migrate_ppu_payload`). It
         // was the one register `write_register` stored that this method
         // dropped, so a restored machine kept its pre-restore TS.
-        o.u8(self.ts)
+        o.u8(self.ts)?;
+        // `PPU_` v6.
+        o.u16(self.oam_reload)
     }
 
     pub(crate) fn load(
@@ -2139,9 +2199,11 @@ impl Ppu {
         self.bgofs_latch = i.u8()?;
         self.bghofs_latch = i.u8()?;
         self.cgram_addr = i.u8()?;
-        self.cgram_latch = i.opt_u8()?;
-        self.oam_latch = i.opt_u8()?;
+        self.cgram_second = i.bool()?;
+        self.cgram_low = i.u8()?;
+        self.oam_low = i.u8()?;
         self.ts = i.u8()?;
+        self.oam_reload = i.u16()?;
         // A restored PPU must not serve last frame's latched lines.
         self.clear_line_state();
         Ok(())
@@ -2158,16 +2220,44 @@ impl Ppu {
 /// a v4 state into a fresh machine produced before. Older versions
 /// were never loadable (no migration existed) and are refused by name.
 ///
+/// Version 6 (ticket W43-01) splits the OAM address into its reload value
+/// and a byte address. Version 5 had one word address, stepping by bytes
+/// in the high table, plus a pending low byte with a present-flag. The
+/// reload value was not kept, so the current address stands in for it: a
+/// restored game sets it again when it next uploads its sprites.
+///
 /// # Errors
 /// A message naming the version when it cannot be upgraded.
 pub fn migrate_ppu_payload(found_version: u16, payload: &[u8]) -> Result<Vec<u8>, String> {
-    if found_version != 4 {
+    if !(4..=5).contains(&found_version) {
         return Err(format!(
-            "SNES PPU_ version {found_version} cannot be upgraded; only version 4 can"
+            "SNES PPU_ version {found_version} cannot be upgraded; only 4 and 5 can"
         ));
     }
     let mut out = payload.to_vec();
-    out.push(0x00);
+    if found_version == 4 {
+        out.push(0x00);
+    }
+    // v5: the word address sits at a fixed offset (mode, BG3 priority,
+    // four 11-byte layers, five bytes of OBSEL, the OBJ enable); the
+    // pending byte's flag and value come right before the final TS.
+    const OAM_ADDR: usize = 2 + 4 * 11 + 5 + 1;
+    let pending = out.len().wrapping_sub(3);
+    if pending <= OAM_ADDR || pending > out.len() {
+        return Err(format!(
+            "SNES PPU_ payload is {} bytes, too short",
+            out.len()
+        ));
+    }
+    let word = u16::from_le_bytes([out[OAM_ADDR], out[OAM_ADDR + 1]]);
+    let byte = if word >= 0x100 {
+        0x200 | (word & 0x1F)
+    } else {
+        word << 1 | u16::from(out[pending] != 0)
+    };
+    out[OAM_ADDR..OAM_ADDR + 2].copy_from_slice(&byte.to_le_bytes());
+    out.remove(pending);
+    out.extend_from_slice(&(byte >> 1).to_le_bytes());
     Ok(out)
 }
 

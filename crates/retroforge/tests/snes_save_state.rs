@@ -303,9 +303,9 @@ fn ts_round_trips_through_a_snes_container() {
         .expect("saves")
         .encode()
         .expect("encodes");
-    let (decoded, warnings) = rf_state::Container::decode_default(&bytes).expect("v5 decodes");
+    let (decoded, warnings) = rf_state::Container::decode_default(&bytes).expect("v6 decodes");
     assert!(warnings.is_empty(), "a current state needs no migration");
-    assert_eq!(decoded.chunk(*b"PPU_").unwrap().version, 5);
+    assert_eq!(decoded.chunk(*b"PPU_").unwrap().version, 6);
 
     let mut other = SnesSystem::load(&rom).expect("loads");
     assert_eq!(other.bus.ppu.ts, 0);
@@ -313,56 +313,60 @@ fn ts_round_trips_through_a_snes_container() {
     assert_eq!(other.bus.ppu.ts, 0x13);
 }
 
-/// A state written before the bump (`PPU_` v4, no TS byte) still loads
-/// through `snes_migrations` / `nes_migrations`, with TS = 0, and is
-/// refused by name -- not misparsed -- where no migration is registered.
+/// A `PPU_` v5 payload written by the 0.10.0 code after `$212D` = `$16`
+/// (the same bytes as `rf_snes::state`'s own migration test). Dropping its
+/// last byte, TS, gives the v4 shape 0.9.1 wrote.
+const PPU_V5: &str = "0101007C010020010000000001000000004001000000000100000000000000000000000000000000000000000000030300000001100001010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000701CD01AB16";
+
+/// States written before the last two bumps still load through
+/// `snes_migrations` / `nes_migrations` (v4 with TS = 0, v5 with its own),
+/// and are refused by name, not misparsed, where no migration is
+/// registered.
 #[test]
-fn an_old_v4_snes_state_still_loads_with_ts_zero() {
+fn older_snes_ppu_chunks_still_load() {
+    let v5: Vec<u8> = PPU_V5
+        .as_bytes()
+        .chunks(2)
+        .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+        .collect();
     let rom = test_rom();
-    let mut s = SnesSystem::load(&rom).expect("loads");
-    s.bus.ppu.write_register(0x212D, 0x13);
-    let mut c = snes_save_state::save_state(&s, rom_hash(&rom), 0).expect("saves");
-
-    // Rebuild the container with the v4 PPU_ shape: one byte shorter.
-    let mut old = rf_state::Container::new(CONSOLE_SNES, rom_hash(&rom), "0.9.1", 0);
-    for chunk in c.chunks() {
-        if &chunk.tag == b"PPU_" {
-            let mut p = chunk.payload.clone();
-            p.pop();
-            old.add_chunk(chunk.tag, 4, p).unwrap();
-        } else {
-            old.add_chunk(chunk.tag, chunk.version, chunk.payload.clone())
-                .unwrap();
+    let s = SnesSystem::load(&rom).expect("loads");
+    let c = snes_save_state::save_state(&s, rom_hash(&rom), 0).expect("saves");
+    for (version, payload, ts) in [(4, &v5[..v5.len() - 1], 0), (5, &v5[..], 0x16)] {
+        let mut old = rf_state::Container::new(CONSOLE_SNES, rom_hash(&rom), "0.9.1", 0);
+        for chunk in c.chunks() {
+            if &chunk.tag == b"PPU_" {
+                old.add_chunk(chunk.tag, version, payload.to_vec()).unwrap();
+            } else {
+                old.add_chunk(chunk.tag, chunk.version, chunk.payload.clone())
+                    .unwrap();
+            }
         }
-    }
-    c = old;
-    let bytes = c.encode().unwrap();
+        let bytes = old.encode().unwrap();
 
-    assert!(matches!(
-        rf_state::Container::decode_default(&bytes),
-        Err(rf_state::ContainerError::CannotMigrate {
-            found: 4,
-            expected: 5,
-            ..
-        })
-    ));
-    for reg in [
-        snes_save_state::snes_migrations(),
-        retroforge::save_state::nes_migrations(),
-    ] {
-        let (decoded, warnings) = rf_state::Container::decode(&bytes, &reg).expect("migrates");
-        assert_eq!(
-            warnings,
-            vec![rf_state::LoadWarning::Migrated {
-                tag: *b"PPU_",
-                from: 4,
-                to: 5
-            }]
-        );
-        let mut other = SnesSystem::load(&rom).expect("loads");
-        other.bus.ppu.ts = 0x1F;
-        snes_save_state::load_state(&mut other, rom_hash(&rom), &decoded).expect("restores");
-        assert_eq!(other.bus.ppu.ts, 0, "v4 cannot say; power-on value");
+        assert!(matches!(
+            rf_state::Container::decode_default(&bytes),
+            Err(rf_state::ContainerError::CannotMigrate { found, expected: 6, .. })
+                if found == version
+        ));
+        for reg in [
+            snes_save_state::snes_migrations(),
+            retroforge::save_state::nes_migrations(),
+        ] {
+            let (decoded, warnings) = rf_state::Container::decode(&bytes, &reg).expect("migrates");
+            assert_eq!(
+                warnings,
+                vec![rf_state::LoadWarning::Migrated {
+                    tag: *b"PPU_",
+                    from: version,
+                    to: 6
+                }]
+            );
+            let mut other = SnesSystem::load(&rom).expect("loads");
+            other.bus.ppu.ts = 0x1F;
+            snes_save_state::load_state(&mut other, rom_hash(&rom), &decoded).expect("restores");
+            assert_eq!(other.bus.ppu.ts, ts, "v4 cannot say; power-on value");
+        }
     }
 }
 
@@ -377,7 +381,7 @@ fn the_snes_ppu_version_does_not_move_the_nes() {
     );
     assert_eq!(
         rf_state::current_version_for(CONSOLE_SNES, *b"PPU_"),
-        Some(5)
+        Some(6)
     );
     assert_eq!(
         rf_state::current_version_for(CONSOLE_SNES, *b"CPU_"),

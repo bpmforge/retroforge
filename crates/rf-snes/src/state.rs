@@ -841,10 +841,9 @@ mod tests {
     /// `$212D` TS (the sub-screen layer enables) round-trips through the
     /// `Ppu` region: before PPU_ v5 `Ppu::save` dropped it, so a restore
     /// kept the machine's pre-restore TS and a game that sets TS once
-    /// lost its sub screen. Also pins that v4 is a strict prefix of v5
-    /// and that the migration appends the power-on TS.
+    /// lost its sub screen.
     #[test]
-    fn ts_survives_a_ppu_region_round_trip_and_v4_migrates_to_zero() {
+    fn ts_survives_a_ppu_region_round_trip() {
         let mut system =
             crate::SnesSystem::from_rom(vec![0u8; 32 * 1024], rf_cart::SnesMapMode::LoRom, 0);
         system.bus.ppu.write_register(0x212D, 0x16);
@@ -859,31 +858,71 @@ mod tests {
         let mut fresh =
             crate::SnesSystem::from_rom(vec![0u8; 32 * 1024], rf_cart::SnesMapMode::LoRom, 0);
         assert_eq!(fresh.bus.ppu.ts, 0);
-        let v5 = stream.buf.clone();
         fresh
             .load_region(StateRegion::Ppu, &mut stream)
             .expect("load");
         assert_eq!(fresh.bus.ppu.ts, 0x16);
+    }
 
-        // A v4 payload is the v5 payload minus its last byte; migrating
-        // it appends TS = 0 and then loads whole.
-        let v4 = &v5[..v5.len() - 1];
-        assert_eq!(*v5.last().unwrap(), 0x16);
-        let migrated = crate::ppu::migrate_ppu_payload(4, v4).expect("4 -> 5");
-        assert_eq!(&migrated[..v4.len()], v4);
-        assert_eq!(*migrated.last().unwrap(), 0);
-        assert!(crate::ppu::migrate_ppu_payload(3, v4)
-            .unwrap_err()
-            .contains("version 3"));
+    /// `PPU_` payloads written by the v5 code (commit cf568f88) after
+    /// `$2121=07 $2122=CD` and `$2102=10 $2103=80 $2104=AB`: a low byte is
+    /// pending in both ports. The second also moved to OAM word $100 and
+    /// wrote five bytes there.
+    const V5_LOW: &str = "0101007C010020010000000001000000004001000000000100000000000000000000000000000000000000000000030300000001100001010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000701CD01AB16";
+    const V5_HIGH: &str = "0101007C010020010000000001000000004001000000000100000000000000000000000000000000000000000000030300000001050100010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000701CD01AB16";
+
+    fn hex(s: &str) -> Vec<u8> {
+        s.as_bytes()
+            .chunks(2)
+            .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    fn load_migrated(version: u16, payload: &[u8]) -> crate::SnesSystem {
+        let migrated = crate::ppu::migrate_ppu_payload(version, payload).expect("migrates");
         let mut stream = MemStream {
             buf: migrated,
             at: 0,
         };
-        let mut old =
+        let mut s =
             crate::SnesSystem::from_rom(vec![0u8; 32 * 1024], rf_cart::SnesMapMode::LoRom, 0);
-        old.load_region(StateRegion::Ppu, &mut stream)
-            .expect("load");
-        assert_eq!(old.bus.ppu.ts, 0);
-        assert_eq!(stream.at, stream.buf.len());
+        s.load_region(StateRegion::Ppu, &mut stream).expect("load");
+        assert_eq!(stream.at, stream.buf.len(), "nothing left over");
+        s
+    }
+
+    /// Real v5 payloads come back as the same machine: the pending low
+    /// bytes complete, and the high-table position is kept.
+    #[test]
+    fn a_v5_ppu_payload_migrates_with_its_oam_and_cgram_ports_mid_word() {
+        let mut s = load_migrated(5, &hex(V5_LOW));
+        let ppu = &mut s.bus.ppu;
+        assert_eq!((ppu.ts, ppu.obj_size, ppu.bg_mode), (0x16, 3, 1));
+        assert_eq!((ppu.oam_addr, ppu.oam_reload), (0x21, 0x10));
+        ppu.write_register(0x2104, 0x12);
+        assert_eq!(ppu.oam[0x20..0x22], [0xAB, 0x12]);
+        ppu.write_register(0x2122, 0x34);
+        assert_eq!(ppu.cgram[7], 0x34CD);
+
+        let mut s = load_migrated(5, &hex(V5_HIGH));
+        let ppu = &mut s.bus.ppu;
+        ppu.write_register(0x2104, 0x77);
+        assert_eq!(ppu.oam[0x205], 0x77);
+    }
+
+    /// A v4 payload is a v5 one without TS; it loads with TS = 0. Older
+    /// and cut-short payloads are refused, not misread.
+    #[test]
+    fn a_v4_ppu_payload_migrates_with_ts_zero_and_bad_ones_are_refused() {
+        let v5 = hex(V5_LOW);
+        let v4 = &v5[..v5.len() - 1];
+        let s = load_migrated(4, v4);
+        assert_eq!((s.bus.ppu.ts, s.bus.ppu.oam_addr), (0, 0x21));
+        assert!(crate::ppu::migrate_ppu_payload(3, v4)
+            .unwrap_err()
+            .contains("version 3"));
+        assert!(crate::ppu::migrate_ppu_payload(5, &v5[..40])
+            .unwrap_err()
+            .contains("too short"));
     }
 }

@@ -1897,3 +1897,39 @@ fn st010_cart_ram_and_command_protocol_is_visible_through_the_bus() {
     system.bus.write(0x60_0000, 0xFF);
     assert_eq!(system.bus.read(0x68_0000), 0x00);
 }
+
+/// fullsnes "2102h/2103h": the OAM address goes back to the value last
+/// written at the start of vblank, "but only if not in Forced Blank mode",
+/// and "when deactivating forced blank anytime during the first scanline
+/// of vblank".
+#[test]
+fn the_oam_address_reloads_at_vblank_unless_the_screen_is_off() {
+    let at_vblank = |blank: bool| {
+        let mut rom = lorom_image(0x20, 0x00);
+        rom[..2].copy_from_slice(&[0x80, 0xFE]); // BRA to itself
+        rom[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+        let mut s = SnesSystem::load(&rom).expect("loads");
+        s.bus.write(0x2100, if blank { 0x80 } else { 0x0F });
+        s.bus.write(0x2102, 0x10);
+        for v in 0..4 {
+            s.bus.write(0x2104, v);
+        }
+        assert_eq!(s.bus.ppu.oam_addr, 0x24);
+        s.bus.timing.line = s.bus.timing.vblank_start - 1;
+        s.bus.timing.line_cycles = crate::timing::MASTER_PER_LINE - 1;
+        s.step().expect("steps");
+        assert_eq!(s.bus.timing.line, s.bus.timing.vblank_start);
+        s
+    };
+    assert_eq!(at_vblank(false).bus.ppu.oam_addr, 0x20);
+
+    let mut off = at_vblank(true);
+    assert_eq!(off.bus.ppu.oam_addr, 0x24, "forced blank: no reload");
+    off.bus.write(0x2100, 0x0F);
+    assert_eq!(off.bus.ppu.oam_addr, 0x20, "screen on within the line");
+
+    let mut late = at_vblank(true);
+    late.bus.timing.line += 1;
+    late.bus.write(0x2100, 0x0F);
+    assert_eq!(late.bus.ppu.oam_addr, 0x24, "too late on the next line");
+}

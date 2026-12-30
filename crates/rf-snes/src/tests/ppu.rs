@@ -793,6 +793,65 @@ fn line_registers_report_the_per_line_scroll_and_colour_math() {
     assert_eq!(r0.brightness, 15);
 }
 
+/// A game that swaps the tile map, the characters or the tile size
+/// between two lines gets each line drawn from its own (W43-01).
+#[test]
+fn background_bases_are_latched_per_scanline() {
+    // Map 0 shows character 1 (colour 1); map $0400 shows character 2.
+    let mut p = ppu_full_line();
+    for i in 0..32 {
+        set_tilemap(&mut p, 0x0400, i, 2);
+    }
+    // Character 2 is colour 2 at base $1000 and colour 3 at base $2000.
+    for row in 0..8 {
+        p.vram[(0x1000 + 2 * 8 + row) * 2 + 1] = 0xFF;
+        p.vram[(0x2000 + 2 * 8 + row) * 2] = 0xFF;
+        p.vram[(0x2000 + 2 * 8 + row) * 2 + 1] = 0xFF;
+    }
+    p.latch_line(1);
+    p.write_register(0x2107, 0x04); // map $0400
+    p.latch_line(2);
+    p.write_register(0x210B, 0x02); // characters $2000
+    p.latch_line(3);
+    p.write_register(0x2107, 0x00); // back to the first map, live only
+    p.write_register(0x210B, 0x01);
+
+    let colours: Vec<u8> = (0..3)
+        .map(|y| p.render_scanline(y).pixels[100].palette_index)
+        .collect();
+    assert_eq!(colours, [1, 2, 3]);
+}
+
+/// `$2101` OBSEL changed between two lines selects each line's own sprite
+/// characters and sizes (W43-01).
+#[test]
+fn sprite_name_base_and_size_are_latched_per_scanline() {
+    let mut p = Ppu::new();
+    p.write_register(0x2100, 0x0F);
+    p.write_register(0x212C, 0x10); // OBJ on the main screen
+    p.oam.fill(0xE0); // every other sprite off screen
+    p.oam[..4].copy_from_slice(&[8, 0, 0, 0]); // x 8, y 0, character 0
+    p.oam[512..].fill(0);
+    // Characters 0 and 1 are colour 1 at name base 0; character 0 is
+    // colour 2 at name base 1.
+    for row in 0..8 {
+        p.vram[row * 2] = 0xFF;
+        p.vram[(16 + row) * 2] = 0xFF;
+        p.vram[(0x2000 + row) * 2 + 1] = 0xFF;
+    }
+    p.latch_line(1);
+    p.write_register(0x2101, 0x01); // name base 1 (word $2000)
+    p.latch_line(2);
+    p.write_register(0x2101, 0x60); // small sprites become 16x16
+    p.latch_line(3);
+    p.write_register(0x2101, 0x00);
+
+    let mut at = |y: u16, x: usize| p.render_scanline(y).pixels[x].palette_index;
+    assert_eq!([at(0, 8), at(0, 20)], [129, 0], "8 wide, name base 0");
+    assert_eq!(at(1, 8), 130, "name base 1");
+    assert_eq!([at(2, 8), at(2, 20)], [129, 129], "16 wide");
+}
+
 #[test]
 fn window_and_mosaic_registers_are_latched_per_scanline() {
     let mut ppu = Ppu::new();
@@ -2128,4 +2187,44 @@ fn line_facts_report_the_hazards_of_each_latched_line() {
     // Interlace is a property of the live SETINI.
     p.write_register(0x2133, 0x01);
     assert_eq!(p.line_facts(0).hazards & hz::INTERLACE, hz::INTERLACE);
+}
+
+/// fullsnes "2104h/2138h": below `$200` a word lands when its odd byte is
+/// written; from `$200` up every byte lands at once; `$220`-`$3FF` mirror
+/// the 32-byte high table.
+#[test]
+fn oam_writes_and_reads_step_one_byte_address_through_both_tables() {
+    let mut p = Ppu::new();
+    p.write_register(0x2102, 0xFE); // word $FE, byte $1FC
+    for v in 1..=8u8 {
+        p.write_register(0x2104, v);
+    }
+    assert_eq!(p.oam[0x1FC..0x204], [1, 2, 3, 4, 5, 6, 7, 8]);
+
+    p.write_register(0x2102, 0xFE);
+    let back: Vec<u8> = (0..8).map(|_| p.read_oam()).collect();
+    assert_eq!(back, [1, 2, 3, 4, 5, 6, 7, 8]);
+
+    // Word $104 is byte $208, not byte $204.
+    p.write_register(0x2102, 0x04);
+    p.write_register(0x2103, 0x01);
+    p.write_register(0x2104, 0x99);
+    assert_eq!((p.oam[0x204], p.oam[0x208]), (0, 0x99));
+
+    // Word $110 is byte $220, the first mirror.
+    p.write_register(0x2102, 0x10);
+    p.write_register(0x2104, 0x77);
+    assert_eq!(p.oam[0x200], 0x77);
+}
+
+/// Setting the address drops a half-written word: fullsnes, "so next
+/// access will be an even address".
+#[test]
+fn setting_the_oam_address_starts_a_new_word() {
+    let mut p = Ppu::new();
+    p.write_register(0x2104, 0xAA);
+    p.write_register(0x2102, 0x01);
+    p.write_register(0x2104, 0x11);
+    p.write_register(0x2104, 0x22);
+    assert_eq!(p.oam[..4], [0, 0, 0x11, 0x22]);
 }
