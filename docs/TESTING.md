@@ -11791,6 +11791,10 @@ Not modelled: what a read of VRAM returns while the picture is drawn
 another address. A change of mode (`$2105`) inside a line is right to within
 the few tiles that are fetched under both modes.
 
+The RF-Scroller-S fixture reads the pad too early itself and loses it in two
+frames of five, equally in the reference, so a script that plays it must hold
+a button longer than on the NES fixture.
+
 A DMA that reads where nothing answers gets the last byte once and then
 `$FF`, as fullsnes has it. The reference repeats the last byte for ever.
 
