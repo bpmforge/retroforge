@@ -216,7 +216,7 @@ fn extract_nes_rom(zip_bytes: &[u8]) -> Result<Vec<u8>, String> {
         if !entry.is_file() {
             continue;
         }
-        let name = entry.name().to_string();
+        let name = String::from_utf8_lossy(entry.name_raw()).into_owned();
         let mut buf = Vec::new();
         entry
             .read_to_end(&mut buf)

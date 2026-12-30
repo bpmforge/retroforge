@@ -1046,7 +1046,7 @@ fn rom_bytes(path: &Path) -> Option<Vec<u8>> {
         let Ok(mut file) = archive.by_index(index) else {
             break;
         };
-        if !file.is_file() || file.name().to_ascii_lowercase().ends_with(".zip") {
+        if !file.is_file() || file.name_raw().to_ascii_lowercase().ends_with(b".zip") {
             continue;
         }
         let mut buf = Vec::new();

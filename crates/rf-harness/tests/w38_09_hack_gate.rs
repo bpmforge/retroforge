@@ -71,7 +71,7 @@ fn read_zip_entries(bytes: Vec<u8>) -> Vec<(String, Vec<u8>)> {
         if !entry.is_file() {
             continue;
         }
-        let name = entry.name().to_string();
+        let name = String::from_utf8_lossy(entry.name_raw()).into_owned();
         let mut buf = Vec::new();
         if entry.read_to_end(&mut buf).is_ok() {
             out.push((name, buf));
