@@ -11811,7 +11811,7 @@ are right; which scale the console has was not measured.
 | An HDMA channel switched on mid-frame goes on from `$43x8`-`$43xA`; it moves a unit on its first line only if a channel was on at the start of the frame; one that has ended waits for the next frame | fullsnes "Starting HDMA midframe"; ten cases on a test cartridge, all bytes equal | `hdma` (mid-frame tests) |
 | The S-DD1's banks start at 0, 1, 2, 3 | measured | `sdd1::tests::after_reset_nothing_decompresses_and_the_rom_lies_in_order` |
 | The S-DD1's stream goes on in the byte after the header (fullsnes' `[src+1]` is a slip) | the shifts in the same formula, and Street Fighter Alpha 2's pictures | `sdd1::tests::the_stream_goes_on_in_the_byte_after_the_header` |
-| ENDX is set once, when a block with the end flag begins, with or without a loop | fullsnes "7Ch - ENDX" | `dsp::the_end_flag_comes_once_for_every_loop`, `dsp::a_sample_without_a_loop_sets_the_end_flag_too` |
+| ENDX is set once for every loop, and also at an end without one. When in the block: W43-11 below | fullsnes "7Ch - ENDX" | `dsp::the_end_flag_comes_twelve_samples_before_the_end`, `dsp::a_sample_without_a_loop_sets_the_end_flag_too` |
 | A new `SRCN` counts from the end of the block that is playing | fullsnes "BRR Samples" | `dsp::a_new_sample_number_counts_from_the_next_loop` |
 | Noise has no pitch, and ends with the sample beneath it | fullsnes "3Dh - NON" | `dsp::noise_ignores_the_pitch_and_ends_with_the_sample` |
 | Save RAM nobody has written holds `$FF`, not zeros, whose checksum is right | Big Sky Trooper | `mapping::new_save_ram_does_not_pass_for_a_save` |
@@ -11879,7 +11879,7 @@ Four rules came out of it:
 | HD Mode 7 rounds its products as the console does only at the console's own density. Finer rows all follow the exact transform: rounding only the ones that are console lines gave the track in F-Zero a fringe | `finer_rows_follow_one_exact_slope` |
 | A frame step sends the rows of its own picture and no others. A DMA can run from vblank into the next picture (43% of Star Fox's frames); the rows it passes there wait for the next step. Sent early they replaced the top of the picture, and the app, which takes the last row sent as the height, cut it to those few | `hdma::a_frame_step_sends_its_own_rows_only` |
 
-### Sound against the reference (W43-09, W43-10)
+### Sound against the reference (W43-09 to W43-11)
 
 846 retail SNES files ran for 40 seconds in both, Start pressed every five
 seconds. A second counts as sounding here when the mixed output swings, and
@@ -11893,6 +11893,27 @@ with Start a few frames earlier or later:
 | A new note has its first samples in the filter's window before the pitch counter runs, so with pitch 0 it holds them. Williams Arcade's Greatest Hits plays its effects through GAIN on such a note and was silent | measured | `dsp::a_note_with_pitch_zero_holds_its_first_sample` |
 | OUTX is bits 7-14 of the sample; it was half that | fullsnes "x9h - VxOUTX"; all 54 GAIN steps of the same game give the reference's value | `dsp::outx_has_the_upper_eight_of_fifteen_bits` |
 | Below 2 MiB of ROM, LoROM save RAM fills the banks `$70-$7D` and `$F0-$FF`, 64 KiB to the bank; from 2 MiB on, their upper half is ROM. PGA Tour Golf keeps its music switch at `$70:9CFA`, read ROM there, and its title music stopped. A beta of Equinox ignored Start for the same reason | measured with test cartridges of seven ROM and five RAM sizes; the boards are named on a forum (SHVC-1A3B-11 to -13) | `mapping::a_small_lorom_cartridge_has_save_ram_in_both_halves_of_the_bank` |
+| A new note cuts the old one at once and is silent for 5 samples. Its first sample comes before the pitch counter has moved | measured | `dsp::a_note_starts_after_five_samples_with_its_first` |
+| The DSP decodes 12 samples ahead and sets ENDX when it leaves the block with the end flag. fullsnes has it at the start of that block | measured | `dsp::the_end_flag_comes_twelve_samples_before_the_end` |
+| By then it has read the loop address: a new SRCN is heard one loop later | measured | `dsp::a_new_sample_number_counts_from_the_next_loop` |
+| A last block without the loop flag is never heard: the note stops when its header is read, 12 samples ahead | measured | `dsp::a_note_without_a_loop_stops_at_the_header_of_its_last_block` |
+| The filter rounds each of its four products, wraps the sum of the first three and limits only the last addition: four samples of -$4000 give +$3FF8 | fullsnes "4-Point Gaussian Interpolation", measured | `dsp::the_loudest_negative_samples_overflow_in_the_filter` |
+| Of an envelope only the level waits for the counter. The change from Decay to Sustain looks at the value of the next move in every sample, so a note with the highest sustain level never decays | measured | `dsp::a_note_goes_to_sustain_without_waiting_for_the_counter` |
+
+The last six rows (W43-11) come from a cartridge made for it. It starts notes
+of one to three blocks at four pitches and records OUTX, ENVX and ENDX sample
+by sample. The reference is a sound witness here: it passes every check of
+blargg's `spc_dsp6`, note timing included. OUTX equals it in all 5,200 values
+compared at a fixed volume, extreme samples and all four BRR filters included,
+and OUTX and ENVX equal it for 21 ADSR and GAIN settings. The DSP's counter
+runs on at power-on, so there a trace counts as equal when starting the note a
+few samples later gives it. Before, a note began 2 to 5 samples early and ENDX
+came 7 to 12 samples early. In the 846 files this changes little that a
+listener would notice: 837 sound in the same seconds as before, six come
+closer to the reference, and in Final Fantasy II (three files) the first note
+falls just before a full second instead of just after it. What it does change
+is when a sound program sees a note end. Save states of the older version load:
+120 of them, from ten games, play on at the same level.
 
 Not faults of ours: the reference has no DSP-1 or ST010 program here, so
 Super Mario Kart, PowerFest 94, Suzuka 8 Hours, Michael Andretti's Indy Car
