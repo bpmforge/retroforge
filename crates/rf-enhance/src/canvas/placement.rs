@@ -35,6 +35,9 @@ pub struct LayerScroll {
     pub vofs: u16,
     pub tilemap_width: u16,
     pub tilemap_height: u16,
+    /// The layer is drawn in mosaic blocks: it has a position, but its
+    /// pixels are not its own dots and are never remembered (W43-05).
+    pub mosaic: bool,
 }
 
 /// What the scroll registers said at one read.

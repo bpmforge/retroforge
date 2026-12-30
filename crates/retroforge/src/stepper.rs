@@ -1809,6 +1809,16 @@ impl EmuStepper {
         Some(core.system().bus.ppu.ts & 0x0F)
     }
 
+    /// The SNES backgrounds drawn in mosaic blocks larger than one dot
+    /// (`$2106`, BG1 = bit 0). `None` on NES. Read-only.
+    #[must_use]
+    pub fn mosaic_bg_mask(&self) -> Option<u8> {
+        let Machine::Snes(core) = &self.machine else {
+            return None;
+        };
+        Some(core.system().bus.ppu.mosaic.coarse_mask())
+    }
+
     /// Opt into (or out of) showing the sprites the per-line limits drop
     /// (ticket W3-05a), on either console.
     pub fn set_sprite_overlay_enabled(&mut self, enabled: bool) {

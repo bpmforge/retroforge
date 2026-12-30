@@ -367,6 +367,16 @@ impl Mosaic {
         }
     }
 
+    /// The backgrounds drawn in blocks larger than one dot (BG1 = bit 0).
+    #[must_use]
+    pub fn coarse_mask(&self) -> u8 {
+        if self.size > 1 {
+            self.enable
+        } else {
+            0
+        }
+    }
+
     /// Whether mosaic is on for `bg`, whatever the size.
     #[must_use]
     pub fn covers(&self, bg: usize) -> bool {

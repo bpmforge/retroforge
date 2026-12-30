@@ -1102,8 +1102,11 @@ fn line_registers_report_the_per_line_scroll_and_colour_math() {
     // BG1HOFS = 0x0123 (low byte then high byte), latched as line 1.
     ppu.write_register(0x210D, 0x23);
     ppu.write_register(0x210D, 0x01);
+    ppu.write_register(0x2106, 0x0F); // blocks of one dot are no mosaic
     ppu.latch_line(1);
-    // An HDMA write moves it to 0x0040 before line 2.
+    // An HDMA write moves it to 0x0040 before line 2, and turns mosaic on
+    // for BG1 and BG4.
+    ppu.write_register(0x2106, 0x39);
     ppu.write_register(0x210D, 0x40);
     ppu.write_register(0x210D, 0x00);
     ppu.latch_line(2);
@@ -1112,6 +1115,7 @@ fn line_registers_report_the_per_line_scroll_and_colour_math() {
     // The live register moving on afterwards rewrites nothing.
     ppu.write_register(0x210D, 0xFF);
     assert_eq!(ppu.line_registers(0).hofs[0], 0x0123);
+    assert_eq!((r0.mosaic, r1.mosaic), (0, 0x09));
     assert_eq!((r0.tm, r0.ts), (0x11, 0x02));
     assert!(r0.use_subscreen && r0.half && !r0.subtract);
     assert_eq!(r0.math_enable, 0x20, "backdrop bit only");

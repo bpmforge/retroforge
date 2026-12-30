@@ -1009,10 +1009,16 @@ impl Ppu {
         let idx = usize::from(y + 1);
         let state = self.drawn_state(idx);
         let (palette, brightness) = self.line_palette(y);
-        let (bgs, tm, ts, math) = state
-            .map_or((self.bgs, self.tm_bits(), self.ts, self.color_math), |s| {
-                (s.bgs, s.tm, s.ts, s.color_math)
-            });
+        let (bgs, tm, ts, math, mosaic) = state.map_or(
+            (
+                self.bgs,
+                self.tm_bits(),
+                self.ts,
+                self.color_math,
+                self.mosaic,
+            ),
+            |s| (s.bgs, s.tm, s.ts, s.color_math, s.mosaic),
+        );
         rf_core_api::LineRegisters {
             hofs: bgs.map(|bg| bg.hofs),
             vofs: bgs.map(|bg| bg.vofs),
@@ -1024,6 +1030,7 @@ impl Ppu {
             use_subscreen: math.use_subscreen,
             prevent_mode: math.prevent_mode,
             clip_mode: math.clip_mode,
+            mosaic: mosaic.coarse_mask(),
             fixed_color: math.fixed_bgr555(),
             backdrop_color: palette[0],
             brightness,
@@ -2324,7 +2331,7 @@ impl Ppu {
         if self.setini.hires_requested(bg_mode) || matches!(bg_mode, 5 | 6) {
             h |= hz::HIRES;
         }
-        if mosaic.enable != 0 && mosaic.size > 1 {
+        if mosaic.coarse_mask() != 0 {
             h |= hz::MOSAIC;
         }
         // A window matters only where it hides something: a layer masked on the main screen whose

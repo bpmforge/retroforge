@@ -193,6 +193,10 @@ pub struct LineRegisters {
     /// `$2130` bits 6-7 (0 never, 1 outside, 2 inside, 3 always): when the
     /// main screen is forced to black before math.
     pub clip_mode: u8,
+    /// `$2106`: the backgrounds the line drew in blocks larger than one dot
+    /// (BG1 = bit 0). Their pixels are not the layer's own dots, so nothing
+    /// may remember them as such (W43-05).
+    pub mosaic: u8,
     /// `$2132` fixed colour, BGR555.
     pub fixed_color: u16,
     /// CGRAM entry 0 (the backdrop colour) as the line was drawn, BGR555.

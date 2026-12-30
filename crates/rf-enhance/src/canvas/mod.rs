@@ -1100,10 +1100,8 @@ fn stitch_registers(
         // advances every frame, drawn or not, so its deltas stay one frame
         // apart.
         for sy in 0..height {
-            let wx = match (
-                bundle.lines.get(sy).copied().flatten(),
-                axes.rows.get_mut(sy),
-            ) {
+            let line = bundle.lines.get(sy).copied().flatten();
+            let wx = match (line, axes.rows.get_mut(sy)) {
                 (Some(l), Some(axis)) => axis.advance(l.hofs[n] % tw, i64::from(tw)),
                 _ => wx_frame,
             };
@@ -1113,7 +1111,11 @@ fn stitch_registers(
             if let Some(dx) = row_dx.get_mut(sy) {
                 dx[n] = i32::try_from(wx - base_x).unwrap_or(0);
             }
-            rows.push(Some(RowPos {
+            // A mosaic row repeats one dot over a whole block. The guard
+            // samples every fourth dot and row, so blocks of 2 and 4 pass
+            // it: such a row must be left out here.
+            let mosaic = line.map_or(scroll.mosaic, |l| l.mosaic & (1 << n) != 0);
+            rows.push((!mosaic).then_some(RowPos {
                 x: wx,
                 y: wy + sy as i64,
             }));

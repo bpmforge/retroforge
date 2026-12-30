@@ -546,6 +546,7 @@ pub fn snes_layer_scrolls(
     // W33-01: a layer on the SUB screen is stitched too (Super Mario World's
     // far hills are BG2 on the sub screen and never on the main one).
     let sub = stepper.sub_screen_bg_mask().unwrap_or(0);
+    let mosaic = stepper.mosaic_bg_mask().unwrap_or(0);
     Some(std::array::from_fn(|i| {
         let v = views[i];
         (v.enabled || sub & (1 << i) != 0).then(|| rf_enhance::canvas::LayerScroll {
@@ -553,6 +554,7 @@ pub fn snes_layer_scrolls(
             vofs: v.vofs % v.tilemap_height.max(1),
             tilemap_width: v.tilemap_width,
             tilemap_height: v.tilemap_height,
+            mosaic: mosaic & (1 << i) != 0,
         })
     }))
 }
