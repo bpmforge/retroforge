@@ -1248,7 +1248,7 @@ impl SnesBus {
                 let bits = 7 + usize::from(n);
                 let mask = (1 << bits) - 1;
                 let low = address & mask;
-                (address & !mask) | ((low << 3 | low >> (bits - 3)) & mask)
+                (address & !mask) | (((low << 3) | (low >> (bits - 3))) & mask)
             }
         };
         word * 2 % self.ppu.vram.len()

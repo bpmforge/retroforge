@@ -804,13 +804,13 @@ impl Ppu {
     /// `$213B` RDCGRAM: low byte, then the high seven bits. The top bit
     /// of the second read is open bus.
     ///
-    /// It shares its first/second flip-flop with `$2122` (fullsnes "2121h
-    /// - CGADD": a write there "resets the 1st/2nd access flipflop (for
-    /// 2122h/213Bh)").
+    /// It shares its first/second flip-flop with `$2122`: fullsnes says a
+    /// `$2121` write "resets the 1st/2nd access flipflop (for
+    /// 2122h/213Bh)".
     pub(crate) fn read_cgram(&mut self, open_bus: u8) -> u8 {
         let word = self.cgram[usize::from(self.cgram_addr)];
         let value = if self.cgram_second {
-            (word >> 8) as u8 & 0x7F | open_bus & 0x80
+            ((word >> 8) as u8 & 0x7F) | (open_bus & 0x80)
         } else {
             word as u8
         };
@@ -842,7 +842,7 @@ impl Ppu {
     fn oam_index(&self) -> usize {
         match usize::from(self.oam_addr) {
             at @ 0..=0x1FF => at,
-            at => 0x200 | at & 0x1F,
+            at => 0x200 | (at & 0x1F),
         }
     }
 
@@ -2253,7 +2253,7 @@ pub fn migrate_ppu_payload(found_version: u16, payload: &[u8]) -> Result<Vec<u8>
     let byte = if word >= 0x100 {
         0x200 | (word & 0x1F)
     } else {
-        word << 1 | u16::from(out[pending] != 0)
+        (word << 1) | u16::from(out[pending] != 0)
     };
     out[OAM_ADDR..OAM_ADDR + 2].copy_from_slice(&byte.to_le_bytes());
     out.remove(pending);
