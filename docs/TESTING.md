@@ -11869,13 +11869,15 @@ costs it at most a dozen cycles once.
 ### What the enhancements saw of it (W43-04, W43-05)
 
 The `#[ignore]`d tests that play real games with an enhancement on were run
-on this branch and on 0.10.0. Three rules came out of it:
+on this branch and on 0.10.0, and the pictures they save were compared.
+Four rules came out of it:
 
 | Rule | Tests |
 |---|---|
 | A background line drawn in mosaic blocks (`$2106`) keeps its place on the level map and is never written into it. The map's own check looks at every fourth dot and row, which blocks of 2 and 4 pass | `rf_enhance::canvas::tests::a_mosaic_row_is_placed_but_never_remembered`, `w33_09_scenes_smw` |
 | A machine that has only been reset has run nothing, though its clock already stands at 186: the coverage recorder notes the reset entry | `coverage::arming_the_recorder_after_a_reset_notes_the_reset_entry`, `w36_09_naming_smw` |
 | HD Mode 7 rounds its products as the console does only at the console's own density. Finer rows all follow the exact transform: rounding only the ones that are console lines gave the track in F-Zero a fringe | `finer_rows_follow_one_exact_slope` |
+| A frame step sends the rows of its own picture and no others. A DMA can run from vblank into the next picture (43% of Star Fox's frames); the rows it passes there wait for the next step. Sent early they replaced the top of the picture, and the app, which takes the last row sent as the height, cut it to those few | `hdma::a_frame_step_sends_its_own_rows_only` |
 
 ### What is still open (W43-03, W43-04)
 
@@ -11902,7 +11904,10 @@ too small for its limit would not be listed.
 - `w38_06_sm_lockstep` finds its recipe out of date: 62 rows without a match,
   55 on 0.10.0. On the new timing the same pad script reaches 1,365 functions
   instead of 1,400. The plain image runs its 27,182 frames without a
-  divergence on both.
+  divergence on both. `w38_06_recipe` passes, but finds 13 data regions
+  instead of 374: it takes the word with the most different values for the
+  room number, and that is now an animation's counter (`$1A84`) and not
+  `$07BB`.
 
 Not faults, though the check may list them: Super Mario Kart and Michael
 Andretti's Indy Car Challenge stand still in the reference (it has no DSP-1

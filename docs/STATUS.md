@@ -5407,10 +5407,12 @@ stories, 10 decisions).
   the memory as the beam finds it, offset-per-tile, sprite limits, HDMA
   switched on mid-frame, the S-DD1, sample ends and noise. Mosaic lines stay
   out of the level map, and the coverage recorder sees the reset entry again.
+  A frame step sends its own rows only: a DMA into the next picture had cut
+  43% of Star Fox's frames in the app.
 - **W43-05** (2026-12-30): `snes_library_check` plays a folder of games here
   and in a reference emulator and lists what differs. 804 US releases were
   compared; the 123 over the limit were looked at one by one and none is
   garbled or stands still. What is not covered is listed in docs/TESTING.md.
 - **W43-06** (2026-12-30): outdated dependencies updated. wasmtime goes from
   47 to 36, the long-term line that still gets fixes and builds with Rust
-  1.94. Workspace after all of W43: **4178 passing**, gate green.
+  1.94. Workspace after all of W43: **4180 passing**, gate green.
