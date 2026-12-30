@@ -662,6 +662,9 @@ fn looks_like_reset_prologue(bytes: &[u8]) -> bool {
     bytes.windows(2).any(|w| w == [0x18, 0xFB])
 }
 
+/// The 65816's "set interrupt disable" opcode.
+const SEI: u8 = 0x78;
+
 /// When neither header location scores as plausible, guess the mapping
 /// from the one thing every cartridge that boots actually has: a RESET
 /// vector that points at real code (ticket W14-52). Real hardware never
@@ -819,6 +822,13 @@ fn fallback_mapping_guess(data: &[u8]) -> Option<(SnesMapMode, usize, HeaderFall
             score += 1;
         }
         if mode_byte & 0xE0 == 0x20 {
+            score += 1;
+        }
+        // Two mappings can both reach real code: a dump whose LoROM vector
+        // lands on a secondary entry point that expects direct-page RAM
+        // to be filled in already. A cold start cannot, and masks
+        // interrupts before anything else.
+        if data[file_offset] == SEI {
             score += 1;
         }
         // Order acts as the final tie-break (LoROM, then HiROM, then
@@ -2655,6 +2665,29 @@ mod tests {
             "the LoROM candidate's vector resolves into its own header block and must be rejected"
         );
         assert_eq!(header.map_mode, SnesMapMode::HiRom);
+    }
+
+    /// Ticket W43-04: a prototype with no header at all. Its RESET vector
+    /// reaches a working prologue under either mapping, but the LoROM one
+    /// first takes the direct page from RAM, which holds nothing yet.
+    #[test]
+    fn fallback_prefers_the_vector_a_cold_start_can_run_from() {
+        const JML: u8 = 0x5C;
+        let mut data = vec![0u8; 0x10000];
+        // REP #$20, LDA $00, TCD, CLC, XCE, JML
+        data[0x0001..0x0009].copy_from_slice(&[0xC2, 0x20, 0xA5, 0x00, 0x5B, 0x18, 0xFB, JML]);
+        // SEI, CLC, XCE, JML
+        data[0x8001..0x8005].copy_from_slice(&[SEI, 0x18, 0xFB, JML]);
+        for base in [LOROM_HEADER_OFFSET, HIROM_HEADER_OFFSET] {
+            data[base + 0x15] = 0x06; // no map mode
+            set_reset_vector(&mut data, base, 0x8001);
+        }
+
+        let header = parse_snes_header(&data).expect("RESET-vector fallback must accept this");
+        assert_eq!(
+            header.header_fallback,
+            Some(HeaderFallback::HiRomResetVector)
+        );
     }
 
     /// Ticket W14-56 — the Operation Thunderbolt (USA) (Beta) shape: a HiROM
