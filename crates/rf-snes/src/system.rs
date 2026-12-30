@@ -548,76 +548,27 @@ impl SnesSystem {
             let overscan = self.bus.ppu.setini.overscan;
             self.bus.timing.set_overscan(overscan);
         }
-        let events =
-            self.bus
+        let mut left = scaled + dma_cycles + refresh;
+        let mut vblank_started = false;
+        // Law 8: every pass takes at least one cycle off `left`, and HDMA
+        // adds back at most 466 cycles per line and 210 per frame, less
+        // than the 1364 a line takes off.
+        while left > 0 {
+            let events = self
+                .bus
                 .timing
-                .advance(scaled + dma_cycles + refresh, auto_joypad, |dot, line| {
+                .advance(&mut left, auto_joypad, |dot, line| {
                     timer.matches(irq_mode, dot, line)
                 });
-
-        if events.irq {
-            self.bus.irq.fired = true;
-        }
-        // HDMA: re-initialise at the top of each frame, then run one unit
-        // per visible scanline. Its cost is charged like MDMA's, because
-        // it steals the same bus.
-        if events.frame_started {
-            // Ticket W13-02c: the lane view shows THIS frame, so the
-            // record resets where HDMA itself re-initialises.
-            self.bus.clear_hdma_lanes();
-            self.idle.frame_boundary();
-            if let Some(sa1) = self.bus.sa1.as_mut() {
-                sa1.idle.frame_boundary();
-            }
-            self.bus.hdma_init();
-            // Ticket W14-31: swap the just-elapsed frame's per-line
-            // records into `completed_*` rather than wiping them — a
-            // `Step::Frame`/`render_frame` composer only regains control
-            // AFTER this instruction, so a plain clear here destroyed
-            // every mid-frame register write's attribution before
-            // anything could read it. See `Ppu::advance_line_state`.
-            self.bus.ppu.advance_line_state();
-            // Ticket W13-02h: the frame boundary, in the order
-            // `CoreEvent::FrameEnd`/`FrameStart` document — "after the
-            // last scanline" then "before the first" — both landing at
-            // this one instant, exactly as rf-nes emits them.
-            if self.bus.wants(rf_core_api::EventMask::FRAME_END) {
-                self.bus.queue_event(rf_core_api::CoreEvent::FrameEnd);
-            }
-            if self.bus.wants(rf_core_api::EventMask::FRAME_START) {
-                self.bus.queue_event(rf_core_api::CoreEvent::FrameStart);
-            }
-        }
-        for _ in 0..events.visible_lines_crossed {
-            // Ticket W13-02h: one `Scanline` per visible line crossed,
-            // carrying the line it is about — the same payload contract
-            // rf-nes's own `CoreEvent::Scanline` has. Queued before the
-            // line's HDMA so the event marks the line's start.
-            if self.bus.wants(rf_core_api::EventMask::SCANLINE) {
-                let line = self.bus.timing.line;
-                self.bus.queue_event(rf_core_api::CoreEvent::Scanline(line));
-            }
-            self.master_cycles += self.bus.hdma_run_line();
-            // Latch AFTER this line's HDMA: the transfer that happens in
-            // the preceding hblank is what this line is drawn with.
-            let line = self.bus.timing.line;
-            self.bus.ppu.latch_line(line);
-        }
-        if events.vblank_started && !self.bus.ppu.forced_blank {
-            self.bus.ppu.reload_oam_address();
-        }
-        if events.auto_joypad_done {
-            self.bus.auto_joypad_read();
+            vblank_started |= events.vblank_started;
+            let stall = self.line_events(events);
+            self.master_cycles += stall;
+            self.bus.apu_debt += stall;
+            left += stall;
         }
 
         // Delivery. NMI is edge-triggered on the vblank transition and
         // ignores the I flag; IRQ is level-ish and masked by it.
-        // Ticket W13-02h: the vblank edge is reported whether or not the
-        // ROM enabled NMI — a subscriber is watching the machine, not the
-        // program's interrupt configuration.
-        if events.vblank_started && self.bus.wants(rf_core_api::EventMask::VBLANK_START) {
-            self.bus.queue_event(rf_core_api::CoreEvent::VblankStart);
-        }
         // W14-47 follow-up (2026-09-20): NMI dispatches ONLY on the
         // `$4210` vblank flag's own 0-to-1 edge while NMI is already
         // enabled — the pre-W14-47 rule, reinstated after W14-47's
@@ -692,7 +643,7 @@ impl SnesSystem {
                 self.pending_nmi = true;
             }
         }
-        if events.vblank_started && self.bus.nmitimen.nmi_enabled() {
+        if vblank_started && self.bus.nmitimen.nmi_enabled() {
             self.nmi_hold = true;
         }
         // Ticket W17-02 acceptance #3: "the SNES CPU's IRQ line ORed with
@@ -851,6 +802,73 @@ impl SnesSystem {
         }
 
         result
+    }
+
+    /// What happens at one stop of the beam: a line starting, HDMA at the
+    /// end of it, vblank, the auto-joypad window closing. Returns the
+    /// master cycles HDMA stole from the CPU.
+    fn line_events(&mut self, events: crate::timing::Events) -> u64 {
+        let mut stall = 0;
+        if events.irq {
+            self.bus.irq.fired = true;
+        }
+        if events.frame_started {
+            // Ticket W13-02c: the lane view shows THIS frame, so the
+            // record resets where HDMA itself re-initialises.
+            self.bus.clear_hdma_lanes();
+            self.idle.frame_boundary();
+            if let Some(sa1) = self.bus.sa1.as_mut() {
+                sa1.idle.frame_boundary();
+            }
+            stall += self.bus.hdma_init();
+            // Ticket W14-31: swap the just-elapsed frame's per-line
+            // records into `completed_*` rather than wiping them — a
+            // `Step::Frame`/`render_frame` composer only regains control
+            // AFTER this instruction, so a plain clear here destroyed
+            // every mid-frame register write's attribution before
+            // anything could read it. See `Ppu::advance_line_state`.
+            self.bus.ppu.advance_line_state();
+            // Ticket W13-02h: the frame boundary, in the order
+            // `CoreEvent::FrameEnd`/`FrameStart` document — "after the
+            // last scanline" then "before the first" — both landing at
+            // this one instant, exactly as rf-nes emits them.
+            if self.bus.wants(rf_core_api::EventMask::FRAME_END) {
+                self.bus.queue_event(rf_core_api::CoreEvent::FrameEnd);
+            }
+            if self.bus.wants(rf_core_api::EventMask::FRAME_START) {
+                self.bus.queue_event(rf_core_api::CoreEvent::FrameStart);
+            }
+        }
+        if events.visible_line_started {
+            let line = self.bus.timing.line;
+            // Ticket W13-02h: one `Scanline` per visible line, carrying the
+            // line it is about — the same payload contract rf-nes's own
+            // `CoreEvent::Scanline` has.
+            if self.bus.wants(rf_core_api::EventMask::SCANLINE) {
+                self.bus.queue_event(rf_core_api::CoreEvent::Scanline(line));
+            }
+            // The HDMA of the previous line's hblank has already run: that
+            // transfer is what this line is drawn with.
+            self.bus.ppu.latch_line(line);
+        }
+        if events.hdma {
+            stall += self.bus.hdma_run_line();
+        }
+        if events.vblank_started {
+            if !self.bus.ppu.forced_blank {
+                self.bus.ppu.reload_oam_address();
+            }
+            // Ticket W13-02h: the vblank edge is reported whether or not
+            // the ROM enabled NMI — a subscriber is watching the machine,
+            // not the program's interrupt configuration.
+            if self.bus.wants(rf_core_api::EventMask::VBLANK_START) {
+                self.bus.queue_event(rf_core_api::CoreEvent::VblankStart);
+            }
+        }
+        if events.auto_joypad_done {
+            self.bus.auto_joypad_read();
+        }
+        stall
     }
 
     /// Run up to `max_instructions`, stopping early if the CPU halts

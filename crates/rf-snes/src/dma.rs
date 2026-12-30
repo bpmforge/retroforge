@@ -100,6 +100,13 @@ pub struct Dma {
 pub const CYCLES_PER_BYTE: u64 = 8;
 /// Master cycles charged once per active channel.
 pub const CYCLES_PER_CHANNEL: u64 = 8;
+/// Master cycles HDMA costs on top, once per line on which any channel is
+/// still running and once at the frame's initialisation (superfamicom.org
+/// wiki, "DMA and HDMA": "there are ~18 master cycles overhead").
+pub const HDMA_OVERHEAD: u64 = 18;
+/// Master cycles to load an indirect address (same page: "16 master cycles
+/// are taken to load it").
+pub const HDMA_INDIRECT_LOAD: u64 = 16;
 
 impl Channel {
     /// Serialise one channel (ticket W7-09).

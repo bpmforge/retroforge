@@ -20,7 +20,7 @@ use rf_cart::SnesMapMode;
 use crate::apu::spc700::{timing, ApuBus};
 use crate::apu::Apu;
 use crate::cpu::CpuBus;
-use crate::dma::{Dma, CYCLES_PER_BYTE, CYCLES_PER_CHANNEL};
+use crate::dma::{Dma, CYCLES_PER_BYTE, CYCLES_PER_CHANNEL, HDMA_INDIRECT_LOAD, HDMA_OVERHEAD};
 use crate::mapping::{map, Target, WRAM_LEN};
 use crate::ppu::Ppu;
 use crate::regs::{IrqTimer, MathUnit, NmiTimen, WramPort};
@@ -1298,7 +1298,13 @@ impl SnesBus {
     /// once per enable — a game that sets `$420C` mid-frame does not get
     /// a transfer until the next frame's init, which is what
     /// `hdmaen_latch_test` checks.
-    pub fn hdma_init(&mut self) {
+    ///
+    /// Returns the master cycles the CPU is paused for: "~18 master cycles,
+    /// plus 8 master cycles for each channel set for direct HDMA and 24
+    /// master cycles for each channel set for indirect HDMA"
+    /// (superfamicom.org wiki, "DMA and HDMA").
+    pub fn hdma_init(&mut self) -> u64 {
+        let mut cycles = if self.hdmaen == 0 { 0 } else { HDMA_OVERHEAD };
         for ch in 0..8 {
             let enabled = self.hdmaen & (1 << ch) != 0;
             let c = &mut self.dma.channels[ch];
@@ -1308,8 +1314,13 @@ impl SnesBus {
                 continue;
             }
             c.table_addr = c.a_address as u16;
+            cycles += CYCLES_PER_CHANNEL;
+            if c.indirect() {
+                cycles += HDMA_INDIRECT_LOAD;
+            }
             self.hdma_reload(ch);
         }
+        cycles
     }
 
     /// Read the next line counter (and, in indirect mode, the next
@@ -1364,6 +1375,13 @@ impl SnesBus {
             if self.hdmaen & (1 << ch) == 0 || self.dma.channels[ch].hdma_done {
                 continue;
             }
+            // "Each active channel incurs another 8 master cycles overhead
+            // [...] whether or not a transfer actually occurs"
+            // (superfamicom.org wiki, "DMA and HDMA").
+            if cycles == 0 {
+                cycles = HDMA_OVERHEAD;
+            }
+            cycles += CYCLES_PER_CHANNEL;
             if self.dma.channels[ch].do_transfer {
                 // Ticket W13-02c: this is the moment a channel actually
                 // moves bytes on this line, which is what the lane view
@@ -1372,7 +1390,7 @@ impl SnesBus {
                 if let Some(slot) = self.hdma_lanes.get_mut(line) {
                     *slot |= 1 << ch;
                 }
-                cycles += CYCLES_PER_CHANNEL + self.hdma_transfer_unit(ch);
+                cycles += self.hdma_transfer_unit(ch);
             }
 
             // The counter is one 8-bit value with the repeat flag in bit
@@ -1382,6 +1400,9 @@ impl SnesBus {
             let c = &mut self.dma.channels[ch];
             c.line_counter = c.line_counter.wrapping_sub(1);
             if c.line_counter & 0x7F == 0 {
+                if c.indirect() {
+                    cycles += HDMA_INDIRECT_LOAD;
+                }
                 self.hdma_reload(ch);
             } else {
                 // With the repeat flag set the unit transfers on EVERY

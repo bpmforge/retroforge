@@ -11,8 +11,22 @@ fn bus() -> SnesBus {
     SnesBus::new(vec![0; 32 * 1024], 0, SnesMapMode::LoRom)
 }
 
+/// Advance through every stop, and count the closing edges of the
+/// auto-joypad window on the way.
+fn advance_with(t: &mut Timing, cycles: u64, auto_joypad: bool) -> u32 {
+    let mut left = cycles;
+    let mut closes = 0;
+    while left > 0 {
+        closes += u32::from(
+            t.advance(&mut left, auto_joypad, |_, _| false)
+                .auto_joypad_done,
+        );
+    }
+    closes
+}
+
 fn advance(t: &mut Timing, cycles: u64) {
-    t.advance(cycles, false, |_, _| false);
+    advance_with(t, cycles, false);
 }
 
 #[test]
@@ -120,25 +134,21 @@ fn hvbjoy_reports_vblank_hblank_and_auto_joypad_busy() {
 fn auto_joypad_runs_only_when_enabled_and_reports_busy() {
     // Disabled: no window at all.
     let mut off = Timing::new();
-    off.advance(
-        MASTER_PER_LINE * u64::from(VBLANK_START_LINE) + 1,
-        false,
-        |_, _| false,
-    );
+    advance(&mut off, MASTER_PER_LINE * u64::from(VBLANK_START_LINE) + 1);
     assert!(!off.auto_joypad_busy());
     assert_eq!(off.read_hvbjoy() & 0x01, 0);
 
     // Enabled: busy from the start of vblank for roughly three lines.
     let mut on = Timing::new();
-    on.advance(
+    advance_with(
+        &mut on,
         MASTER_PER_LINE * u64::from(VBLANK_START_LINE) + 1,
         true,
-        |_, _| false,
     );
     assert!(on.auto_joypad_busy(), "the window opens with vblank");
     assert_eq!(on.read_hvbjoy() & 0x01, 0x01, "$4212 bit 0 reports busy");
 
-    on.advance(MASTER_PER_LINE * 4, true, |_, _| false);
+    advance_with(&mut on, MASTER_PER_LINE * 4, true);
     assert!(!on.auto_joypad_busy(), "and closes within four scanlines");
 }
 
@@ -154,10 +164,7 @@ fn the_joypad_latches_on_the_closing_edge_of_the_window() {
     let mut closes = 0;
     // One whole frame with auto-joypad on: exactly one closing edge.
     for _ in 0..u64::from(LINES_PER_FRAME) {
-        let e = t.advance(MASTER_PER_LINE, true, |_, _| false);
-        if e.auto_joypad_done {
-            closes += 1;
-        }
+        closes += advance_with(&mut t, MASTER_PER_LINE, true);
     }
     assert_eq!(closes, 1, "one latch per frame");
 }
@@ -179,16 +186,53 @@ fn the_latched_ports_are_what_4218_returns() {
 fn hv_irq_is_checked_per_dot_not_per_instruction() {
     let mut t = Timing::new();
     let mut hits = 0;
-    // Advance a whole scanline in ONE call, matching a single dot.
-    t.advance(MASTER_PER_LINE, false, |dot, _| {
-        if dot == 100 {
-            hits += 1;
-            true
-        } else {
-            false
-        }
+    // Advance as far as one call goes, matching a single dot.
+    let mut left = MASTER_PER_LINE;
+    let events = t.advance(&mut left, false, |dot, _| {
+        hits += u32::from(dot == 100);
+        dot == 100
     });
+    assert!(events.irq);
     assert_eq!(hits, 1, "dot 100 must be seen even inside a big advance");
+}
+
+/// A long DMA is one advance over many lines, and each line's events must
+/// still come out one at a time, in the order the beam meets them: the
+/// last HDMA of the old frame, then the new frame, then its first line.
+#[test]
+fn a_long_advance_yields_every_line_event_in_order() {
+    let mut t = Timing::new();
+    advance(&mut t, MASTER_PER_LINE * 223 + 4);
+    let mut left = MASTER_PER_LINE * 41;
+    let mut seen = Vec::new();
+    while left > 0 {
+        let e = t.advance(&mut left, false, |_, _| false);
+        for (hit, name) in [
+            (e.frame_started, "frame"),
+            (e.vblank_started, "vblank"),
+            (e.visible_line_started, "line"),
+            (e.hdma, "hdma"),
+        ] {
+            if hit {
+                seen.push((name, t.line));
+            }
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            ("hdma", 223),
+            ("line", 224),
+            ("hdma", 224),
+            ("vblank", 225),
+            ("frame", 0),
+            ("line", 0),
+            ("hdma", 0),
+            ("line", 1),
+            ("hdma", 1),
+            ("line", 2),
+        ]
+    );
 }
 
 #[test]

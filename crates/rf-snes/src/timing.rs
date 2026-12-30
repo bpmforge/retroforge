@@ -147,6 +147,11 @@ pub fn refresh_stall(line_cycles: u64, elapsed: u64) -> u64 {
     (end / MASTER_PER_LINE - start / MASTER_PER_LINE) * REFRESH_CYCLES
 }
 
+/// Master cycle within a scanline at which HDMA transfers its units
+/// (ticket W43-01). fullsnes "H/V Events": "H=278, V=0..224 HDMA
+/// transfers". The bytes land in hblank, so they change the NEXT line.
+pub const HDMA_AT: u64 = 278 * MASTER_PER_DOT;
+
 /// What advancing the clock produced.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Events {
@@ -159,9 +164,10 @@ pub struct Events {
     pub auto_joypad_done: bool,
     /// A new frame began: HDMA must re-initialise from its tables.
     pub frame_started: bool,
-    /// How many visible scanlines were crossed — HDMA runs one unit per
-    /// visible line, so this is a count and not a flag.
-    pub visible_lines_crossed: u32,
+    /// A line before vblank began: its registers are latched now.
+    pub visible_line_started: bool,
+    /// The beam reached [`HDMA_AT`] on a line before vblank.
+    pub hdma: bool,
 }
 
 /// The frame clock.
@@ -297,25 +303,31 @@ impl Timing {
         v
     }
 
-    /// Advance by `cycles` master cycles.
+    /// Advance by up to `left` master cycles, stopping early at the end of
+    /// a line and at [`HDMA_AT`], and leaving in `left` what remains. The
+    /// caller handles each stop's events and calls again, so a DMA that
+    /// lasts many lines still gets every line's events in order (ticket
+    /// W43-01): handed over as one batch, the last lines of a frame used up
+    /// the next frame's HDMA tables.
+    ///
+    /// Law 8: a call with `left > 0` always takes at least one cycle off it.
     ///
     /// `irq_match` is asked once per dot crossed, so an H/V comparison
     /// cannot be stepped over by a long instruction — which is exactly
     /// how a coarser model loses IRQs that a game relies on.
     pub fn advance(
         &mut self,
-        cycles: u64,
+        left: &mut u64,
         auto_joypad_enabled: bool,
         mut irq_match: impl FnMut(u16, u16) -> bool,
     ) -> Events {
         let mut events = Events::default();
-        let mut left = cycles;
 
-        while left > 0 {
+        while *left > 0 {
             let to_next_dot = MASTER_PER_DOT - (self.line_cycles % MASTER_PER_DOT);
-            let chunk = left.min(to_next_dot);
+            let chunk = (*left).min(to_next_dot);
             self.line_cycles += chunk;
-            left -= chunk;
+            *left -= chunk;
             if self.auto_joypad_remaining > 0 {
                 self.auto_joypad_remaining = self.auto_joypad_remaining.saturating_sub(chunk);
                 // Latching on the CLOSING EDGE, not "whenever idle".
@@ -328,16 +340,15 @@ impl Timing {
                 }
             }
 
-            if self.line_cycles >= MASTER_PER_LINE {
+            let line_ended = self.line_cycles >= MASTER_PER_LINE;
+            if line_ended {
                 self.line_cycles -= MASTER_PER_LINE;
                 self.line += 1;
                 if self.line >= self.region.lines_per_frame() {
                     self.line = 0;
                     self.frame += 1;
                 }
-                if self.line < self.vblank_start {
-                    events.visible_lines_crossed += 1;
-                }
+                events.visible_line_started = !self.in_vblank();
                 if self.line == 0 {
                     events.frame_started = true;
                     // fullsnes "SNES Interrupts", $4210 RDNMI: "The flag
@@ -363,6 +374,10 @@ impl Timing {
 
             if self.line_cycles.is_multiple_of(MASTER_PER_DOT) && irq_match(self.dot(), self.line) {
                 events.irq = true;
+            }
+            events.hdma = self.line_cycles == HDMA_AT && !self.in_vblank();
+            if line_ended || events.hdma {
+                break;
             }
         }
         events

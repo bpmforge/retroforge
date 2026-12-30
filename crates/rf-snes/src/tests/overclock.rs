@@ -37,7 +37,7 @@ fn image(map: u8, chipset: u8, program: &[u8]) -> Vec<u8> {
 }
 
 /// Plain LoROM cart.
-fn plain(program: &[u8]) -> Vec<u8> {
+pub(super) fn plain(program: &[u8]) -> Vec<u8> {
     image(0x20, 0x00, program)
 }
 

@@ -209,15 +209,22 @@ fn the_transfer_patterns_have_the_documented_shapes() {
 #[test]
 fn hdma_costs_master_cycles() {
     let mut b = bus();
-    arm(&mut b, &[0x81, 0x01, 0x00], 0x00);
-    b.hdma_init();
-    let cost = b.hdma_run_line();
-    assert!(cost > 0, "a transfer must not be free");
-    // Once terminated it costs nothing.
-    for _ in 0..4 {
-        b.hdma_run_line();
+    arm(&mut b, &[0x02, 0x01, 0x00], 0x00);
+    assert_eq!(b.hdma_init(), 18 + 8);
+    assert_eq!(b.hdma_run_line(), 18 + 8 + 8, "one byte moves");
+    assert_eq!(b.hdma_run_line(), 18 + 8, "a pausing channel still costs");
+    assert_eq!(b.hdma_run_line(), 0, "a finished one does not");
+
+    // Eight indirect channels of four bytes that all reload: the 466 cycles
+    // the superfamicom.org wiki gives as the most HDMA can take per line.
+    for ch in 0..8u32 {
+        b.dma.channels[ch as usize] = b.dma.channels[0];
+        b.write(0x00_4300 + (ch << 4), 0x44);
     }
-    assert_eq!(b.hdma_run_line(), 0);
+    b.wram[0x0400..0x0407].copy_from_slice(&[0x01, 0x00, 0x05, 0x01, 0x00, 0x05, 0x00]);
+    b.write(0x00_420C, 0xFF);
+    assert_eq!(b.hdma_init(), 18 + 8 * 24);
+    assert_eq!(b.hdma_run_line(), 466);
 }
 
 /// **HDMA and MDMA share one bus.** A channel doing HDMA is not available
@@ -321,4 +328,82 @@ fn hdma_writes_a_different_backdrop_colour_on_each_line() {
         "each line must leave its own colour in CGRAM[0] - a gradient that \
          wrote one colour for the whole frame is the bug this catches"
     );
+}
+
+/// Runs a program that starts a 100-line DMA at line 207 of every frame,
+/// with an HDMA table on `$2100` that keeps the screen dark for 16 lines
+/// and lit after that.
+fn a_dma_across_every_frame_end() -> crate::core::SnesCore {
+    let mut p = vec![0x78, 0x18, 0xFB, 0xE2, 0x30]; // SEI; CLC; XCE; SEP #$30
+    for (reg, v) in [
+        (0x4310u16, 0x00u8), // channel 1: one byte to $2100
+        (0x4311, 0x00),
+        (0x4312, 0x00), // table at $00:8200
+        (0x4313, 0x82),
+        (0x4314, 0x00),
+        (0x4300, 0x08), // channel 0: fixed source, one byte to $2180
+        (0x4301, 0x80),
+        (0x4302, 0x00),
+        (0x4303, 0x82),
+        (0x4304, 0x00),
+        (0x4209, 207), // V-IRQ at line 207
+        (0x420A, 0x00),
+        (0x4200, 0x20),
+    ] {
+        p.extend([0xA9, v, 0x8D, reg as u8, (reg >> 8) as u8]); // LDA #v; STA reg
+    }
+    p.extend([0x2C, 0x12, 0x42, 0x10, 0xFB]); // wait for vblank
+    p.extend([0xA9, 0x02, 0x8D, 0x0C, 0x42]); // HDMA on channel 1
+    let main = p.len();
+    p.extend([0xCB, 0xAD, 0x11, 0x42]); // WAI; LDA $4211
+    p.extend([0xA9, 0x9A, 0x8D, 0x05, 0x43]); // $429A bytes = 100 lines
+    p.extend([0xA9, 0x42, 0x8D, 0x06, 0x43]);
+    p.extend([0xA9, 0x01, 0x8D, 0x0B, 0x42]);
+    let back = main as i32 - (p.len() as i32 + 2);
+    p.extend([0x80, back as i8 as u8]); // BRA main
+
+    let mut rom = super::overclock::plain(&p);
+    rom[0x200..0x205].copy_from_slice(&[0x10, 0x80, 0x01, 0x0F, 0x00]);
+    crate::core::SnesCore::load(&rom).expect("loads")
+}
+
+struct NoSink;
+impl rf_core_api::CoreSink for NoSink {
+    fn video_scanline(&mut self, _y: u16, _pixels: &[rf_core_api::PpuPixel]) {}
+    fn audio(&mut self, _samples: &[i16]) {}
+    fn event(&mut self, _ev: rf_core_api::CoreEvent) {}
+}
+
+/// A DMA that runs past the end of a frame crosses the old frame's last
+/// lines and then the new frame's first ones. The table restarts at the
+/// frame boundary, so the old lines must not use up its entries, and every
+/// line on both sides keeps its own registers.
+#[test]
+fn a_dma_across_the_frame_end_leaves_the_next_frames_table_alone() {
+    use rf_core_api::EmulatorCore;
+    let mut core = a_dma_across_every_frame_end();
+    for _ in 0..4 {
+        let _ = core.step(rf_core_api::Step::Frame, &mut NoSink);
+    }
+    let lit: Vec<u8> = (0..224)
+        .map(|y| core.system().bus.ppu.line_palette(y).1)
+        .collect();
+    let want: Vec<u8> = (0..224).map(|y| if y < 16 { 0 } else { 15 }).collect();
+    assert_eq!(lit, want);
+}
+
+/// The same DMA hides the whole vblank inside one instruction. A frame
+/// step must still stop after one frame instead of waiting for a vblank it
+/// can only see from the outside.
+#[test]
+fn a_frame_step_ends_when_one_dma_spans_the_whole_vblank() {
+    use rf_core_api::EmulatorCore;
+    let mut core = a_dma_across_every_frame_end();
+    let _ = core.step(rf_core_api::Step::Frame, &mut NoSink);
+    for _ in 0..4 {
+        let before = core.system().bus.timing.frame;
+        let step = core.step(rf_core_api::Step::Frame, &mut NoSink);
+        assert!(step.frame_complete);
+        assert_eq!(core.system().bus.timing.frame, before + 1);
+    }
 }
