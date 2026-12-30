@@ -605,6 +605,16 @@ pub struct Ppu {
     cgram_low: u8,
     /// The even byte `$2104` holds until its odd byte arrives.
     oam_low: u8,
+
+    /// PPU1 open bus: the value most recently read from `$2134`-`$2136`,
+    /// `$2138`-`$213A` or `$213E` (fullsnes "PPU1 Open Bus"). It fills
+    /// the unused bit of `$213E` and is what the write-only ports
+    /// `$21x4`-`$21x6` and `$21x8`-`$21xA` (x = 0, 1, 2) read back.
+    pub open_bus1: u8,
+    /// PPU2 open bus: the value most recently read from `$213B`-`$213D`
+    /// or `$213F` (fullsnes "PPU2 Open Bus"). It fills the unused bits of
+    /// the second `$213B`-`$213D` reads and of `$213F`.
+    pub open_bus2: u8,
 }
 
 impl Default for Ppu {
@@ -659,6 +669,8 @@ impl Ppu {
             cgram_second: false,
             cgram_low: 0,
             oam_low: 0,
+            open_bus1: 0,
+            open_bus2: 0,
         }
     }
 
@@ -802,15 +814,15 @@ impl Ppu {
     }
 
     /// `$213B` RDCGRAM: low byte, then the high seven bits. The top bit
-    /// of the second read is open bus.
+    /// of the second read is PPU2 open bus.
     ///
     /// It shares its first/second flip-flop with `$2122`: fullsnes says a
     /// `$2121` write "resets the 1st/2nd access flipflop (for
     /// 2122h/213Bh)".
-    pub(crate) fn read_cgram(&mut self, open_bus: u8) -> u8 {
+    pub(crate) fn read_cgram(&mut self) -> u8 {
         let word = self.cgram[usize::from(self.cgram_addr)];
         let value = if self.cgram_second {
-            ((word >> 8) as u8 & 0x7F) | (open_bus & 0x80)
+            ((word >> 8) as u8 & 0x7F) | (self.open_bus2 & 0x80)
         } else {
             word as u8
         };
@@ -1269,7 +1281,19 @@ impl Ppu {
     #[must_use]
     pub fn read_stat77(&self) -> u8 {
         // Low nibble is the PPU1 version (1 on retail).
-        0x01 | (u8::from(self.range_over) << 6) | (u8::from(self.time_over) << 7)
+        0x01 | (self.open_bus1 & 0x10)
+            | (u8::from(self.range_over) << 6)
+            | (u8::from(self.time_over) << 7)
+    }
+
+    /// Keep the two PPU chips' open-bus values up to date after the CPU
+    /// read `value` from `offset`.
+    pub(crate) fn note_read(&mut self, offset: u16, value: u8) {
+        match offset {
+            0x2134..=0x2136 | 0x2138..=0x213A | 0x213E => self.open_bus1 = value,
+            0x213B..=0x213D | 0x213F => self.open_bus2 = value,
+            _ => {}
+        }
     }
 
     /// Read a 16-bit little-endian word from VRAM at a WORD address.
@@ -2161,7 +2185,9 @@ impl Ppu {
         // dropped, so a restored machine kept its pre-restore TS.
         o.u8(self.ts)?;
         // `PPU_` v6.
-        o.u16(self.oam_reload)
+        o.u16(self.oam_reload)?;
+        o.u8(self.open_bus1)?;
+        o.u8(self.open_bus2)
     }
 
     pub(crate) fn load(
@@ -2204,6 +2230,8 @@ impl Ppu {
         self.oam_low = i.u8()?;
         self.ts = i.u8()?;
         self.oam_reload = i.u16()?;
+        self.open_bus1 = i.u8()?;
+        self.open_bus2 = i.u8()?;
         // A restored PPU must not serve last frame's latched lines.
         self.clear_line_state();
         Ok(())
@@ -2224,7 +2252,8 @@ impl Ppu {
 /// and a byte address. Version 5 had one word address, stepping by bytes
 /// in the high table, plus a pending low byte with a present-flag. The
 /// reload value was not kept, so the current address stands in for it: a
-/// restored game sets it again when it next uploads its sprites.
+/// restored game sets it again when it next uploads its sprites. It also
+/// adds the two open-bus values, which start at zero.
 ///
 /// # Errors
 /// A message naming the version when it cannot be upgraded.
@@ -2258,6 +2287,7 @@ pub fn migrate_ppu_payload(found_version: u16, payload: &[u8]) -> Result<Vec<u8>
     out[OAM_ADDR..OAM_ADDR + 2].copy_from_slice(&byte.to_le_bytes());
     out.remove(pending);
     out.extend_from_slice(&(byte >> 1).to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
     Ok(out)
 }
 

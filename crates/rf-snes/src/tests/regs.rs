@@ -516,3 +516,40 @@ fn oam_reads_back_through_2138() {
     b.write(0x00_2102, 1);
     assert_eq!((b.read(0x00_2138), b.read(0x00_2138)), (3, 4));
 }
+
+/// fullsnes "PPU1 Open Bus" / "PPU2 Open Bus": each chip remembers the last
+/// value read from it, and that value fills the unused bits of its own
+/// ports, not the CPU's bus.
+#[test]
+fn each_ppu_chip_fills_its_unused_bits_with_its_own_last_read() {
+    let mut b = bus();
+    // The wait loop `$213F, $2137, $213D, $213D` compares both halves of
+    // the line as one word: on line 1 it must read $0001, not $2001.
+    b.timing.line = 1;
+    b.open_bus = 0x21;
+    b.read(0x00_213F);
+    b.read(0x00_2137);
+    assert_eq!(b.read(0x00_213D), 0x01);
+    b.open_bus = 0x21;
+    assert_eq!(b.read(0x00_213D), 0x00);
+
+    b.write(0x00_2121, 0);
+    for v in [0xFF, 0x7F] {
+        b.write(0x00_2122, v);
+    }
+    b.write(0x00_2121, 0);
+    assert_eq!(b.read(0x00_213B), 0xFF);
+    assert_eq!(b.read(0x00_213B), 0xFF, "bit 7 is the last PPU2 read's");
+
+    b.ppu.oam[0] = 0x5A;
+    b.write(0x00_2102, 0);
+    assert_eq!(b.read(0x00_2138), 0x5A);
+    assert_eq!(b.read(0x00_213E) & 0x10, 0x10);
+    b.write(0x00_2102, 0);
+    b.read(0x00_2138);
+    for port in [0x2104, 0x2109, 0x2115, 0x211A, 0x2126, 0x212A] {
+        assert_eq!(b.read(port), 0x5A, "{port:04X}");
+    }
+    b.open_bus = 0x21;
+    assert_eq!(b.read(0x00_2107), 0x21, "the CPU's own open bus");
+}

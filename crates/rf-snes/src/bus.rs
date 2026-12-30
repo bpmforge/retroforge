@@ -614,7 +614,7 @@ impl SnesBus {
             0x213D => self.hv.v as u8,
             0x213F => self.hv.peek_stat78(
                 matches!(self.timing.region, crate::timing::Region::Pal),
-                self.open_bus,
+                self.ppu.open_bus2,
             ),
             0x4214 => self.math.rddiv as u8,
             0x4215 => (self.math.rddiv >> 8) as u8,
@@ -674,11 +674,25 @@ impl SnesBus {
             // returns `None` and the read falls through to open bus, same
             // as every unmapped register on a non-S-DD1 cart).
             0x4800..=0x4807 => return self.sdd1.as_ref().map(|s| s.read(offset)),
+            // The write-only ports that answer with PPU1 open bus; every
+            // other one falls through to the CPU's.
+            0x2104..=0x2106
+            | 0x2108..=0x210A
+            | 0x2114..=0x2116
+            | 0x2118..=0x211A
+            | 0x2124..=0x2126
+            | 0x2128..=0x212A => self.ppu.open_bus1,
             _ => return None,
         })
     }
 
     fn read_register(&mut self, offset: u16) -> u8 {
+        let value = self.read_register_inner(offset);
+        self.ppu.note_read(offset, value);
+        value
+    }
+
+    fn read_register_inner(&mut self, offset: u16) -> u8 {
         match offset {
             // $4211 TIMEUP: reading ACKNOWLEDGES and clears. This is why
             // `peek` cannot share this path.
@@ -693,12 +707,12 @@ impl SnesBus {
                 self.open_bus
             }
             // $213C/$213D: two-half reads through a flip-flop each.
-            0x213C => self.hv.read_ophct(self.open_bus),
-            0x213D => self.hv.read_opvct(self.open_bus),
+            0x213C => self.hv.read_ophct(self.ppu.open_bus2),
+            0x213D => self.hv.read_opvct(self.ppu.open_bus2),
             // $213F STAT78: reading resets the flip-flops and latch flag.
             0x213F => {
                 let pal = matches!(self.timing.region, crate::timing::Region::Pal);
-                self.hv.read_stat78(pal, self.open_bus)
+                self.hv.read_stat78(pal, self.ppu.open_bus2)
             }
             // $4016/$4017 manual joypad read: each read shifts out one
             // bit, so this cannot be a pure read either. Ones follow the
@@ -720,7 +734,7 @@ impl SnesBus {
             // $2138 RDOAM and $213B RDCGRAM: each read steps the address,
             // as a write does.
             0x2138 => self.ppu.read_oam(),
-            0x213B => self.ppu.read_cgram(self.open_bus),
+            0x213B => self.ppu.read_cgram(),
             // $2139/$213A VMDATALREAD/VMDATAHREAD (fullsnes "PPU Video
             // Memory (VRAM)"): these return the PREFETCH LATCH, not the
             // word at the current address. On the byte VMAIN bit 7
@@ -1361,19 +1375,18 @@ impl SnesBus {
                 cycles += CYCLES_PER_CHANNEL + self.hdma_transfer_unit(ch);
             }
 
-            // Decrement the low seven bits; the repeat flag is bit 7 and
-            // is NOT part of the count.
+            // The counter is one 8-bit value with the repeat flag in bit
+            // 7, so `$80` counts down to `$7F` and loses the flag on the
+            // way: fullsnes "HDMA Table Formats" has `01h..80h` transfer
+            // one unit and then pause, and only `81h..FFh` repeat.
             let c = &mut self.dma.channels[ch];
-            let repeat = c.line_counter & 0x80 != 0;
-            let remaining = (c.line_counter & 0x7F).wrapping_sub(1);
-            c.line_counter = (c.line_counter & 0x80) | remaining;
-
-            if remaining == 0 {
+            c.line_counter = c.line_counter.wrapping_sub(1);
+            if c.line_counter & 0x7F == 0 {
                 self.hdma_reload(ch);
             } else {
                 // With the repeat flag set the unit transfers on EVERY
                 // line; without it, only on the line the counter reloads.
-                self.dma.channels[ch].do_transfer = repeat;
+                self.dma.channels[ch].do_transfer = c.line_counter & 0x80 != 0;
             }
         }
         cycles

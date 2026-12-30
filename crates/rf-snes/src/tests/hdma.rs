@@ -75,6 +75,22 @@ fn the_repeat_flag_transfers_on_every_line() {
     );
 }
 
+/// **`$80` is a plain count of 128, not a repeat.** fullsnes "HDMA Table
+/// Formats": "01h..80h Transfer 1 unit in 1 line, then pause for next
+/// X-01h lines"; only `$81` and up repeat.
+#[test]
+fn a_count_of_80_transfers_once_and_waits_128_lines() {
+    let mut b = bus();
+    arm(&mut b, &[0x80, 0xAA, 0x01, 0xBB, 0x00], 0x00);
+    b.hdma_init();
+    for _ in 0..128 {
+        b.hdma_run_line();
+    }
+    assert_eq!(transferred(&b, 2), vec![0xAA, 0x00]);
+    b.hdma_run_line();
+    assert_eq!(transferred(&b, 3), vec![0xAA, 0xBB, 0x00]);
+}
+
 /// **`$00` terminates the channel for the frame** — it is the table's end
 /// marker, not a zero-length entry.
 ///
