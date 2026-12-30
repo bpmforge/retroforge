@@ -4048,6 +4048,7 @@ dependencies = [
 name = "rf-harness"
 version = "0.10.0"
 dependencies = [
+ "image",
  "rf-ai",
  "rf-cache",
  "rf-cart",

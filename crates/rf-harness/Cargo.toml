@@ -71,6 +71,10 @@ rf-enhance = { path = "../rf-enhance" }
 # cores). Test-only: the palette pass is exercised from a test, not shipped
 # as part of any rf-harness binary.
 rf-renderer = { path = "../rf-renderer" }
+# image: the library check (ticket W43-05, tests/snes_library_check.rs) reads
+# the reference emulator's screenshots and writes picture strips. Same pin and
+# features as crates/retroforge.
+image = { version = "0.25", default-features = false, features = ["png"] }
 # rf-input: the `.rfreplay` format (ticket W1-07) -- tests/alter_ego_replay.rs
 # (ticket W2-11) records/round-trips/replays the scripted 5-minute input log
 # through it rather than inventing a second input-log serialization. Test-only

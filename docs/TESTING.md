@@ -11729,6 +11729,69 @@ What came out of it and is now in the unit tests:
 ended with. HD Mode 7, the scene export and the diorama read it, because by
 the time a frame is handed over the game has usually loaded the next one.
 
+### The library check (W43-05)
+
+`crates/rf-harness/tests/snes_library_check.rs` is that comparison as a
+test you can run again: it plays every game of a folder here and in a
+reference emulator and lists the ones a person should look at. It is
+`#[ignore]`d, because it needs commercial ROMs and a third-party program.
+
+```
+RF_ROM_LIBRARY=~/Games/Roms/snes cargo test --release -p rf-harness \
+  --test snes_library_check -- --ignored --nocapture
+```
+
+It writes to `roms/library-check/` (gitignored): `look/NAME.png` has the
+reference above and ours below for each game over the limit, `results.tsv`
+all the scores. The reference's pictures are kept, so a second run only
+plays our side; the test fails if a game got worse than it was in the last
+`results.tsv`. `RF_CHECK_ONLY=text` picks games by name, `RF_CHECK_JOBS`
+sets how many run at once (4), `RF_REFERENCE_EMULATOR` the program.
+
+A game over the limit is not a fault yet. The reference fills RAM at random,
+so demos, dealt cards and starry skies differ from run to run; animations
+differ in phase.
+
+### Test programs (W43-05)
+
+The PeterLemon and undisbeliever programs were compared with the reference
+dot for dot. All 32 of the first are equal, StarWars and the 8bpp castle
+after allowing for a zoom and a scroll that start on another frame. Of the
+second, 23 of 29 are. The other six change `$2100` while a line is being
+drawn, or show what is in VRAM before anything was written there:
+
+| Program | Why it differs |
+|---|---|
+| `hdma-2100-glitch-2ch-0a`, `-2ch-81`, `hdma-21ff-2100-glitch` | a short wrong brightness between two writes to `$2100` in one hblank is not modelled |
+| `inidisp_brightness_delay`, `inidisp_enable_display_mid_frame` | 99.98% and 99.76% equal: single dots where the brightness changes, and the tiles of a line that begins in forced blank |
+| `inidisp_forgot_to_force_blank` | shows VRAM as it is at power-on: random there, zeros here |
+
+What they and the probe cartridges found (the probes write one register at
+another dot on every line, or poll a flag 1,024 times):
+
+| Rule | Source | Tests (`rf_snes::tests`) |
+|---|---|---|
+| Mosaic counts whole dots: 2 half-dots in hi-res, and 2 field lines when interlaced | fullsnes "Hires Notes"; sizes 1 to 16 compared | `ppu::hires_mosaic_counts_whole_dots` |
+| VRAM takes writes only in vblank and forced blank; the address steps all the same | nesdev "PPU registers"; a probe that writes the beam's position all frame long, 32,768 words | `dma::vram_takes_no_writes_while_the_picture_is_drawn` |
+| `$420C` counts from its own bus cycle | `hdmaen_latch_test`, both equal | `hdma::hdma_that_starts_inside_the_enabling_store_does_not_see_it` |
+| A read of `$4210` or `$4211` in the flag's first 4 clocks does not clear it | a probe that polls each 1,024 times, all equal in value and time | `timing::a_read_sees_the_time_inside_its_instruction`, `timing::a_timer_read_sees_the_flag_inside_its_instruction` |
+| The picture's first column is drawn at dot 22, and a write shows from the dot after the one in which it ends. `$2100`, `$210D`, `$2126`, `$212C`, `$2131` and `$2132` probes equal to the last dot | fullsnes "H/V Events"; probes | `timing::only_a_visible_line_in_active_display_has_a_mid_line_position`, `ppu::brightness_and_fixed_colour_change_at_their_column`, `ppu::colour_math_starts_at_the_column_it_is_switched_on` |
+| A new tile map or tile address shows from the tiles fetched next, two slots of 8 dots ahead | `$2107` probe, equal | `ppu::a_new_tile_map_base_shows_from_the_next_tile_fetched` |
+| An H/V timer set after its moment has passed waits for the next one, even inside one instruction; an enable in `$4200` counts 4 clocks later | two probes, 2,047 of 2,048 values equal | `regs::an_irq_that_was_due_before_the_timer_was_set_does_not_come` |
+| Dots 323 and 327 are six clocks long, except on the short line | fullsnes "Long/Short Dots"; the same probes | `timing::two_dots_of_a_line_are_longer` |
+| A sound program that calls the boot ROM at `$FFC9` keeps its stack | fullsnes "Boot ROM Disassembly"; Bebe's Kids | `apu_ports::a_program_can_call_the_boot_rom_and_be_returned_to` |
+
+Not modelled: what a read of VRAM returns while the picture is drawn
+("invalid data"), and CGRAM and OAM writes at that time, which land at
+another address. A change of mode (`$2105`) inside a line is right to within
+the few tiles that are fetched under both modes.
+
+A dimmed picture is up to 16 levels of 255 brighter here than in the
+reference: brightness N is (N+1)/16 as fullsnes has it, the reference scales
+by N/15 and rounds down to 5 bits. The `$2100` probe that alternates 15 and 5
+is 58% equal as it stands and 100% with the reference's scale, so its columns
+are right; which scale the console has was not measured.
+
 ### Games that stood still (W43-04)
 
 | Rule | Source | Tests (`rf_snes::tests`) |
