@@ -108,7 +108,8 @@ fn scale_1_reproduces_the_native_path_pixel_for_pixel() {
     assert!(transparent > 0, "fixture must exercise transparent texels");
 }
 
-/// (b) Scale 2: the top-left sample of every 2x2 block is the hardware's.
+/// (b) Scale 2: the top-left sample of every 2x2 block is the hardware's,
+/// for a matrix whose products it does not have to round.
 #[test]
 fn scale_2_edge_sample_is_the_hardware_sample() {
     let p = rotated();
@@ -124,6 +125,45 @@ fn scale_2_edge_sample_is_the_hardware_sample() {
             );
         }
     }
+}
+
+/// The hardware drops the low six bits of three of its products, so its lines
+/// sit up to three quarters of a texel off the exact transform, each by
+/// another amount (fullsnes "SNES PPU Mode 7"). Between lines the sampler is
+/// finer than that: every row must follow the exact transform, or the ones
+/// that are hardware lines stick out of the slope as a fringe (seen on
+/// F-Zero's track, W43-05).
+#[test]
+fn finer_rows_follow_one_exact_slope() {
+    let mut p = pattern_ppu();
+    let (a, b) = (0x00E6, 0x0042);
+    set_matrix(&mut p, a, b, -b, a);
+    p.mode7.x0 = 128;
+    p.mode7.y0 = 112;
+    p.mode7.hofs = 301;
+    p.mode7.vofs = 201;
+    latch_all(&mut p);
+    let hd = render_hd_mode7(&p, opts(2, 1, true), WIDTH).unwrap();
+    let native = render_hd_mode7(&p, opts(1, 1, true), WIDTH).unwrap();
+    let (a, b) = (i64::from(a), i64::from(b));
+    let mut rounded = 0;
+    for j in 0..hd.height {
+        for i in 0..hd.width {
+            // Screen position from the centre, in halves; both factors of
+            // each product are exact in 8.8.
+            let cx = i as i64 + 2 * (301 - 128);
+            let cy = j as i64 + 2 + 2 * (201 - 112);
+            let vx = (a * cx + b * cy) / 2 + 128 * 256;
+            let vy = (-b * cx + a * cy) / 2 + 112 * 256;
+            let idx = mode7_pixel(&p.vram, (vx >> 8) as u16, (vy >> 8) as u16);
+            let want = native_px(&p, (idx != 0).then_some(idx));
+            assert_eq!(px(&hd.rgba, hd.width, i, j), want, "({i},{j})");
+            if i % 2 == 0 && j % 2 == 0 {
+                rounded += usize::from(px(&native.rgba, native.width, i / 2, j / 2) != want);
+            }
+        }
+    }
+    assert!(rounded > 0, "the fixture must be one the hardware rounds");
 }
 
 /// Pixels are sampled in screen space, so flips mirror the sub-samples

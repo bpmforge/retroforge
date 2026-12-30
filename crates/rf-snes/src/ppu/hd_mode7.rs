@@ -98,8 +98,10 @@ struct SubRow {
     org_y: i64,
     /// Screen y in 8.8.
     sy_fixed: i64,
-    /// This sub-row IS a hardware line, so its products lose their low six
-    /// bits as the hardware's do; the rows between lines keep them.
+    /// The layer has the hardware's own density, so three of the products
+    /// lose their low six bits as the hardware's do. A finer layer keeps
+    /// them on every row: rounding only the rows that are hardware lines
+    /// would set them off from their neighbours by up to 3/4 texel.
     hardware: bool,
     screen_over: u8,
 }
@@ -241,7 +243,7 @@ fn sub_row(plan: &RowPlan, row: usize, k: i64, d: i64) -> SubRow {
         org_x: origin(lerp(m.hofs, n.hofs) - x0, d),
         org_y: origin(lerp(m.vofs, n.vofs) - y0, d),
         sy_fixed,
-        hardware: k == 0,
+        hardware: d == 1,
         screen_over: m.screen_over,
     }
 }
@@ -324,7 +326,8 @@ fn render_rows(
 /// Returns `None` when no visible line is in BG mode 7. Each output pixel
 /// sample `n` of `scale * supersample` along an axis sits `n / (scale *
 /// supersample)` of a native pixel from the native pixel's left/top edge,
-/// so at scale 1 / supersample 1 the sample IS the hardware's.
+/// so at scale 1 / supersample 1 the sample IS the hardware's. At a finer
+/// step it is the exact transform's, without the hardware's rounding.
 ///
 /// Work is split by output row across `std::thread::available_parallelism`
 /// scoped threads; the result does not depend on the thread count.
