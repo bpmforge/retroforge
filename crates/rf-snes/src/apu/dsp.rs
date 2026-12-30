@@ -615,9 +615,17 @@ impl Voice {
         counter: u16,
         interp: Interpolation,
     ) -> i16 {
-        if self.block.is_none() && !self.keyed_on {
-            self.present = 0;
-            return 0;
+        if self.block.is_none() {
+            if !self.keyed_on {
+                self.present = 0;
+                return 0;
+            }
+            // A new note fills the filter's window before its pitch counter
+            // runs, so with pitch 0 it holds its first sample. A sound program
+            // can then play its own waveform through GAIN (W43-09).
+            for i in 0..self.history.len() {
+                self.history[i] = self.next_raw(aram);
+            }
         }
         // Advance the pitch counter; every overflow of the 12-bit
         // fraction consumes one source sample.
@@ -1617,7 +1625,7 @@ impl Dsp {
             }
 
             // S6: prepare the new VxOUTX. Not readable yet.
-            VStep::S6 => self.outx_pending[v] = (self.voices[v].last_output >> 8) as u8,
+            VStep::S6 => self.outx_pending[v] = (self.voices[v].last_output >> 7) as u8,
 
             // S7: ENDX becomes readable; prepare the new VxENVX.
             VStep::S7 => {

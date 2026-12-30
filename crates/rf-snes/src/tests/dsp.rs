@@ -745,6 +745,54 @@ fn until_end_flag(dsp: &mut Dsp, aram: &mut [u8]) -> Option<u32> {
     })
 }
 
+/// A note with pitch 0 holds its first sample, and the volume steps a program
+/// writes to GAIN are then heard as sound. Williams Arcade's Greatest Hits
+/// makes all its effects this way and was silent (W43-09).
+#[test]
+fn a_note_with_pitch_zero_holds_its_first_sample() {
+    let (mut dsp, mut aram) = two_samples(0x03);
+    dsp.write_register(0x03, 0x00, &aram);
+    let mut level = |gain: u8| {
+        dsp.write_register(0x07, gain, &aram);
+        for _ in 0..4 {
+            dsp.mix(&mut aram);
+        }
+        dsp.mix(&mut aram).0
+    };
+    let (full, half, off) = (level(0x7F), level(0x40), level(0x00));
+    assert!(full > 0, "the held sample must be heard");
+    assert!(half > 0 && half < full, "GAIN scales it: {half} of {full}");
+    assert_eq!(off, 0);
+    assert_eq!(level(0x7F), full, "and it does not move on");
+}
+
+/// OUTX is the upper 8 of the sample's 15 bits (fullsnes "x9h - VxOUTX"). The
+/// levels below are some of the 54 that the reference has in Williams Arcade's Greatest
+/// Hits, whose held sample is the lowest one of a range-12 block (W43-09).
+#[test]
+fn outx_has_the_upper_eight_of_fifteen_bits() {
+    let (mut dsp, mut aram) = two_samples(0x03);
+    aram[0x0400] = 0xC3;
+    aram[0x0401..0x0409].fill(0x99);
+    dsp.write_register(0x03, 0x00, &aram);
+    for (gain, outx) in [
+        (0x02, 0xFE),
+        (0x10, 0xF1),
+        (0x31, 0xD5),
+        (0x47, 0xC1),
+        (0x5B, 0xB0),
+        (0x6D, 0xA0),
+        (0x7D, 0x92),
+        (0x7F, 0x90),
+    ] {
+        dsp.write_register(0x07, gain, &aram);
+        for _ in 0..8 {
+            dsp.mix(&mut aram);
+        }
+        assert_eq!(dsp.read_register(0x09), outx, "GAIN {gain:02X}");
+    }
+}
+
 /// fullsnes "7Ch - ENDX": set at the START of the block with the end flag,
 /// once. A program that clears it must not see it again before the next loop,
 /// 32 samples on (W43-04: Clay Fighter 2 sent its next data at once and
@@ -753,8 +801,9 @@ fn until_end_flag(dsp: &mut Dsp, aram: &mut [u8]) -> Option<u32> {
 fn the_end_flag_comes_once_for_every_loop() {
     let (mut dsp, mut aram) = two_samples(0x03);
     let first = until_end_flag(&mut dsp, &mut aram).expect("the sample ends");
+    // Four of block 1's 16 samples are in the filter's window from the start.
     assert!(
-        (17..=20).contains(&first),
+        (13..=16).contains(&first),
         "at the start of block 2: {first}"
     );
     for _ in 0..3 {
