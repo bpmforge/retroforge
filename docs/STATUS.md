@@ -5424,5 +5424,5 @@ stories, 10 decisions).
   halves of its banks. PGA Tour Golf keeps its title music.
 - **W43-11** (2026-12-30): notes start, fade and end on the same sample as in
   the reference, and the sound filter rounds and overflows like the console's,
-  measured with a cartridge made for it. Workspace: **4187 passing**, gate
+  measured with a cartridge made for it. Workspace: **4188 passing**, gate
   green.

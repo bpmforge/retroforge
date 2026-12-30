@@ -155,6 +155,30 @@ fn a_note_goes_to_sustain_without_waiting_for_the_counter() {
     }
 }
 
+/// The same rule ends an attack: it is over once its next move would pass
+/// $7FF, so the slower attacks peak at $7E0. ENVX in the reference: 126 for
+/// attacks 14, 13 and 12 (W43-11).
+#[test]
+fn a_slower_attack_peaks_one_move_below_the_limit() {
+    for attack_rate in [14, 13, 12] {
+        let mut e = Envelope {
+            adsr_enabled: true,
+            attack_rate,
+            decay_rate: 0,
+            sustain_level: 6,
+            ..Envelope::default()
+        };
+        e.key_on();
+        let mut peak = 0;
+        for counter in (0..=COUNTER_MAX).rev().take(1000) {
+            e.step(counter);
+            peak = peak.max(e.level);
+        }
+        assert_eq!(peak, 0x7E0, "attack {attack_rate}");
+        assert_ne!(e.stage, EnvelopeStage::Attack);
+    }
+}
+
 /// Attack with `aaaa == %1111` is the documented special case: rate 31
 /// and `E += 1024`, so it saturates in two steps rather than following
 /// the pretend-GAIN path the other fifteen rates use.

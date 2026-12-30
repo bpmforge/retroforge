@@ -11898,21 +11898,24 @@ with Start a few frames earlier or later:
 | By then it has read the loop address: a new SRCN is heard one loop later | measured | `dsp::a_new_sample_number_counts_from_the_next_loop` |
 | A last block without the loop flag is never heard: the note stops when its header is read, 12 samples ahead | measured | `dsp::a_note_without_a_loop_stops_at_the_header_of_its_last_block` |
 | The filter rounds each of its four products, wraps the sum of the first three and limits only the last addition: four samples of -$4000 give +$3FF8 | fullsnes "4-Point Gaussian Interpolation", measured | `dsp::the_loudest_negative_samples_overflow_in_the_filter` |
-| Of an envelope only the level waits for the counter. The change from Decay to Sustain looks at the value of the next move in every sample, so a note with the highest sustain level never decays | measured | `dsp::a_note_goes_to_sustain_without_waiting_for_the_counter` |
+| Of an envelope only the level waits for the counter. The change from Decay to Sustain looks at the value of the next move in every sample, so a note with the highest sustain level never decays. An attack ends the same way: attacks 14, 13 and 12 peak at $7E0 | measured | `dsp::a_note_goes_to_sustain_without_waiting_for_the_counter`, `dsp::a_slower_attack_peaks_one_move_below_the_limit` |
 
 The last six rows (W43-11) come from a cartridge made for it. It starts notes
 of one to three blocks at four pitches and records OUTX, ENVX and ENDX sample
 by sample. The reference is a sound witness here: it passes every check of
 blargg's `spc_dsp6`, note timing included. OUTX equals it in all 5,200 values
 compared at a fixed volume, extreme samples and all four BRR filters included,
-and OUTX and ENVX equal it for 21 ADSR and GAIN settings. The DSP's counter
+and OUTX and ENVX equal it for 21 ADSR and GAIN settings. ENVX was also
+recorded late in the note for eight settings with attacks 14 to 11, up to and
+after the peak, and equals it there. The DSP's counter
 runs on at power-on, so there a trace counts as equal when starting the note a
 few samples later gives it. Before, a note began 2 to 5 samples early and ENDX
 came 7 to 12 samples early. In the 846 files this changes little that a
-listener would notice: 837 sound in the same seconds as before, six come
-closer to the reference, and in Final Fantasy II (three files) the first note
-falls just before a full second instead of just after it. What it does change
-is when a sound program sees a note end. Save states of the older version load:
+listener would notice: 841 sound in the same seconds as just before W43-11,
+and five come closer to the reference. (W43-09 had already moved Aladdin
+closer, and in Final Fantasy II, three files, the first note from just after a
+full second to just before it.) What it does change is when a sound program
+sees a note end. Save states of the older version load:
 120 of them, from ten games, play on at the same level.
 
 Not faults of ours: the reference has no DSP-1 or ST010 program here, so
