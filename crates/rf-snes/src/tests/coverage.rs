@@ -201,6 +201,24 @@ fn indirect_transfers_and_the_reset_entry_are_recorded_with_bank_and_width() {
     );
 }
 
+/// A machine that has only been reset is still at its vector (its clock does
+/// not start at zero); one that has run an instruction is not.
+#[test]
+fn arming_the_recorder_after_a_reset_notes_the_reset_entry() {
+    let kinds = |steps: usize| {
+        let mut s = SnesSystem::load(&widths_program()).expect("loads");
+        s.reset();
+        for _ in 0..steps {
+            s.step().expect("steps");
+        }
+        s.set_coverage(true);
+        let log = s.take_coverage().expect("armed");
+        log.interrupts.iter().map(|e| e.kind).collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(0), [InterruptKind::Reset]);
+    assert_eq!(kinds(1), []);
+}
+
 #[test]
 fn nmi_entry_rti_and_brk_cop_through_their_vectors() {
     // Emulation mode throughout: enable NMI, spin; BRK and COP in the

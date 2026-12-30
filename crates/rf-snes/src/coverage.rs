@@ -64,7 +64,7 @@ impl SnesSystem {
     /// it).
     pub(crate) fn set_coverage(&mut self, on: bool) {
         self.coverage = on.then(|| self.fresh_log());
-        if on && self.master_cycles == 0 {
+        if on && self.master_cycles <= crate::timing::RESET_CYCLES {
             self.coverage_note_reset();
         }
     }
