@@ -11865,3 +11865,40 @@ nothing else.
 
 An older save state's debt to the sound chip is read in the new unit, which
 costs it at most a dozen cycles once.
+
+### What the enhancements saw of it (W43-04, W43-05)
+
+The `#[ignore]`d tests that play real games with an enhancement on were run
+on this branch and on 0.10.0. Two rules came out of it:
+
+| Rule | Tests |
+|---|---|
+| A background line drawn in mosaic blocks (`$2106`) keeps its place on the level map and is never written into it. The map's own check looks at every fourth dot and row, which blocks of 2 and 4 pass | `rf_enhance::canvas::tests::a_mosaic_row_is_placed_but_never_remembered`, `w33_09_scenes_smw` |
+| A machine that has only been reset has run nothing, though its clock already stands at 186: the coverage recorder notes the reset entry | `coverage::arming_the_recorder_after_a_reset_notes_the_reset_entry`, `w36_09_naming_smw` |
+
+### What is still open (W43-03, W43-04)
+
+The library check covers the first 50 seconds of each game with only Start
+pressed, pictures only. Later levels and sound were not compared, and a fault
+too small for its limit would not be listed.
+
+- Top Gear 3000 needs the DSP-4, which is not emulated; the game is refused.
+- Writes to CGRAM and OAM while the picture is drawn, and VRAM reads then,
+  behave as in blanking. None of the listed games was traced to it.
+- `spc_mem_access_times`, `spc_smp` and `spc_dsp6` still report a failure.
+- Brightness follows fullsnes, which the reference does not (see above).
+- The scout finder names `$0085 = $84` as Super Metroid's start gate, where
+  it named `$0998 = 8` before, so `w35_05_mode_gate::rank_sm` and
+  `sm_gate_is_shut_in_the_door` fail. Play is the same to the byte. What
+  changed is the intro: "1994" stands on black, as in the reference, where
+  the laboratory used to show through 155 frames early, and the finder's
+  scores leaned on that extra scene. Leaving black screens out of its scenes
+  breaks Super Mario World's gate, and keeping 8 or 12 scenes apart instead
+  of 6 does not help (W43-08).
+
+Not faults, though the check may list them: Super Mario Kart and Michael
+Andretti's Indy Car Challenge stand still in the reference (it has no DSP-1
+program), and Rendering Ranger R2 goes black there. Toy Story takes Start one
+screen earlier or later, because the check changes the pad at another moment
+of the frame than the reference; with the pad changed at the same moment both
+run the same instructions.
