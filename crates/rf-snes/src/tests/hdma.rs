@@ -481,3 +481,36 @@ fn hdma_that_starts_inside_the_enabling_store_does_not_see_it() {
         assert_eq!(ran, runs, "asked for {asked} cycles into the store");
     }
 }
+
+/// Ticket W43-05: bit 7 of `$43x0` is the direction of an HDMA too (fullsnes
+/// "43x0h - DMA/HDMA Parameters"). Pocky & Rocky switches on a channel it has
+/// never set up: with the `$FF` of power-on that one reads `$21FF` and
+/// `$2100`, and must not write them.
+#[test]
+fn a_channel_nobody_set_up_does_not_write_the_brightness() {
+    let mut b = bus();
+    b.write(0x00_2100, 0x80);
+    b.write(0x00_420C, 0x80);
+    b.hdma_init();
+    for _ in 0..224 {
+        b.hdma_run_line();
+        assert!(b.ppu.forced_blank);
+    }
+    assert_eq!(b.ppu.brightness, 0);
+
+    // The same direction with a table: what the register holds goes to it.
+    b.wram[0x0100..0x0105].copy_from_slice(&[0x01, 0x00, 0x05, 0x00, 0x00]);
+    b.write(0x00_4300, 0xC0);
+    b.write(0x00_4301, 0x34);
+    b.write(0x00_4302, 0x00);
+    b.write(0x00_4303, 0x01);
+    b.write(0x00_4304, 0x7E);
+    b.write(0x00_4307, 0x7E);
+    b.write(0x00_211B, 0x21);
+    b.write(0x00_211B, 0x00);
+    b.write(0x00_211C, 0x02);
+    b.write(0x00_420C, 0x01);
+    b.hdma_init();
+    b.hdma_run_line();
+    assert_eq!(b.wram[0x0500], 0x42);
+}

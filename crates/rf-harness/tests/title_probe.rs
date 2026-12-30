@@ -1368,12 +1368,7 @@ fn probe() {
                         // name-base or genuinely-blank VRAM shows up as
                         // colour=0 (transparent) here, not just eventually
                         // as a uniform frame.
-                        let base = ppu.obj_name_base << 13
-                            | if s.second_page {
-                                (ppu.obj_name_select + 1) << 12
-                            } else {
-                                0
-                            };
+                        let base = ppu.obj_char_base(s.second_page);
                         let colour = rf_snes::ppu::bg::fetch_pixel(ppu, base, s.tile, 0, 0, 4);
                         println!(
                             "    OAM[{i}] x={} y={} w={} h={} tile={:03X} pal={} pri={} \

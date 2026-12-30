@@ -983,6 +983,21 @@ impl Ppu {
             || self.line_changes(idx, &[0x2130, 0x2131])
     }
 
+    /// VRAM word address of sprite character `$000`, or of `$100` when
+    /// `second_page`: `$2101`'s base in steps of 8K words, and for the second
+    /// half another 4K words and the "gap between OBJ 0FFh and 100h"
+    /// (fullsnes "2101h"). The two add up: base `$2000` and gap `$1000` make
+    /// `$4000` (ticket W43-05).
+    #[must_use]
+    pub fn obj_char_base(&self, second_page: bool) -> u16 {
+        let base = self.obj_name_base << 13;
+        if second_page {
+            base.wrapping_add((self.obj_name_select + 1) << 12)
+        } else {
+            base
+        }
+    }
+
     /// The register state visible row `y` was drawn with, for
     /// [`rf_core_api::CoreSink::line_registers`] (ticket W33-01).
     ///

@@ -178,6 +178,40 @@ fn the_latched_ports_are_what_4218_returns() {
     assert_eq!(b.read(0x00_4219), 0xAB, "JOY1H");
 }
 
+/// While the controller read goes on, `$4218`+ show the buttons that are in
+/// by then, B first and from below, starting from nothing (ticket W43-05).
+#[test]
+fn the_controller_read_shifts_its_buttons_in_one_by_one() {
+    let mut b = bus();
+    b.joypads.latched[0] = 0x1234; // from the frame before
+    b.joypads.ports = [0x9140, 0x8001, 0, 0];
+    b.timing.start_auto_joypad(0); // begins 256 cycles on
+    let mut at = |cycle: u64, a: u32| {
+        b.timing.ahead = cycle;
+        u16::from(b.read(a)) | (u16::from(b.read(a + 1)) << 8)
+    };
+    assert_eq!(at(255, 0x4218), 0x1234, "not begun");
+    assert_eq!(at(256, 0x4218), 0, "emptied");
+    let first = 256 + 128 + 256;
+    assert_eq!([at(first - 1, 0x4218), at(first, 0x4218)], [0, 1], "B");
+    assert_eq!(at(first + 3 * 256, 0x4218), 0b1001, "B and Start");
+    assert_eq!(at(first + 14 * 256, 0x421A), 0x4000, "all but the last");
+    assert_eq!(at(first + 15 * 256, 0x4218), 0x9140);
+    assert_eq!(at(first + 15 * 256, 0x421A), 0x8001);
+}
+
+/// The bits of `$4210`, `$4211` and `$4212` that mean nothing are open bus
+/// (snes.nesdev.org "MMIO registers"): here the `$42` of the address.
+#[test]
+fn unused_bits_of_the_flag_registers_are_open_bus() {
+    let mut b = bus();
+    for (offset, unused) in [(0x4210, 0x40), (0x4211, 0x42), (0x4212, 0x02)] {
+        b.open_bus = 0x42;
+        let bits = [0x70, 0x7F, 0x3E][offset as usize - 0x4210];
+        assert_eq!(b.read(offset) & bits, unused, "${offset:04X}");
+    }
+}
+
 /// An H/V IRQ must not be stepped over by a long instruction: the clock
 /// stops at it, and `left` tells how long before the end that was.
 #[test]

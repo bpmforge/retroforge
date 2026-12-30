@@ -368,3 +368,31 @@ fn vram_takes_no_writes_while_the_picture_is_drawn() {
     let written = b.ppu.vram.iter().filter(|&&v| v == 0x5A).count();
     assert_eq!(written, 330);
 }
+
+/// Ticket W43-05, fullsnes "Open Bus for DMA": on its A side a DMA finds no
+/// PPU, joypad or DMA register. The first byte there repeats the last one
+/// that was read, the rest are `$FF`.
+#[test]
+fn dma_does_not_reach_the_registers_on_its_a_side() {
+    let mut b = bus();
+    b.ppu.forced_blank = true;
+    b.write(0x00_2115, 0x80);
+    b.wram[0x1FFE..0x2000].copy_from_slice(&[0x12, 0x34]);
+    transfer(&mut b, 0x01, 0x18, 0x00_1FFE, 0x200);
+    assert_eq!(b.ppu.vram[..5], [0x12, 0x34, 0x34, 0xFF, 0xFF]);
+    assert!(b.ppu.vram[3..0x200].iter().all(|&v| v == 0xFF));
+
+    // Reading $213B would leave the palette's flip-flop on the high byte.
+    b.write(0x00_2121, 0x10);
+    transfer(&mut b, 0x01, 0x18, 0x00_213B, 1);
+    b.write(0x00_2122, 0x11);
+    b.write(0x00_2122, 0x22);
+    assert_eq!(b.ppu.cgram[0x10], 0x2211);
+
+    // The other way: a write to $2121 on the A side goes nowhere.
+    b.write(0x00_2121, 0x20);
+    transfer(&mut b, 0x80, 0x34, 0x00_2121, 1);
+    b.write(0x00_2122, 0x33);
+    b.write(0x00_2122, 0x44);
+    assert_eq!(b.ppu.cgram[0x20], 0x4433);
+}

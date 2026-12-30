@@ -655,7 +655,9 @@ impl SnesBus {
             // `tests/registers.rs`.
             0x420D => u8::from(self.fast_rom),
             0x2180 => self.wram[(self.wram_port.address as usize) % WRAM_LEN],
-            0x4212 => self.timing.read_hvbjoy(),
+            // The bits without a flag are open bus, as in $4210 and $4211
+            // (snes.nesdev.org "MMIO registers").
+            0x4212 => self.timing.read_hvbjoy() | (self.open_bus & 0x3E),
             0x213E => self.ppu.read_stat77(),
             // $2134-$2136 MPYL/MPYM/MPYH — the M7A x M7B product.
             //
@@ -675,7 +677,10 @@ impl SnesBus {
             0x2140..=0x217F => self.apu.cpu_read_port(usize::from(offset & 3)),
             0x4218..=0x421F => {
                 let port = ((offset - 0x4218) / 2) as usize;
-                let word = self.joypads.latched[port];
+                let word = match self.timing.auto_joypad_bits() {
+                    Some(n) => (u32::from(self.joypads.ports[port]) >> (16 - n)) as u16,
+                    None => self.joypads.latched[port],
+                };
                 if offset & 1 == 0 {
                     word as u8
                 } else {
@@ -721,11 +726,11 @@ impl SnesBus {
                     let at = timer.position(mode, line, last_line);
                     at.filter(|_| !timer.missed)
                 });
-                self.irq.read_timeup(age)
+                self.irq.read_timeup(age) | (self.open_bus & 0x7F)
             }
             // $4210 RDNMI: reading CLEARS the vblank flag. gilyon
             // cputest's wait_for_vblank depends on it — see timing.rs.
-            0x4210 => self.timing.read_rdnmi(),
+            0x4210 => self.timing.read_rdnmi() | (self.open_bus & 0x70),
             // $2137 SLHV: latch the beam; the read itself is open bus.
             0x2137 => {
                 let (line, dot) = self.timing.beam();
@@ -999,6 +1004,50 @@ impl SnesBus {
         cycles
     }
 
+    /// Whether the DMA controller finds nothing at `a` on the A side: an
+    /// unused address, or a register. "DMA cannot read from most I/O
+    /// ports"; `$4210`-`$421F` are the only ones it can (fullsnes "Open Bus
+    /// for DMA", ticket W43-05), and those of an S-DD1 on the cartridge.
+    fn hidden_from_dma(&self, a: u32) -> bool {
+        match self.target(a) {
+            Target::Open => true,
+            Target::Register(0x4210..=0x421F) => false,
+            Target::Register(0x4800..=0x4807) => self.sdd1.is_none(),
+            Target::Register(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Read the A side of a DMA or HDMA. Where nothing answers, the first
+    /// byte repeats the last one that was read, which `last` holds, and `$FF`
+    /// follows (fullsnes "Open Bus for DMA").
+    ///
+    /// Krusty's Super Fun House copies 32 KiB that wrap around the end of a
+    /// bank and through `$2100`-`$21FF`. A real read of `$213B` there would
+    /// turn the palette's byte order around for the copy that follows.
+    fn read_dma_source(&mut self, a: u32, last: &mut Option<u8>) -> u8 {
+        if self.hidden_from_dma(a) {
+            return last.take().unwrap_or(0xFF);
+        }
+        let v = self.read(a);
+        *last = Some(v);
+        v
+    }
+
+    /// Move one byte between the A side and B-bus register `b`; `reverse` is
+    /// bit 7 of `$43x0`, for DMA and HDMA alike.
+    fn move_dma_byte(&mut self, reverse: bool, a: u32, b: u32, last: &mut Option<u8>) {
+        if reverse {
+            let v = self.read(b);
+            if !self.hidden_from_dma(a) {
+                self.write(a, v);
+            }
+        } else {
+            let v = self.read_dma_source(a, last);
+            self.write(b, v);
+        }
+    }
+
     /// Transfer one channel to completion; returns the byte count.
     fn run_channel(&mut self, ch: usize) -> u64 {
         let c = self.dma.channels[ch];
@@ -1012,6 +1061,7 @@ impl SnesBus {
         let pattern = c.pattern();
         let step = c.a_step();
         let mut a = c.a_address;
+        let mut last = None;
         let mut moved = 0u64;
 
         // Ticket W16-11: classify this channel's A-bus start for the
@@ -1059,15 +1109,11 @@ impl SnesBus {
                     c.b_address
                         .wrapping_add(pattern[i as usize % pattern.len()]),
                 );
-            if c.reverse() {
-                let v = self.read(b);
-                self.write(a, v);
-            } else if let Some(d) = decompressor.as_mut() {
+            if let (false, Some(d)) = (c.reverse(), decompressor.as_mut()) {
                 let v = d.next_byte(&self.rom);
                 self.write(b, v);
             } else {
-                let v = self.read(a);
-                self.write(b, v);
+                self.move_dma_byte(c.reverse(), a, b, &mut last);
             }
             self.timing.ahead += CYCLES_PER_BYTE;
             // Only the low 16 bits step; DMA does not cross banks.
@@ -1402,7 +1448,7 @@ impl SnesBus {
         let addr = |offset: u16, table: u16| (bank << 16) | u32::from(table.wrapping_add(offset));
 
         let table = self.dma.channels[ch].table_addr;
-        let counter = self.read(addr(0, table));
+        let counter = self.read_dma_source(addr(0, table), &mut None);
         self.dma.channels[ch].table_addr = table.wrapping_add(1);
         self.dma.channels[ch].line_counter = counter;
 
@@ -1412,8 +1458,9 @@ impl SnesBus {
         }
         if self.dma.channels[ch].indirect() {
             let t = self.dma.channels[ch].table_addr;
-            let lo = self.read(addr(0, t));
-            let hi = self.read(addr(1, t));
+            let mut last = None;
+            let lo = self.read_dma_source(addr(0, t), &mut last);
+            let hi = self.read_dma_source(addr(1, t), &mut last);
             self.dma.channels[ch].table_addr = t.wrapping_add(2);
             self.dma.channels[ch].count = u16::from(lo) | (u16::from(hi) << 8);
         }
@@ -1482,6 +1529,7 @@ impl SnesBus {
     fn hdma_transfer_unit(&mut self, ch: usize) -> u64 {
         let c = self.dma.channels[ch];
         let pattern = c.pattern();
+        let mut last = None;
         let mut moved = 0u64;
         for (i, step) in pattern.iter().enumerate() {
             let b = 0x2100u32 + u32::from(c.b_address.wrapping_add(*step));
@@ -1496,8 +1544,7 @@ impl SnesBus {
             if matches!(self.target(source), Target::Dsp1Dr | Target::Dsp1Sr) {
                 self.dsp1_trace.hdma_units += 1;
             }
-            let v = self.read(source);
-            self.write(b, v);
+            self.move_dma_byte(c.reverse(), source, b, &mut last);
             moved += 1;
         }
         // Direct mode consumes the bytes it just read from the table;

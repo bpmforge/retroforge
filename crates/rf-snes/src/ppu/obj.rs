@@ -325,12 +325,7 @@ fn draw_sprite(
         // one tile row advances the character number by 16, not by the
         // sprite's width in tiles.
         let character = (s.tile + (row / 8) * 16 + (col / 8)) & 0x01FF;
-        let base = ppu.obj_name_base << 13
-            | if s.second_page {
-                (ppu.obj_name_select + 1) << 12
-            } else {
-                0
-            };
+        let base = ppu.obj_char_base(s.second_page);
         let colour = super::bg::fetch_pixel(ppu, base, character, col % 8, row % 8, 4);
         if colour == 0 {
             continue;

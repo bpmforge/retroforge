@@ -206,6 +206,7 @@ fn core_with(program: &[u8], configure: impl FnOnce(&mut SnesCore)) -> SnesCore 
 /// Re-pinned for ticket W43-05: in the third program, which polls `$4210`,
 /// a read in the flag's first 4 clocks leaves it up and the next one sees it
 /// again. That moves its loop, so the state and the last instruction's end.
+/// The value it reads has open bus in bits 4-6, which is in the state too.
 /// And for the state alone: `APU_` version 3 is a byte longer, and the sound
 /// chip starts 4 clocks later.
 #[test]
@@ -230,7 +231,7 @@ fn default_machine_is_byte_identical_to_the_pre_overclock_build() {
             10720980,
         ),
         (
-            2152872009807204829,
+            16490931118147978461,
             17085499001889628965,
             8008977135503745045,
             23990,

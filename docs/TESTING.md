@@ -11779,12 +11779,20 @@ another dot on every line, or poll a flag 1,024 times):
 | A new tile map or tile address shows from the tiles fetched next, two slots of 8 dots ahead | `$2107` probe, equal | `ppu::a_new_tile_map_base_shows_from_the_next_tile_fetched` |
 | An H/V timer set after its moment has passed waits for the next one, even inside one instruction; an enable in `$4200` counts 4 clocks later | two probes, 2,047 of 2,048 values equal | `regs::an_irq_that_was_due_before_the_timer_was_set_does_not_come` |
 | Dots 323 and 327 are six clocks long, except on the short line | fullsnes "Long/Short Dots"; the same probes | `timing::two_dots_of_a_line_are_longer` |
+| While the controllers are read, `$4218`-`$421F` hold the buttons that are in by then: emptied at the start, the first after 384 clocks, then one every 256, B first and from below | a probe that reads them at 124 moments, 1,021 of 1,024 equal in value, time and flags; Chester Cheetah: Too Cool to Fool reads that early | `timing::the_controller_read_shifts_its_buttons_in_one_by_one` |
+| The unused bits of `$4210`, `$4211` and `$4212` are open bus | nesdev "MMIO registers"; the same probe | `timing::unused_bits_of_the_flag_registers_are_open_bus` |
+| A DMA does not reach the registers on its A side, except `$4210`-`$421F` | fullsnes "Open Bus for DMA"; Krusty's Super Fun House copies 32 KiB across them | `dma::dma_does_not_reach_the_registers_on_its_a_side` |
+| HDMA has a direction too, so a channel nobody set up (`$43x0` = `$FF`) writes nothing to the B bus | fullsnes "43x0h"; Pocky & Rocky switches one on | `hdma::a_channel_nobody_set_up_does_not_write_the_brightness` |
+| The gap to sprite character `$100` is added to the base in `$2101` | fullsnes "2101h"; Tommy Moe's Winter Extreme | `ppu::the_gap_between_sprite_characters_is_added_to_the_base` |
 | A sound program that calls the boot ROM at `$FFC9` keeps its stack | fullsnes "Boot ROM Disassembly"; Bebe's Kids | `apu_ports::a_program_can_call_the_boot_rom_and_be_returned_to` |
 
 Not modelled: what a read of VRAM returns while the picture is drawn
 ("invalid data"), and CGRAM and OAM writes at that time, which land at
 another address. A change of mode (`$2105`) inside a line is right to within
 the few tiles that are fetched under both modes.
+
+A DMA that reads where nothing answers gets the last byte once and then
+`$FF`, as fullsnes has it. The reference repeats the last byte for ever.
 
 A dimmed picture is up to 21 levels of 255 brighter here than in the
 reference: brightness N is (N+1)/16 as fullsnes has it, the reference scales

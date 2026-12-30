@@ -417,6 +417,26 @@ impl Timing {
         (1..=AUTO_JOYPAD_CYCLES).contains(&left)
     }
 
+    /// How many of the 16 buttons the controller read has shifted in by now;
+    /// `None` when none is due, or it has not begun.
+    ///
+    /// `$4218`-`$421F` are the shift registers themselves: the read empties
+    /// them, and from half a step on moves in a bit every
+    /// [`AUTO_JOYPAD_STEP`] cycles, B first and from below (ticket W43-05;
+    /// measured on the reference, docs/TESTING.md). fullsnes only warns that
+    /// a read at this time gives "incorrect values". Chester Cheetah: Too
+    /// Cool to Fool depends on them: it reads too early, and sees Start pass
+    /// by where other buttons belong.
+    #[must_use]
+    pub fn auto_joypad_bits(&self) -> Option<u32> {
+        let left = self.auto_joypad_remaining.saturating_sub(self.ahead);
+        if self.auto_joypad_remaining == 0 || left > AUTO_JOYPAD_CYCLES {
+            return None;
+        }
+        let shifting = (AUTO_JOYPAD_CYCLES - left).saturating_sub(AUTO_JOYPAD_STEP / 2);
+        Some((shifting / AUTO_JOYPAD_STEP) as u32)
+    }
+
     /// Schedule the controller read for a vblank that begins `clock` master
     /// cycles after power-on.
     pub fn start_auto_joypad(&mut self, clock: u64) {

@@ -1179,6 +1179,31 @@ fn sprite_name_base_and_size_are_latched_per_scanline() {
     assert_eq!([at(2, 8), at(2, 20)], [129, 129], "16 wide");
 }
 
+/// The second half of the sprite characters starts at the base plus the gap
+/// (ticket W43-05): Tommy Moe's Winter Extreme has both on the same address
+/// bit, `$2101` = `$69`, for the numbers at the top of a race.
+#[test]
+fn the_gap_between_sprite_characters_is_added_to_the_base() {
+    let mut p = Ppu::new();
+    let bases = |p: &mut Ppu, v: u8| {
+        p.write_register(0x2101, v);
+        [p.obj_char_base(false), p.obj_char_base(true)]
+    };
+    assert_eq!(bases(&mut p, 0x00), [0x0000, 0x1000]);
+    assert_eq!(bases(&mut p, 0x61), [0x2000, 0x3000]);
+    assert_eq!(bases(&mut p, 0x69), [0x2000, 0x4000]);
+    assert_eq!(bases(&mut p, 0x1B), [0x6000, 0xA000], "word $2000 again");
+
+    p.write_register(0x2101, 0x09);
+    p.write_register(0x2100, 0x0F);
+    p.write_register(0x212C, 0x10);
+    p.oam.fill(0xE0);
+    p.oam[..4].copy_from_slice(&[8, 0, 0, 1]); // character $100
+    p.oam[512..].fill(0);
+    p.vram[0x4000 * 2] = 0xFF;
+    assert_eq!(p.render_scanline(0).pixels[8].palette_index, 129);
+}
+
 #[test]
 fn window_and_mosaic_registers_are_latched_per_scanline() {
     let mut ppu = Ppu::new();
