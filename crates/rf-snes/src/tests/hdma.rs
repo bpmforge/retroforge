@@ -455,6 +455,31 @@ fn a_frame_step_ends_when_one_dma_spans_the_whole_vblank() {
     }
 }
 
+/// The DMA leaves the new frame's first rows drawn when the old frame's step
+/// ends. They wait for the next step: sent with the old frame, they replaced
+/// the top of its picture, and a viewer that takes the last row sent as the
+/// picture's height cut it to those few.
+#[test]
+fn a_frame_step_sends_its_own_rows_only() {
+    use rf_core_api::EmulatorCore;
+    #[derive(Default)]
+    struct Rows(Vec<u16>);
+    impl rf_core_api::CoreSink for Rows {
+        fn video_scanline(&mut self, y: u16, _pixels: &[rf_core_api::PpuPixel]) {
+            self.0.push(y);
+        }
+        fn audio(&mut self, _samples: &[i16]) {}
+        fn event(&mut self, _ev: rf_core_api::CoreEvent) {}
+    }
+    let mut core = a_dma_across_every_frame_end();
+    for frame in 0..5 {
+        let mut rows = Rows::default();
+        let _ = core.step(rf_core_api::Step::Frame, &mut rows);
+        assert_eq!(rows.0, (0..224).collect::<Vec<u16>>(), "frame {frame}");
+    }
+    assert!(core.system().bus.timing.line > 1, "no row was left waiting");
+}
+
 /// Ticket W43-05: a `$420C` write counts from its own bus cycle, the last of
 /// its instruction, so HDMA that asks for the bus before it still sees the
 /// old value (measured with undisbeliever's `hdmaen_latch_test`,

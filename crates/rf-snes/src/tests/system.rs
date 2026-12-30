@@ -1451,7 +1451,7 @@ fn a_mid_frame_write_on_a_late_visible_line_survives_into_that_frames_own_compos
 
     // Run this same frame to completion and into the next one, so
     // `render_frame` composes the frame the write landed in — the exact
-    // call shape `SnesCore::step(Step::Frame)`'s `emit_frame` also uses.
+    // call shape `SnesCore::step(Step::Frame)` also uses.
     let frame = system.render_frame(2_000_000).expect("BRA is implemented");
 
     // Re-derive from the SAME picture `render_frame` returned, not a

@@ -1086,15 +1086,17 @@ impl SnesSystem {
     }
 
     /// The next row of the picture whose line the beam has finished since the
-    /// last call, `None` once there is no such row (ticket W43-04).
+    /// last call, `None` once there is no such row (ticket W43-04). `None`
+    /// also ends every frame: when one instruction ran on into the next frame
+    /// (a DMA can), the rows it drew there come from the calls after that.
     ///
     /// Compose it at once: the picture used to be composed after the frame,
     /// when the game had already loaded VRAM and OAM for the next one, so
     /// every sprite was a frame early and a second set loaded half-way down
     /// the picture replaced the first.
     ///
-    /// Law 8: a call either hands out a row or moves on to the machine's own
-    /// frame, once.
+    /// Law 8: a call either hands out a row or returns `None`, so a loop until
+    /// `None` takes at most one picture's rows.
     pub fn take_drawn_row(&mut self) -> Option<u16> {
         let now = self.bus.timing.frame;
         let (frame, row) = self.next_row;
@@ -1105,7 +1107,6 @@ impl SnesSystem {
         }
         if frame != now {
             self.next_row = (now, 0);
-            return self.take_drawn_row();
         }
         None
     }

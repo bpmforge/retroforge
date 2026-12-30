@@ -55,7 +55,7 @@ pub enum CoreEvent {
     /// `CoreSink` into a console-specific debug API.
     ///
     /// Emitted **at most once per frame**, after the frame's video has
-    /// been assembled (`rf_snes::core::SnesCore::emit_frame`), and only
+    /// been assembled (`rf_snes::core::SnesCore::finish_frame`), and only
     /// when BG mode 7 is active — a core in any other mode never
     /// constructs one, matching every other variant's pay-for-use rule.
     ///

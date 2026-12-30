@@ -896,6 +896,8 @@ impl SnesCore {
         self.system.sa1_clock_multiplier = u64::from(self.sa1_overclock_percent / 100);
         self.system.cpu_clock_multiplier = u64::from(self.cpu_overclock_percent / 100);
         self.system.bus.apu.dsp.interpolation = self.interpolation;
+        // The last step may have ended with rows of this frame drawn.
+        self.emit_drawn_rows(sink);
         let start_frame = self.system.bus.timing.frame;
         let mut instructions = 0u64;
         let frame_complete;

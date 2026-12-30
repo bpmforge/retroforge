@@ -590,8 +590,7 @@ pub struct Ppu {
     /// ticket, were wiped by [`Ppu::clear_line_state`] at the very
     /// instant the frame boundary crossed — which is BEFORE a
     /// `Step::Frame`/`render_frame` caller ever regains control to
-    /// compose the frame that just ended (`emit_frame` runs on the SAME
-    /// call that already stepped past `frame_started`). So a batch
+    /// compose the frame that just ended. So a batch
     /// composer reading `line_state` etc. directly always saw an empty
     /// buffer, and every mid-frame register write (raster IRQ chains,
     /// `$2100` fades, HDMA-adjacent writes) silently fell back to

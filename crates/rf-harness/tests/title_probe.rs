@@ -246,7 +246,7 @@ struct Sink {
     // W14-29: independent of `first`/`varied` above (which compare against
     // the very first pixel ever seen, across the whole run) — this is
     // reset every frame by the FRAMES-mode loop and answers "did THIS
-    // frame's own rendered picture, as `emit_frame` reconstructed it
+    // frame's own rendered picture, as the core composed it
     // (mid-frame register replay included), contain more than one
     // palette index" — used to tell "the game is genuinely still drawing
     // a flat colour" apart from "varied output exists but never differs
