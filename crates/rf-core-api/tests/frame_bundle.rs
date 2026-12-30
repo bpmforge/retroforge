@@ -141,6 +141,7 @@ fn sub_px(index: u8) -> SubPixel {
         op: ColorMathOp::AddHalf,
         fixed: false,
         main_black: false,
+        direct: None,
     }
 }
 

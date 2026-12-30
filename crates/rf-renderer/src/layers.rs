@@ -53,7 +53,7 @@
 use rf_core_api::{CoreEvent, CoreSink, PixelLayer, PpuPixel};
 
 use crate::frame::{NES_HEIGHT, NES_WIDTH};
-use crate::palette::{resolve_index, LinePalette};
+use crate::palette::{palette_index_to_rgb, LinePalette};
 
 /// A fully transparent RGBA texel — the "nothing from this layer at this
 /// position" value both buffers start filled with and get explicitly
@@ -149,7 +149,10 @@ impl CoreSink for LayeredFrame {
         for (x, pixel) in pixels.iter().enumerate().take(self.width) {
             let offset = row_start + x * 4;
             let resolved = {
-                let [r, g, b] = resolve_index(pixel.palette_index, self.palettes[row].as_ref());
+                let [r, g, b] = match self.palettes[row].as_ref() {
+                    Some(p) => p.rgb_with_math(p.word(pixel, x, self.width), None),
+                    None => palette_index_to_rgb(pixel.palette_index),
+                };
                 [r, g, b, 0xFF]
             };
             // Route to exactly one buffer as opaque and the other as
@@ -173,6 +176,13 @@ impl CoreSink for LayeredFrame {
     fn palette_scanline(&mut self, y: u16, palette: &[u16], brightness: u8) {
         if let Some(slot) = self.palettes.get_mut(usize::from(y)) {
             *slot = Some(LinePalette::from_words(palette, brightness));
+        }
+    }
+
+    /// Ticket W43-04: same as `FrameBuffer::direct_color_scanline`.
+    fn direct_color_scanline(&mut self, y: u16, colors: &[Option<u16>]) {
+        if let Some(Some(palette)) = self.palettes.get_mut(usize::from(y)) {
+            palette.direct = Some(colors.to_vec());
         }
     }
 

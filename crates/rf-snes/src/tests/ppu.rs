@@ -724,10 +724,9 @@ fn the_accuracy_path_renders_mode_7_at_hardware_density() {
     }
 }
 
-/// Sprites still compose over mode 7 — it replaces BG1, not the whole
-/// screen.
-#[test]
-fn sprites_draw_over_the_mode_7_playfield() {
+/// Mode 7 with sprite 0 (colour from palette 128 up) at the top left with
+/// OAM priority `prio`.
+fn ppu_mode7_with_sprite(prio: u8) -> Ppu {
     let mut p = ppu_mode7();
     p.obj_enabled = true;
     p.obj_size = 0;
@@ -740,8 +739,160 @@ fn sprites_draw_over_the_mode_7_playfield() {
     p.oam[0] = 0; // sprite 0 at x=0, y=0
     p.oam[1] = 0;
     p.oam[2] = 1;
+    p.oam[3] = prio << 4;
+    p
+}
+
+/// fullsnes "Background Priority Chart", column Mode7: `OBJ.3 OBJ.2 BG2.1p
+/// OBJ.1 BG1 OBJ.0 BG2.0p`. Without EXTBG only OBJ.0 is behind the plane.
+#[test]
+fn mode_7_layers_follow_the_documented_priority_chart() {
+    for (prio, top) in [
+        (0, PixelLayer::Background(0)),
+        (1, PixelLayer::Sprite),
+        (2, PixelLayer::Sprite),
+        (3, PixelLayer::Sprite),
+    ] {
+        let line = ppu_mode7_with_sprite(prio).render_scanline(0);
+        assert_eq!(line.pixels[0].layer, top, "OBJ.{prio} against BG1");
+    }
+    // EXTBG: the plane's pixel 0x87 is BG1 colour 0x87 and BG2 colour 7
+    // with priority 1, which goes over OBJ.1 and under OBJ.2.
+    for (prio, top) in [(1, PixelLayer::Background(1)), (2, PixelLayer::Sprite)] {
+        let mut p = ppu_mode7_with_sprite(prio);
+        for i in 0..64 {
+            p.vram[(64 + i) * 2 + 1] = 0x87;
+        }
+        p.setini.extbg = true;
+        p.bgs[1].enabled = true;
+        let line = p.render_scanline(0);
+        assert_eq!(line.pixels[0].layer, top, "OBJ.{prio} against BG2.1p");
+        assert_eq!(line.pixels[8].palette_index, 7, "bit 7 is not colour");
+    }
+    // Without the priority bit BG2 is under BG1, and shows once BG1 is off.
+    let mut p = ppu_mode7();
+    p.setini.extbg = true;
+    p.bgs[1].enabled = true;
+    assert_eq!(
+        p.render_scanline(0).pixels[0].layer,
+        PixelLayer::Background(0)
+    );
+    p.bgs[0].enabled = false;
+    assert_eq!(
+        p.render_scanline(0).pixels[0].layer,
+        PixelLayer::Background(1)
+    );
+}
+
+/// `$212C`/`$212D` and the windows apply to the plane like to any other
+/// background, on each screen by its own registers (fullsnes "212Ch/212Dh"
+/// and "212Eh/212Fh").
+#[test]
+fn mode_7_obeys_the_layer_switches_and_each_screens_windows() {
+    let mut p = ppu_mode7();
+    p.write_register(0x212C, 0x00); // main: nothing
+    p.write_register(0x212D, 0x01); // sub: BG1
     let line = p.render_scanline(0);
-    assert_eq!(line.pixels[0].layer, PixelLayer::Sprite);
+    assert_eq!(line.pixels[0].layer, PixelLayer::Backdrop);
+    let (sub, _) = p.render_sub_scanline(0);
+    assert_eq!(sub[0].layer, PixelLayer::Background(0));
+
+    // Window 1 covers dots 0-127 of BG1, on the sub screen only.
+    p.write_register(0x212C, 0x01);
+    p.write_register(0x2123, 0x02);
+    p.write_register(0x2126, 0);
+    p.write_register(0x2127, 127);
+    p.write_register(0x212E, 0x00);
+    p.write_register(0x212F, 0x01);
+    let line = p.render_scanline(0);
+    let (sub, _) = p.render_sub_scanline(0);
+    assert_eq!(line.pixels[0].layer, PixelLayer::Background(0));
+    assert_eq!(sub[0].layer, PixelLayer::Backdrop, "$212F masks the sub");
+    assert_eq!(sub[128].layer, PixelLayer::Background(0));
+    // And the other way round.
+    p.write_register(0x212E, 0x01);
+    p.write_register(0x212F, 0x00);
+    let line = p.render_scanline(0);
+    let (sub, _) = p.render_sub_scanline(0);
+    assert_eq!(line.pixels[0].layer, PixelLayer::Backdrop);
+    assert_eq!(sub[0].layer, PixelLayer::Background(0));
+}
+
+/// fullsnes "SNES PPU Rotation/Scaling", "Formula": the origin keeps ten
+/// bits and a sign, and every product but the per-dot one drops its low six
+/// bits.
+#[test]
+fn mode_7_wraps_its_origin_and_rounds_its_products() {
+    use crate::debug::{mode7_origin, mode7_project};
+    for (v, org) in [
+        (0, 0),
+        (1023, 1023),
+        (1024, 0),
+        (1500, 476),
+        (-1, -1),
+        (-1024, -1024),
+        (-1025, -1),
+    ] {
+        assert_eq!(mode7_origin(v), org, "{v}");
+    }
+    let m = mode7::Mode7 {
+        a: 0x0107,
+        b: 0x0013,
+        x0: 1100,
+        hofs: -5,
+        ..Default::default()
+    };
+    // ORG.X = -1105 -> -81; 263 * -81 = -21303, AND NOT 3Fh -> -21312.
+    // B * line 9 = 171 -> 128. A * dot 3 = 789, kept whole.
+    let (vx, _) = mode7_project(&m, 3 * 256, 9);
+    assert_eq!(vx, -21312 + 128 + 789 + 1100 * 256);
+}
+
+/// Mosaic repeats the plane's pixels like any background's.
+#[test]
+fn mode_7_takes_mosaic() {
+    let mut p = ppu_mode7();
+    for i in 0..64usize {
+        p.vram[(64 + i) * 2 + 1] = 1 + i as u8; // every dot its own colour
+    }
+    let plain = p.render_scanline(0);
+    p.write_register(0x2106, 0x31); // 4x4 blocks, BG1
+    let line = p.render_scanline(0);
+    let below = p.render_scanline(3);
+    for x in 0..64 {
+        assert_eq!(
+            line.pixels[x].palette_index,
+            plain.pixels[x & !3].palette_index,
+            "dot {x}"
+        );
+        assert_eq!(
+            below.pixels[x].palette_index, line.pixels[x].palette_index,
+            "row 3 is in the first block, dot {x}"
+        );
+    }
+}
+
+/// fullsnes "Direct Color Mode": the pixel is `BBGGGRRR`, the tile's
+/// palette number adds one lower bit to each, and only BG1 of the
+/// 256-colour modes is concerned.
+#[test]
+fn direct_color_reads_the_pixel_as_the_colour() {
+    assert_eq!(bg::direct_color(0b1000_0000, 0), 0b10000 << 10);
+    assert_eq!(bg::direct_color(0b0010_0000, 0), 0b10000 << 5);
+    assert_eq!(bg::direct_color(0b0000_0100, 0), 0b10000);
+    assert_eq!(bg::direct_color(0xFF, 7), 0b11100_11110_11110);
+
+    let mut p = ppu_mode7_with_sprite(1);
+    assert!(p.render_scanline(0).direct.is_none(), "off by default");
+    p.write_register(0x2130, 0x01);
+    let direct = p.render_scanline(0).direct.expect("mode 7 with bit 0 set");
+    assert_eq!(direct[0], None, "a sprite keeps its palette");
+    assert_eq!(direct[8], Some(0b11100), "pixel 7 is three red bits");
+    p.write_register(0x212D, 0x01);
+    let (sub, _) = p.render_sub_scanline(0);
+    assert_eq!(sub[8].direct, Some(0b11100), "and on the sub screen");
+    p.bg_mode = 1;
+    assert!(p.render_scanline(0).direct.is_none(), "16 colours are not");
 }
 
 /// **A per-line window must mask a DIFFERENT span on each line** (ticket

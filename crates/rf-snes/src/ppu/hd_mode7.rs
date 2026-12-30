@@ -80,7 +80,7 @@ struct RowPlan {
     m: Mode7,
     /// Line `y + 1`'s registers when sub-rows may interpolate toward them.
     next: Option<Mode7>,
-    /// The row's CGRAM resolved to RGB at the row's brightness.
+    /// Every pixel value's RGB at the row's brightness.
     rgb: Vec<[u8; 3]>,
 }
 
@@ -93,25 +93,56 @@ struct SubRow {
     d_: i64,
     x0: i64,
     y0: i64,
-    /// `hofs - x0`, scaled by `d`.
-    dx: i64,
-    /// Screen y in 8.8 with `vofs - y0` folded in, scaled by `d`.
-    cy: i64,
+    /// `hofs - x0` and `vofs - y0`, wrapped, scaled by `d`.
+    org_x: i64,
+    org_y: i64,
+    /// Screen y in 8.8.
+    sy_fixed: i64,
+    /// This sub-row IS a hardware line, so its products lose their low six
+    /// bits as the hardware's do; the rows between lines keep them.
+    hardware: bool,
     screen_over: u8,
 }
 
-/// Registers, BG mode and forced-blank for visible row `y`, resolved the
-/// way the native composition resolves them (module doc).
-fn line_regs(ppu: &Ppu, y: u16) -> (Mode7, u8, bool) {
+/// [`crate::debug::mode7_origin`] for a value scaled by `d`.
+fn origin(v: i64, d: i64) -> i64 {
+    let wrapped = v.rem_euclid(1024 * d);
+    if v < 0 {
+        wrapped - 1024 * d
+    } else {
+        wrapped
+    }
+}
+
+/// What the sampler reads of one line's registers.
+struct LineRegs {
+    m: Mode7,
+    /// The line is drawn, and in BG mode 7.
+    mode7: bool,
+    direct_color: bool,
+}
+
+/// The registers for visible row `y`, resolved the way the native
+/// composition resolves them (module doc).
+fn line_regs(ppu: &Ppu, y: u16) -> LineRegs {
     let idx = usize::from(y) + 1;
     let state = if ppu.line_uses_completed(idx) {
         ppu.completed_line_state[idx]
     } else {
         ppu.line_state.get(idx).copied().flatten()
     };
-    state.map_or((ppu.mode7, ppu.bg_mode, ppu.forced_blank), |s| {
-        (s.mode7, s.bg_mode, s.forced_blank)
-    })
+    match state {
+        Some(s) => LineRegs {
+            m: s.mode7,
+            mode7: s.bg_mode == 7 && !s.forced_blank,
+            direct_color: s.direct_color,
+        },
+        None => LineRegs {
+            m: ppu.mode7,
+            mode7: ppu.bg_mode == 7 && !ppu.forced_blank,
+            direct_color: ppu.direct_color,
+        },
+    }
 }
 
 /// BGR555 to RGB888 at a master brightness. The same arithmetic as
@@ -134,9 +165,7 @@ fn bgr555_to_rgb(word: u16, brightness: u8) -> [u8; 3] {
 /// Do lines `y` and `y + 1` form one continuous ramp (module doc)?
 fn continuous(m0: &Mode7, m1: &Mode7, line: u16) -> bool {
     let centre = |m: &Mode7| {
-        let cy = i32::from(line) + i32::from(m.vofs) - i32::from(m.y0);
-        let cx = 128 * 256 + (i32::from(m.hofs) - i32::from(m.x0)) * 256;
-        let (vx, vy) = mode7_project(m, cx, cy);
+        let (vx, vy) = mode7_project(m, 128 * 256, i32::from(line));
         (vx >> 8, vy >> 8)
     };
     let (x0, y0) = centre(m0);
@@ -146,25 +175,33 @@ fn continuous(m0: &Mode7, m1: &Mode7, line: u16) -> bool {
 
 fn plan_rows(ppu: &Ppu, opts: HdMode7Options) -> Vec<RowPlan> {
     let visible = ppu.setini.visible_lines();
-    let regs: Vec<(Mode7, u8, bool)> = (0..visible).map(|y| line_regs(ppu, y)).collect();
-    let is_m7 = |r: &(Mode7, u8, bool)| r.1 == 7 && !r.2;
+    let regs: Vec<LineRegs> = (0..visible).map(|y| line_regs(ppu, y)).collect();
     (0..visible)
         .map(|y| {
             let i = usize::from(y);
-            let (m, ..) = regs[i];
-            let mode7 = is_m7(&regs[i]);
+            let LineRegs {
+                m,
+                mode7,
+                direct_color,
+            } = regs[i];
             let next = (mode7 && opts.perspective)
                 .then(|| regs.get(i + 1))
                 .flatten()
-                .filter(|r| is_m7(r))
-                .map(|r| r.0)
+                .filter(|r| r.mode7)
+                .map(|r| r.m)
                 .filter(|n| n.flip_x == m.flip_x && n.flip_y == m.flip_y)
                 .filter(|n| continuous(&m, n, y + 1));
             let rgb = if mode7 {
                 let (cgram, brightness) = ppu.line_palette(y);
-                cgram
-                    .iter()
-                    .map(|&w| bgr555_to_rgb(w, brightness))
+                (0..=255u8)
+                    .map(|i| {
+                        let word = if direct_color {
+                            super::bg::direct_color(i, 0)
+                        } else {
+                            cgram[usize::from(i)]
+                        };
+                        bgr555_to_rgb(word, brightness)
+                    })
                     .collect()
             } else {
                 Vec::new()
@@ -197,29 +234,36 @@ fn sub_row(plan: &RowPlan, row: usize, k: i64, d: i64) -> SubRow {
     } else {
         line * 256 + step
     };
-    let (vofs, y0) = (lerp(m.vofs, n.vofs), lerp(m.y0, n.y0));
+    let (x0, y0) = (lerp(m.x0, n.x0), lerp(m.y0, n.y0));
     SubRow {
         a: lerp(m.a, n.a),
         b: lerp(m.b, n.b),
         c: lerp(m.c, n.c),
         d_: lerp(m.d, n.d),
-        x0: lerp(m.x0, n.x0),
+        x0,
         y0,
-        dx: lerp(m.hofs, n.hofs) - lerp(m.x0, n.x0),
-        cy: sy_fixed * d + (vofs - y0) * 256,
+        org_x: origin(lerp(m.hofs, n.hofs) - x0, d),
+        org_y: origin(lerp(m.vofs, n.vofs) - y0, d),
+        sy_fixed,
+        hardware: k == 0,
         screen_over: m.screen_over,
     }
 }
 
 /// Project screen x (8.8, `sx_fixed`) through one sub-row; `d` as in
 /// [`SubRow`]. At `d`-weights of exactly one line this reduces to
-/// `debug::mode7_project` term for term (same truncating divides).
+/// `debug::mode7_project` term for term.
 fn project(s: &SubRow, sx_fixed: i64, d: i64) -> (i32, i32) {
-    let cx = sx_fixed * d + s.dx * 256;
-    let den = 256 * d * d;
-    let vx = (s.a * cx) / den + (s.b * s.cy) / den + s.x0 * 256 / d;
-    let vy = (s.c * cx) / den + (s.d_ * s.cy) / den + s.y0 * 256 / d;
-    ((vx >> 8) as i32, (vy >> 8) as i32)
+    let mask = if s.hardware { !0x3F } else { !0 };
+    let axis = |along: i64, across: i64, centre: i64| {
+        let v = ((along * s.org_x).div_euclid(d * d) & mask)
+            + ((across * s.org_y).div_euclid(d * d) & mask)
+            + ((across * s.sy_fixed).div_euclid(256 * d) & mask)
+            + (along * sx_fixed).div_euclid(256 * d)
+            + (centre * 256).div_euclid(d);
+        (v >> 8) as i32
+    };
+    (axis(s.a, s.b, s.x0), axis(s.c, s.d_, s.y0))
 }
 
 /// Fill output rows `first_row..` held in `chunk` (whole rows).

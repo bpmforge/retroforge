@@ -190,6 +190,21 @@ pub trait CoreSink {
     /// unchanged. A sink that WRAPS another must forward it explicitly.
     fn palette_scanline(&mut self, _y: u16, _palette: &[u16], _brightness: u8) {}
 
+    /// The dots of scanline `y` that name their colour directly instead of
+    /// an entry of the line's palette, sent before that line's
+    /// [`Self::video_scanline`] and only for a line that has any (ticket
+    /// W43-04).
+    ///
+    /// The SNES can read a 256-colour background's 8-bit pixel as
+    /// `BBGGGRRR` (fullsnes "Direct Color Mode"). That colour need not be
+    /// in CGRAM, so like [`Self::sub_scanline`]'s fixed colour it travels
+    /// as a BGR555 word beside the indexed pixels. `colors` is as long as
+    /// the line; `None` means the dot uses its palette index as usual.
+    ///
+    /// Defaulted to a no-op. A sink that WRAPS another must forward it
+    /// explicitly.
+    fn direct_color_scanline(&mut self, _y: u16, _colors: &[Option<u16>]) {}
+
     /// A block of interleaved audio samples produced since the last call.
     fn audio(&mut self, samples: &[i16]);
 

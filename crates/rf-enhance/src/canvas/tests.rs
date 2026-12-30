@@ -906,6 +906,7 @@ fn sub_px(layer: PixelLayer, index: u8) -> rf_core_api::SubPixel {
         op: rf_core_api::ColorMathOp::AddHalf,
         fixed: false,
         main_black: false,
+        direct: None,
     }
 }
 
@@ -1119,6 +1120,7 @@ fn sub_bundle(rows: u16, covered: impl Fn(u16) -> bool) -> rf_core_api::FrameBun
             op: ColorMathOp::AddHalf,
             fixed: !covered(y),
             main_black: false,
+            direct: None,
         };
         b.sub_scanline(y, &[dot; 8], 0);
         b.line_registers(y, &regs());

@@ -180,6 +180,10 @@ impl CoreSink for CountingSink<'_> {
         self.inner.sub_scanline(y, pixels, fixed_color);
     }
 
+    fn direct_color_scanline(&mut self, y: u16, colors: &[Option<u16>]) {
+        self.inner.direct_color_scanline(y, colors);
+    }
+
     /// Ticket W33-01: forwarded like the sub-screen, or the widescreen
     /// stitcher's per-line registers vanish at this seam.
     fn wants_line_registers(&self) -> bool {

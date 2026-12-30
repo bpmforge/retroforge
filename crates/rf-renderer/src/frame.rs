@@ -14,7 +14,7 @@ use rf_core_api::{
     ColorMathOp, CoreEvent, CoreSink, LineRegisters, OverlayPixel, PixelLayer, PpuPixel, SubPixel,
 };
 
-use crate::palette::{resolve_index, LinePalette};
+use crate::palette::{palette_index_to_rgb, resolve_index, LinePalette};
 
 /// NES visible frame width in pixels (nesdev.org/wiki/PPU_rendering: 256
 /// dots of visible output per scanline).
@@ -286,15 +286,13 @@ impl CoreSink for FrameBuffer {
                         .is_some_and(|sp| sp.op != ColorMathOp::None || sp.main_black);
                 mask[row * self.width + x] = pixel.layer == PixelLayer::Background(0) && !blended;
             }
-            let [r, g, b] = match (
-                palette,
-                sub.as_ref().and_then(|(s, f)| Some((s.get(x)?, *f))),
-            ) {
+            let [r, g, b] = match palette {
                 // Ticket W7-21: colour math, in BGR555, before brightness.
-                (Some(p), Some((sp, fixed_color))) => {
-                    p.rgb_with_math(pixel.palette_index, sp, fixed_color)
-                }
-                _ => resolve_index(pixel.palette_index, palette),
+                Some(p) => p.rgb_with_math(
+                    p.word(pixel, x, self.width),
+                    sub.as_ref().and_then(|(s, f)| Some((s.get(x)?, *f))),
+                ),
+                None => palette_index_to_rgb(pixel.palette_index),
             };
             let offset = row_start + x * 4;
             self.rgba[offset] = r;
@@ -323,6 +321,13 @@ impl CoreSink for FrameBuffer {
     fn sub_scanline(&mut self, y: u16, pixels: &[SubPixel], fixed_color: u16) {
         if let Some(slot) = self.subs.get_mut(usize::from(y)) {
             *slot = Some((pixels.to_vec(), fixed_color));
+        }
+    }
+
+    /// Ticket W43-04: row `y`'s direct colours, kept with its palette.
+    fn direct_color_scanline(&mut self, y: u16, colors: &[Option<u16>]) {
+        if let Some(Some(palette)) = self.palettes.get_mut(usize::from(y)) {
+            palette.direct = Some(colors.to_vec());
         }
     }
 
@@ -457,6 +462,7 @@ mod tests {
             op,
             fixed,
             main_black: false,
+            direct: None,
         };
         let mut fb = FrameBuffer::with_size(256, 224);
         fb.set_layer_capture(true);
@@ -771,6 +777,7 @@ mod variable_size_tests {
                     op,
                     fixed: false,
                     main_black: false,
+                    direct: None,
                 };
                 NES_WIDTH
             ]

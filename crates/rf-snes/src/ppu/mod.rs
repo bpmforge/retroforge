@@ -174,6 +174,10 @@ pub struct LineState {
     /// final 0 blanked every line of the picture.
     pub tm: u8,
     pub ts: u8,
+    /// `$2133` and `$2130` bit 0, both of which a game may change below a
+    /// split.
+    pub setini: SetIni,
+    pub direct_color: bool,
 }
 
 /// Every register a mid-line write can touch, snapshotted (ticket W7-15).
@@ -210,6 +214,7 @@ struct PpuRegs {
     obj_enabled: bool,
     ts: u8,
     setini: SetIni,
+    direct_color: bool,
     bgs: [BgLayer; 4],
 }
 
@@ -230,6 +235,7 @@ impl PpuRegs {
             obj_enabled: p.obj_enabled,
             ts: p.ts,
             setini: p.setini,
+            direct_color: p.direct_color,
             bgs: p.bgs,
         }
     }
@@ -249,6 +255,7 @@ impl PpuRegs {
         p.obj_enabled = self.obj_enabled;
         p.ts = self.ts;
         p.setini = self.setini;
+        p.direct_color = self.direct_color;
         p.bgs = self.bgs;
     }
 }
@@ -276,7 +283,6 @@ impl PpuRegs {
 #[derive(Debug, Clone, Copy)]
 struct LineScratch {
     regs: PpuRegs,
-    direct_color: bool,
     overscan_changed: bool,
     bgofs_latch: u8,
     bghofs_latch: u8,
@@ -288,7 +294,6 @@ impl LineScratch {
     fn capture(p: &Ppu) -> Self {
         Self {
             regs: PpuRegs::capture(p),
-            direct_color: p.direct_color,
             overscan_changed: p.overscan_changed,
             bgofs_latch: p.bgofs_latch,
             bghofs_latch: p.bghofs_latch,
@@ -302,7 +307,6 @@ impl LineScratch {
     /// vblank) and which the main screen therefore keeps.
     fn restore_keeping_limits(&self, p: &mut Ppu) {
         self.regs.apply(p);
-        p.direct_color = self.direct_color;
         p.overscan_changed = self.overscan_changed;
         p.bgofs_latch = self.bgofs_latch;
         p.bghofs_latch = self.bghofs_latch;
@@ -405,6 +409,9 @@ pub struct Scanline {
     /// Sprites the 32-per-line or 34-sliver limit suppressed. Same length
     /// as `pixels`; `opaque` is false where nothing was dropped.
     pub overlay: Vec<OverlayPixel>,
+    /// Direct color mode: per dot, the BGR555 colour of a BG1 pixel, `None`
+    /// for every other layer. `None` as a whole on an ordinary line.
+    pub direct: Option<Vec<Option<u16>>>,
 }
 
 /// One background layer's registers.
@@ -911,6 +918,8 @@ impl Ppu {
                 brightness: self.brightness,
                 tm,
                 ts: self.ts,
+                setini: self.setini,
+                direct_color: self.direct_color,
             });
         }
         let cgram = self.cgram;
@@ -1207,11 +1216,11 @@ impl Ppu {
             regs.apply(self);
         }
         let phase = self.hires_phase(bg::HiresPhase::Odd);
-        let mut out = self.render_scanline_live(line, phase, width);
+        let mut out = self.render_scanline_live(line, phase, width, true);
         for (dot, addr, value) in writes {
             self.write_register(addr, value);
             let phase = self.hires_phase(bg::HiresPhase::Odd);
-            let seg = self.render_scanline_live(line, phase, width);
+            let seg = self.render_scanline_live(line, phase, width, true);
             // Both are exactly WIDTH: `render_scanline_live` always
             // composes 256 dots, and the hires widening to 512 happens
             // afterwards in `render_scanline_hires`. So `dot` indexes
@@ -1222,6 +1231,14 @@ impl Ppu {
             if from < out.pixels.len() {
                 out.pixels[from..].copy_from_slice(&seg.pixels[from..]);
                 out.overlay[from..].copy_from_slice(&seg.overlay[from..]);
+                if out.direct.is_some() || seg.direct.is_some() {
+                    let len = out.pixels.len();
+                    let direct = out.direct.get_or_insert_with(|| vec![None; len]);
+                    match &seg.direct {
+                        Some(d) => direct[from..].copy_from_slice(&d[from..]),
+                        None => direct[from..].fill(None),
+                    }
+                }
             }
         }
         out
@@ -1264,6 +1281,8 @@ impl Ppu {
         self.brightness = state.brightness;
         self.obj_enabled = state.tm & 0x10 != 0;
         self.ts = state.ts;
+        self.setini = state.setini;
+        self.direct_color = state.direct_color;
         true
     }
 
@@ -1364,8 +1383,10 @@ impl Ppu {
         let main_phase = self.hires_phase(bg::HiresPhase::Odd);
         // The layer AND index: OBJ palettes 0-3 never take math (W7-21),
         // and only the index says which palette a sprite pixel used.
+        // "Force Main Screen Black" is not applied: it changes the dot's
+        // colour, not which layer `$2131` looks up.
         let main_pixels: Vec<(rf_core_api::PixelLayer, u8)> = self
-            .render_scanline_live(line, main_phase, width)
+            .render_scanline_live(line, main_phase, width, false)
             .pixels
             .iter()
             .map(|p| (p.layer, p.palette_index))
@@ -1377,6 +1398,10 @@ impl Ppu {
             bg.enabled = ts & (1 << i) != 0;
         }
         self.obj_enabled = ts & 0x10 != 0;
+        // `$212F` TSW is to the sub screen's windows what TS is to its
+        // layers (fullsnes "212Eh/212Fh - Window Area Main/Sub Screen
+        // Disable").
+        self.windows.main_mask = self.windows.sub_mask;
         // The SUB screen owns the EVEN half-dot of every pair on a
         // true-hires line, so its backgrounds are fetched from the even
         // 512-columns. On any other line this is `None` and the fetch is
@@ -1385,7 +1410,7 @@ impl Ppu {
         let phase = self.hires_phase(bg::HiresPhase::Even);
         // The sub screen feeds colour math, which is a 256-space
         // per-dot operation; widening is a main-screen concern.
-        let composed = self.render_scanline_live(line, phase, width);
+        let composed = self.render_scanline_live(line, phase, width, false);
 
         let math = self.color_math;
         let windows = self.windows;
@@ -1446,6 +1471,7 @@ impl Ppu {
                     // clear, hardware uses the fixed colour.
                     fixed,
                     main_black,
+                    direct: composed.direct.as_ref().and_then(|d| d[x]),
                 }
             })
             .collect();
@@ -1477,13 +1503,13 @@ impl Ppu {
     /// the same dot.
     #[must_use]
     pub fn hires_sub_pixels(
-        line: &[PpuPixel],
+        line: &Scanline,
         sub: &[rf_core_api::SubPixel],
     ) -> Vec<rf_core_api::SubPixel> {
         use rf_core_api::{ColorMathOp, SubPixel};
         let mut out = Vec::with_capacity(sub.len() * 2);
         for (x, sp) in sub.iter().enumerate() {
-            let Some(main) = line.get(x * 2 + 1) else {
+            let Some(main) = line.pixels.get(x * 2 + 1) else {
                 break;
             };
             let left = if sp.main_black {
@@ -1496,6 +1522,7 @@ impl Ppu {
                 SubPixel {
                     palette_index: main.palette_index,
                     layer: main.layer,
+                    direct: line.direct.as_ref().and_then(|d| d[x * 2 + 1]),
                     ..*sp
                 }
             };
@@ -1750,16 +1777,37 @@ impl Ppu {
             });
             overlay.push(main.overlay[x]);
         }
+        // Interleaved like the pixels: the sub screen's dot, then the main's.
+        let any_direct = main.direct.is_some() || sub.iter().any(|sp| sp.direct.is_some());
+        let direct = any_direct.then(|| {
+            (0..width)
+                .flat_map(|x| {
+                    let left = sub.get(x).and_then(|sp| sp.direct);
+                    [left, main.direct.as_ref().and_then(|d| d[x])]
+                })
+                .collect()
+        });
 
-        Scanline { pixels, overlay }
+        Scanline {
+            pixels,
+            overlay,
+            direct,
+        }
     }
 
     /// Compose one scanline from the live registers.
     ///
     /// `y` here is the **hardware scanline** (1-224), not a 0-based row —
     /// see [`Ppu::render_scanline`], which is the only caller and does the
-    /// conversion.
-    fn render_scanline_live(&mut self, y: u16, phase: bg::HiresPhase, width: usize) -> Scanline {
+    /// conversion. `clip` applies `$2130`'s "Force Main Screen Black",
+    /// which only the main screen's own picture wants.
+    fn render_scanline_live(
+        &mut self,
+        y: u16,
+        phase: bg::HiresPhase,
+        width: usize,
+        clip: bool,
+    ) -> Scanline {
         let backdrop = PpuPixel {
             palette_index: 0,
             layer: PixelLayer::Backdrop,
@@ -1781,49 +1829,37 @@ impl Ppu {
             // Forced blank shows the backdrop and, importantly, does NOT
             // evaluate sprites — so the limit flags do not accumulate
             // while the screen is off.
-            return Scanline { pixels, overlay };
+            return Scanline {
+                pixels,
+                overlay,
+                direct: None,
+            };
         }
 
         let bg_pixels = bg::render_backgrounds(self, y, phase, width, self.widen_mask.bg);
-        // Mode 7 replaces BG1 entirely: its "tilemap" is an affine
-        // transform, so it is rendered by its own module and injected as
-        // BG1's contribution rather than fetched through the tile path.
-        //
-        // Density 1 — hardware. Law 6: Accuracy Mode is the reference and
-        // HD-Mode-7 is an opt-in overlay, so nothing on this path can
-        // reach for a higher density.
-        let mode7_line = (self.bg_mode == 7).then(|| mode7::render_scanline(self, y, 1, width));
         let objs = obj::render_objects(self, y, width, self.widen_mask.obj);
         self.range_over |= objs.range_over;
         self.time_over |= objs.time_over;
 
+        // Only a 256-colour layer can be direct color: BG1 in modes 3, 4, 7.
+        let mut direct =
+            (self.direct_color && matches!(self.bg_mode, 3 | 4 | 7)).then(|| vec![None; width]);
+
         for x in 0..width {
-            if let Some(line) = &mode7_line {
-                if let Some(index) = line[x] {
-                    pixels[x] = PpuPixel {
-                        palette_index: index,
-                        layer: PixelLayer::Background(0),
-                        sprite_id: None,
-                        priority: 0,
-                    };
-                }
-                // Sprites still compose over mode 7.
-                if let Some((index, id)) = objs.pixels[x] {
-                    pixels[x] = PpuPixel {
-                        palette_index: index,
-                        layer: PixelLayer::Sprite,
-                        sprite_id: Some(id),
-                        priority: objs.priority[x],
-                    };
-                }
-            } else if let Some(p) = self.compose(x, &bg_pixels, &objs) {
+            if let Some(p) = self.compose(x, &bg_pixels, &objs) {
                 pixels[x] = p;
             }
             // Colour math's "clip main screen to black" IS expressible on
             // an indexed path, because black is palette index 0. The
             // add/sub blend is not — see the window module doc.
-            if self.color_math.clip_to_black(self.window_hit(5, x)) {
+            if clip && self.color_math.clip_to_black(self.window_hit(5, x)) {
                 pixels[x] = backdrop;
+            }
+            if let Some(direct) = &mut direct {
+                if pixels[x].layer == PixelLayer::Background(0) {
+                    let palette = bg_pixels.layers[0].palette[x];
+                    direct[x] = Some(bg::direct_color(pixels[x].palette_index, palette));
+                }
             }
 
             if let Some(dropped) = objs.dropped[x] {
@@ -1840,7 +1876,11 @@ impl Ppu {
             }
         }
 
-        Scanline { pixels, overlay }
+        Scanline {
+            pixels,
+            overlay,
+            direct,
+        }
     }
 
     /// Resolve one x against the mode's priority order.
@@ -1969,6 +2009,9 @@ fn slot_order(bg_mode: u8, bg3_priority: bool) -> Vec<Slot> {
         ],
         // Mode 6 has BG1 only.
         6 => vec![Obj(3), Bg(0, 1), Obj(2), Obj(1), Bg(0, 0), Obj(0)],
+        // Mode 7: BG1 has no priority bit; BG2 exists with EXTBG only
+        // (fullsnes "Background Priority Chart").
+        7 => vec![Obj(3), Obj(2), Bg(1, 1), Obj(1), Bg(0, 0), Obj(0), Bg(1, 0)],
         // Mode 0: four 2bpp layers, BG3/BG4 behind BG1/BG2.
         _ => vec![
             Obj(3),

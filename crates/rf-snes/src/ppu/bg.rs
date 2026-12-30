@@ -57,6 +57,22 @@ pub struct BgScanline {
     pub pixels: [Option<u8>; MAX_WIDTH],
     /// The tilemap priority bit of whatever produced that pixel.
     pub priority: [u8; MAX_WIDTH],
+    /// The tilemap's 3-bit palette number behind that pixel. A 256-colour
+    /// layer only uses it in direct color mode ([`direct_color`]).
+    pub palette: [u8; MAX_WIDTH],
+}
+
+/// The BGR555 colour of `pixel` in direct color mode (fullsnes "Direct
+/// Color Mode": the pixel is `BBGGGRRR` and the tile's palette number
+/// supplies one lower bit each as `bgr`, "together they are forming a 15bit
+/// color BBb00:GGGg0:RRRr0"). Mode 7 has no palette numbers: pass 0.
+#[must_use]
+pub fn direct_color(pixel: u8, palette: u8) -> u16 {
+    let (c, p) = (u16::from(pixel), u16::from(palette));
+    let red = (c & 0x07) << 2 | (p & 1) << 1;
+    let green = (c >> 3 & 0x07) << 2 | (p >> 1 & 1) << 1;
+    let blue = (c >> 6) << 3 | (p >> 2 & 1) << 2;
+    red | green << 5 | blue << 10
 }
 
 impl Default for BgScanline {
@@ -64,6 +80,7 @@ impl Default for BgScanline {
         Self {
             pixels: [None; MAX_WIDTH],
             priority: [0; MAX_WIDTH],
+            palette: [0; MAX_WIDTH],
         }
     }
 }
@@ -185,6 +202,9 @@ pub fn render_backgrounds(
     width: usize,
     widen: [bool; 4],
 ) -> BgScanlines {
+    if ppu.bg_mode == 7 {
+        return render_mode7(ppu, y, width);
+    }
     let mut out = BgScanlines::default();
     let depths = bit_depths(ppu.bg_mode);
     for (bg, &depth) in depths.iter().enumerate() {
@@ -203,6 +223,39 @@ pub fn render_backgrounds(
                 widen: widen[bg],
             },
         );
+    }
+    out
+}
+
+/// Mode 7's layers: BG1 is the transformed plane, and with `$2133` bit 6
+/// (EXTBG) BG2 is the same plane "with bit7 treated as priority bit (and
+/// only lower 7bit used as BG2 pixel color)" (fullsnes "EXTBG").
+///
+/// Density 1 — hardware. Law 6: HD Mode 7 is an opt-in overlay, so nothing
+/// on this path can reach for a higher density. The widen mask is not
+/// consulted: a wider line only projects more of the same plane.
+fn render_mode7(ppu: &Ppu, y: u16, width: usize) -> BgScanlines {
+    let mut out = BgScanlines::default();
+    let pad = width.saturating_sub(WIDTH) / 2;
+    for bg in 0..=usize::from(ppu.setini.extbg) {
+        if !ppu.bgs[bg].enabled {
+            continue;
+        }
+        let line = super::mode7::render_scanline(ppu, ppu.mosaic.snap_line(bg, y), 1, width);
+        let layer = &mut out.layers[bg];
+        for x in 0..width {
+            // Mosaic blocks count from the left edge of the 256-dot picture.
+            let block = (x + MAX_WIDTH - pad) % ppu.mosaic.block(bg);
+            let Some(pixel) = line[x.saturating_sub(block)] else {
+                continue;
+            };
+            if bg == 0 {
+                layer.pixels[x] = Some(pixel);
+            } else if pixel & 0x7F != 0 {
+                layer.pixels[x] = Some(pixel & 0x7F);
+                layer.priority[x] = pixel >> 7;
+            }
+        }
     }
     out
 }
@@ -299,7 +352,7 @@ fn render_layer(
             bg_index,
             (sx as u16).wrapping_mul(scale).wrapping_add(half_dot),
         );
-        let my = ppu.mosaic.snap(bg_index, y);
+        let my = ppu.mosaic.snap_line(bg_index, y);
         let world_x = mx.wrapping_add(hofs);
         let world_y = my.wrapping_add(vofs);
 
@@ -341,6 +394,7 @@ fn render_layer(
             };
             out.pixels[x] = Some(index);
             out.priority[x] = priority;
+            out.palette[x] = palette;
         }
     }
     out

@@ -711,7 +711,7 @@ impl SnesCore {
                 // half-dots of `line`; math acts on both halves, so the
                 // sink gets one entry per half-dot.
                 let (sub, fixed_color) = self.system.bus.ppu.render_sub_scanline(y);
-                let halves = crate::ppu::Ppu::hires_sub_pixels(&line.pixels, &sub);
+                let halves = crate::ppu::Ppu::hires_sub_pixels(&line, &sub);
                 sink.sub_scanline(y, &halves, fixed_color);
             } else if (line.pixels.len() == crate::ppu::WIDTH || wide_line)
                 && self.system.bus.ppu.line_color_math_active(y)
@@ -725,6 +725,9 @@ impl SnesCore {
                     self.system.bus.ppu.render_sub_scanline(y)
                 };
                 sink.sub_scanline(y, &sub, fixed_color);
+            }
+            if let Some(direct) = &line.direct {
+                sink.direct_color_scanline(y, direct);
             }
             if wide_line {
                 let pad = line.pixels.len().saturating_sub(crate::ppu::WIDTH) / 2;

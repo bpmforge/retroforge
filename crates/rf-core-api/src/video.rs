@@ -112,6 +112,11 @@ pub struct SubPixel {
     /// index 0 resolves to CGRAM[0], which need not be black — so the
     /// renderer is told rather than left to guess.
     pub main_black: bool,
+    /// The BGR555 colour itself, for a pixel that does not look one up:
+    /// SNES direct color, where a 256-colour background's 8-bit pixel IS
+    /// the colour (see [`crate::CoreSink::direct_color_scanline`]).
+    /// `palette_index` still holds the raw pixel.
+    pub direct: Option<u16>,
 }
 
 /// One scanline's sub-screen, as [`crate::CoreSink::sub_scanline`] delivered

@@ -62,6 +62,7 @@ fn none_sub() -> SubPixel {
         op: ColorMathOp::None,
         fixed: false,
         main_black: false,
+        direct: None,
     }
 }
 
@@ -106,6 +107,7 @@ fn fog_sub(base_palette: u8, period: usize, op: ColorMathOp, share: f32) -> Vec<
                 op: this_op,
                 fixed: false,
                 main_black: false,
+                direct: None,
             });
         }
     }

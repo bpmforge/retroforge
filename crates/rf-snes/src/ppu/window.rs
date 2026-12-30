@@ -346,10 +346,25 @@ impl Mosaic {
     /// broken implementation.
     #[must_use]
     pub fn snap(&self, bg: usize, v: u16) -> u16 {
-        if self.size <= 1 || self.enable & (1 << bg) == 0 {
-            return v;
+        v - (v % self.block(bg) as u16)
+    }
+
+    /// [`Self::snap`] for a hardware scanline. The picture starts on line
+    /// 1, and "vertically, the first block is located on the top of the TV
+    /// screen" (fullsnes "2106h - MOSAIC").
+    #[must_use]
+    pub fn snap_line(&self, bg: usize, line: u16) -> u16 {
+        line - line.saturating_sub(1) % self.block(bg) as u16
+    }
+
+    /// `bg`'s mosaic block size in dots: 1 when mosaic is off for it.
+    #[must_use]
+    pub fn block(&self, bg: usize) -> usize {
+        if self.enable & (1 << bg) == 0 {
+            1
+        } else {
+            usize::from(self.size.max(1))
         }
-        v - (v % u16::from(self.size))
     }
 }
 

@@ -177,8 +177,7 @@ pub fn render_scanline(
     let pad = (out_width.saturating_sub(super::WIDTH) / 2) as i32;
     let mut out = Vec::with_capacity(width as usize);
 
-    let sy = if m.flip_y { 255 - y } else { y };
-    let cy = i32::from(sy) + i32::from(m.vofs) - i32::from(m.y0);
+    let sy = i32::from(if m.flip_y { 255 - y } else { y });
 
     for i in 0..width {
         // Sub-pixel stepping: at density 1 this is exactly the integer
@@ -193,28 +192,17 @@ pub fn render_scanline(
         // Shift into 256-space so the centre projects exactly as it does
         // at 256 and the extra columns extend the plane either side.
         let sx_fixed = (sx_num * 256) / samples_per_pixel as i32 - pad * 256;
-        let cx_fixed = sx_fixed + ((i32::from(m.hofs) - i32::from(m.x0)) * 256);
 
-        // **The products are computed in i64, and that is a fix, not a
-        // widening for tidiness.** `a` and `c` are 8.8 signed (up to
-        // +-32767) and `cx_fixed` carries `(hofs - x0) * 256`, so a
-        // perfectly ordinary matrix overflows i32: Perspective's line 0
-        // presents a = 20480 (80.0) with x0 = 512 and hofs = 0, giving
-        // cx_fixed = -131072 and a product of -2,684,354,560 — past
-        // i32::MIN, and a debug-build PANIC on registers the ROM is
-        // entitled to set.
-        //
-        // Nothing visible changes. Every sample that overflowed lands
-        // outside the 0..1024 playfield whether the product wraps or is
-        // exact, so screen-over resolves it to transparent either way;
-        // RotZoom, Perspective and StarWars all hash byte-identically
-        // before and after. It was a latent crash, not a wrong picture,
-        // which is why a release build never noticed and the goldens
-        // could be pinned over it.
+        // **The per-dot product is computed in i64, and that is a fix, not
+        // a widening for tidiness.** `a` and `c` are 8.8 signed (up to
+        // +-32767) and `sx_fixed` is 8.8 as well, so an ordinary matrix
+        // comes within a factor of the i32 range, and a widened line goes
+        // past it: a debug-build PANIC on registers the ROM is entitled to
+        // set.
         // Ticket W13-02c: ONE implementation of the matrix multiply,
         // shared with the debugger's camera trapezoid, so the outline a
         // viewer draws cannot disagree with the picture drawn here.
-        let (vx, vy) = crate::debug::mode7_project(m, cx_fixed, cy);
+        let (vx, vy) = crate::debug::mode7_project(m, sx_fixed, sy);
 
         out.push(sample(ppu, vx >> 8, vy >> 8));
     }

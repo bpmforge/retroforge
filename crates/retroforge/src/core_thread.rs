@@ -1645,6 +1645,14 @@ impl rf_core_api::CoreSink for FanoutSink<'_> {
         }
     }
 
+    /// Ticket W43-04: with the palette it belongs to.
+    fn direct_color_scanline(&mut self, y: u16, colors: &[Option<u16>]) {
+        self.frame.direct_color_scanline(y, colors);
+        if let Some(layers) = self.layers.as_mut() {
+            layers.direct_color_scanline(y, colors);
+        }
+    }
+
     fn overlay_scanline(&mut self, y: u16, pixels: &[rf_core_api::OverlayPixel]) {
         self.frame.overlay_scanline(y, pixels);
         if let Some(buffer) = self.overlay.as_deref_mut() {
