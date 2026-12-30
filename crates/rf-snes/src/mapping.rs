@@ -731,6 +731,19 @@ pub fn rom_offset(
     }
 }
 
+/// From this ROM size on, a LoROM board has ROM, not save RAM, in the upper
+/// half of the save RAM banks.
+const SPLIT_SAVE_BANK_ROM: usize = 2 * 1024 * 1024;
+
+/// Whether a LoROM board that has save RAM answers here with it. fullsnes
+/// "SNES Memory Map": "LoROM ---> SRAM at 70h-7Dh,F0h-FFh:0000h-7FFFh". The
+/// small boards do not decode A15 there, so below 2 MiB the whole bank is
+/// save RAM (W43-10; docs/TESTING.md has the measurement).
+#[must_use]
+pub const fn lorom_save_ram(bank: u8, offset: u16, rom_len: usize) -> bool {
+    matches!(bank, 0x70..=0x7D | 0xF0..=0xFF) && (offset < 0x8000 || rom_len < SPLIT_SAVE_BANK_ROM)
+}
+
 /// Resolve a 24-bit address.
 ///
 /// `rom_len` and `sram_len` shape the mirroring; a zero `sram_len` means
@@ -774,11 +787,14 @@ pub fn map(mode: SnesMapMode, bank: u8, offset: u16, rom_len: usize, sram_len: u
         // is checked first for `$C0-$FF`.
         SnesMapMode::LoRom | SnesMapMode::Sdd1 => {
             // Save RAM, checked before the ROM arm, which would otherwise
-            // claim the whole bank. fullsnes "SNES Memory Map": "LoROM --->
-            // SRAM at 70h-7Dh,F0h-FFh:0000h-7FFFh".
-            let save_bank = matches!(bank, 0x70..=0x7D | 0xF0..=0xFF);
-            if save_bank && offset < 0x8000 && sram_len > 0 {
-                let index = (usize::from(bank & 0x0F) << 15) | usize::from(offset);
+            // claim the whole bank.
+            if sram_len > 0 && lorom_save_ram(bank, offset, rom_len) {
+                let bank_shift = if rom_len < SPLIT_SAVE_BANK_ROM {
+                    16
+                } else {
+                    15
+                };
+                let index = (usize::from(bank & 0x0F) << bank_shift) | usize::from(offset);
                 return Target::Sram(index % sram_len);
             }
             if rom_len == 0 {

@@ -11879,13 +11879,45 @@ Four rules came out of it:
 | HD Mode 7 rounds its products as the console does only at the console's own density. Finer rows all follow the exact transform: rounding only the ones that are console lines gave the track in F-Zero a fringe | `finer_rows_follow_one_exact_slope` |
 | A frame step sends the rows of its own picture and no others. A DMA can run from vblank into the next picture (43% of Star Fox's frames); the rows it passes there wait for the next step. Sent early they replaced the top of the picture, and the app, which takes the last row sent as the height, cut it to those few | `hdma::a_frame_step_sends_its_own_rows_only` |
 
+### Sound against the reference (W43-09, W43-10)
+
+846 retail SNES files ran for 40 seconds in both, Start pressed every five
+seconds. A second counts as sounding here when the mixed output swings, and
+in the reference, which shows a script no samples, when a voice with volume
+has a level in OUTX. 826 files agree to within three of the 40 seconds. The
+other 20 were looked at one by one, the reference run up to three times and
+with Start a few frames earlier or later:
+
+| Rule | Source | Tests (`rf_snes::tests`) |
+|---|---|---|
+| A new note has its first samples in the filter's window before the pitch counter runs, so with pitch 0 it holds them. Williams Arcade's Greatest Hits plays its effects through GAIN on such a note and was silent | measured | `dsp::a_note_with_pitch_zero_holds_its_first_sample` |
+| OUTX is bits 7-14 of the sample; it was half that | fullsnes "x9h - VxOUTX"; all 54 GAIN steps of the same game give the reference's value | `dsp::outx_has_the_upper_eight_of_fifteen_bits` |
+| Below 2 MiB of ROM, LoROM save RAM fills the banks `$70-$7D` and `$F0-$FF`, 64 KiB to the bank; from 2 MiB on, their upper half is ROM. PGA Tour Golf keeps its music switch at `$70:9CFA`, read ROM there, and its title music stopped. A beta of Equinox ignored Start for the same reason | measured with test cartridges of seven ROM and five RAM sizes; the boards are named on a forum (SHVC-1A3B-11 to -13) | `mapping::a_small_lorom_cartridge_has_save_ram_in_both_halves_of_the_bank` |
+
+Not faults of ours: the reference has no DSP-1 or ST010 program here, so
+Super Mario Kart, PowerFest 94, Suzuka 8 Hours, Michael Andretti's Indy Car
+Challenge and F1-ROC II are not comparable. Mega Man X, Rise of the Robots,
+RoboCop 3, Super Street Fighter II, Super Turrican and Wayne Gretzky take the
+press one screen earlier or later when it falls on a change of screens.
+HyperZone and Legend differ by quiet seconds.
+
 ### What is still open (W43-03, W43-04)
 
 The library check covers the first 50 seconds of each game with only Start
-pressed, pictures only. Later levels and sound were not compared, and a fault
-too small for its limit would not be listed.
+pressed. Later levels were not compared, and a fault too small for its limit
+would not be listed.
 
 - Top Gear 3000 needs the DSP-4, which is not emulated; the game is refused.
+- F1-ROC II needs the ST010, of which only the frame is emulated (W19-04): its
+  menus work, and its race has no road.
+- Work RAM is zero at power-on here and random in the reference. Paperboy 2
+  never writes `$0D9E` and reads it when Start is pressed on its title: with
+  zero the press stops the title and the next one leads into the game, with
+  any other value the game rides by itself and comes back to the player
+  screen. Neither is a fault.
+- A manual pad read during the automatic one takes a bit from it on the
+  console. College Football USA 97 does that and then sees a button nobody
+  pressed; here the automatic read is not disturbed.
 - Writes to CGRAM and OAM while the picture is drawn, and VRAM reads then,
   behave as in blanking. None of the listed games was traced to it.
 - `spc_mem_access_times`, `spc_smp` and `spc_dsp6` still report a failure.

@@ -129,23 +129,49 @@ fn save_ram_lands_where_each_map_puts_it_and_is_open_when_absent() {
         map(HiRom, 0x20, 0x6000, ROM_1M, 8192),
         Target::Sram(_)
     ));
-    // LoROM: banks $70-$7D and $F0-$FF below $8000, the same bytes in both.
+    // LoROM from 2 MiB: banks $70-$7D and $F0-$FF below $8000, the same bytes
+    // in both.
     // Big Sky Trooper looks for its save data at $F0.
     for sram_len in [8192, 512 * 1024] {
         for bank in 0x70..=0x7D {
-            let at = map(LoRom, bank, 0x1234, ROM_1M, sram_len);
+            let at = map(LoRom, bank, 0x1234, 2 * ROM_1M, sram_len);
             let want = (usize::from(bank - 0x70) * 0x8000 + 0x1234) % sram_len;
             assert_eq!(at, Target::Sram(want));
-            assert_eq!(map(LoRom, bank | 0x80, 0x1234, ROM_1M, sram_len), at);
+            assert_eq!(map(LoRom, bank | 0x80, 0x1234, 2 * ROM_1M, sram_len), at);
         }
     }
     assert!(matches!(
-        map(LoRom, 0xF0, 0x8000, ROM_1M, 8192),
+        map(LoRom, 0xF0, 0x8000, 2 * ROM_1M, 8192),
         Target::Rom(_)
     ));
     // With no save RAM, those windows must not alias onto something else.
-    assert_eq!(map(HiRom, 0x20, 0x6000, ROM_1M, 0), Target::Open);
-    assert_eq!(map(LoRom, 0x00, 0x6000, ROM_1M, 0), Target::Open);
+    assert_eq!(map(HiRom, 0x20, 0x6000, 2 * ROM_1M, 0), Target::Open);
+    assert_eq!(map(LoRom, 0x00, 0x6000, 2 * ROM_1M, 0), Target::Open);
+}
+/// Below 2 MiB the board does not decode A15 for the save RAM, so banks
+/// `$70-$7D` are save RAM in both halves (W43-10). PGA Tour Golf keeps its
+/// music switch at `$70:9CFA` and found ROM there.
+#[test]
+fn a_small_lorom_cartridge_has_save_ram_in_both_halves_of_the_bank() {
+    const K: usize = 1024;
+    let at = |bank, offset, rom, ram| map(LoRom, bank, offset, rom, ram);
+    for rom in [256 * K, 512 * K, ROM_1M, 1536 * K] {
+        for bank in [0x70, 0x77, 0x7D, 0xF0, 0xFF] {
+            assert_eq!(at(bank, 0x9CFA, rom, 2 * K), Target::Sram(0x4FA));
+            assert_eq!(at(bank, 0x9CFA, rom, 32 * K), Target::Sram(0x1CFA));
+        }
+        // More than a bank half: 64 KiB to the bank, in one piece.
+        assert_eq!(at(0x70, 0x8000, rom, 128 * K), Target::Sram(0x0_8000));
+        assert_eq!(at(0x71, 0x0000, rom, 128 * K), Target::Sram(0x1_0000));
+        assert_eq!(at(0x7D, 0xF000, rom, 128 * K), Target::Sram(0x1_F000));
+        // Without save RAM the bank is ROM as before.
+        assert!(matches!(at(0x70, 0x9CFA, rom, 0), Target::Rom(_)));
+    }
+    // From 2 MiB on the upper half is ROM.
+    for rom in [2 * ROM_1M, 3 * ROM_1M, 4 * ROM_1M] {
+        assert!(matches!(at(0x70, 0x9CFA, rom, 32 * K), Target::Rom(_)));
+        assert_eq!(at(0x71, 0x0000, rom, 128 * K), Target::Sram(0x0_8000));
+    }
 }
 
 /// WRAM banks must win over the cartridge range they sit inside.

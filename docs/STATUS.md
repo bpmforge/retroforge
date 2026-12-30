@@ -5416,3 +5416,10 @@ stories, 10 decisions).
 - **W43-06** (2026-12-30): outdated dependencies updated. wasmtime goes from
   47 to 36, the long-term line that still gets fixes and builds with Rust
   1.94. Workspace after all of W43: **4180 passing**, gate green.
+- **W43-09** (2026-12-30): a note with pitch 0 holds its first sample, which
+  gives Williams Arcade's Greatest Hits its sound; OUTX is no longer half its
+  value. Found by the first comparison of sound with the reference, 846
+  retail SNES files.
+- **W43-10** (2026-12-30): small LoROM cartridges have their save RAM in both
+  halves of its banks. PGA Tour Golf keeps its title music. Workspace:
+  **4183 passing**, gate green.
