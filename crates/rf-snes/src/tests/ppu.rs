@@ -1389,7 +1389,7 @@ fn the_sub_screen_owns_the_left_half_dot_and_main_the_right() {
     plain.bg_mode = 0; // any non-hires mode: gives the 256-dot main screen
     let main = plain.render_scanline(0);
     let mut subs = hires_ppu(5);
-    let (sub, _fixed) = subs.render_sub_scanline(1);
+    let (sub, _fixed) = subs.render_sub_scanline(0);
 
     assert_eq!(hires.pixels.len(), main.pixels.len() * 2);
     for x in 0..main.pixels.len() {
@@ -1408,6 +1408,115 @@ fn the_sub_screen_owns_the_left_half_dot_and_main_the_right() {
             }
         }
     }
+}
+
+/// Mode 5 with the same 4bpp BG1 on both screens: row `r` of every tile is
+/// solid colour `r + 1`, so a dot says which row it was fetched from.
+fn mode5_row_ppu(setini: u8) -> Ppu {
+    let mut p = Ppu::new();
+    p.forced_blank = false;
+    p.write_register(0x2105, 5);
+    p.write_register(0x2107, 0x10); // map at word $1000, all tile 0
+    p.write_register(0x212C, 0x01);
+    p.write_register(0x212D, 0x01);
+    p.write_register(0x2133, setini);
+    for tile in 0..2 {
+        for row in 0..8usize {
+            let colour = row as u8 + 1;
+            for plane in 0..4usize {
+                let at = tile * 32 + (plane / 2) * 16 + row * 2 + plane % 2;
+                p.vram[at] = if colour & (1 << plane) != 0 { 0xFF } else { 0 };
+            }
+        }
+    }
+    p
+}
+
+/// Ticket W43-02: both half-dots of a hi-res line come from the same row.
+/// The sub screen's used to come from the row below.
+#[test]
+fn both_screens_of_a_hires_line_show_the_same_row() {
+    let mut p = mode5_row_ppu(0);
+    for y in 0..16u16 {
+        let line = p.render_scanline(y);
+        // Row y of the picture is line y + 1.
+        let want = ((y + 1) % 8) as u8 + 1;
+        assert!(
+            line.pixels.iter().all(|px| px.palette_index == want),
+            "row {y} must be tile row {} across",
+            want - 1
+        );
+    }
+}
+
+/// Ticket W43-02: with `$2133` bit 0 a mode 5 background has 448 lines and
+/// each field shows every other one (nesdev "PPU registers", SETINI).
+#[test]
+fn an_interlaced_hires_background_shows_every_other_row_per_field() {
+    let mut p = mode5_row_ppu(0x01);
+    for field in [false, true] {
+        p.field = field;
+        for y in 0..16u16 {
+            let want = ((2 * (y + 1) + u16::from(field)) % 8) as u8 + 1;
+            let line = p.render_scanline(y);
+            assert!(
+                line.pixels.iter().all(|px| px.palette_index == want),
+                "row {y}, field {field}"
+            );
+            assert_eq!(
+                p.line_hires(y),
+                Some(crate::ppu::HiresLine {
+                    field: Some(u8::from(field))
+                })
+            );
+        }
+    }
+    // An ordinary mode keeps its rows whatever the interlace bit says.
+    p.write_register(0x2105, 1);
+    assert!(p.line_hires(0).is_none());
+    assert_eq!(p.render_scanline(0).pixels[0].palette_index, 2);
+}
+
+/// Ticket W43-02: a sprite at Y 0 starts on the picture's first row, because
+/// line V=YLOC collects the sprites of the line after it (fullsnes, OBJ
+/// overflow timing).
+#[test]
+fn a_sprite_starts_on_the_picture_row_its_y_names() {
+    let mut p = ppu_with_one_sprite_at(40);
+    for (top, rows) in [(0u8, 0..8u16), (100, 100..108)] {
+        p.oam[1] = top;
+        for y in 0..224 {
+            let shown = !sprite_dots(&p.render_scanline(y)).is_empty();
+            assert_eq!(shown, rows.contains(&y), "sprite at Y {top}, row {y}");
+        }
+    }
+}
+
+/// Ticket W43-02: `$2133` bits 0 and 1 together halve a sprite's height on
+/// screen, each field showing every other row of it (fullsnes "2133h").
+#[test]
+fn interlaced_sprites_are_half_as_tall_and_alternate_rows() {
+    let mut p = ppu_with_one_sprite_at(40);
+    // Row r of the character in colour 1 when r is even, 2 when it is odd.
+    for row in 0..8usize {
+        let at = (16 + row) * 2;
+        p.vram[at] = if row % 2 == 0 { 0xFF } else { 0 };
+        p.vram[at + 1] = if row % 2 == 0 { 0 } else { 0xFF };
+    }
+    p.write_register(0x2133, 0x03);
+    for field in [false, true] {
+        p.field = field;
+        for y in 0..8u16 {
+            let line = p.render_scanline(y);
+            let dots = sprite_dots(&line);
+            assert_eq!(dots.is_empty(), y >= 4, "row {y}");
+            for x in dots {
+                assert_eq!(line.pixels[x].palette_index & 0x0F, 1 + u8::from(field));
+            }
+        }
+    }
+    p.write_register(0x2133, 0x02); // without interlace the bit does nothing
+    assert!(!sprite_dots(&p.render_scanline(7)).is_empty());
 }
 
 /// The main screen's pixels are not altered by being interleaved —
@@ -2072,7 +2181,10 @@ fn widescreen_lines_keep_colour_math_at_their_own_width() {
             && wide[328..].iter().any(|s| s.op == ColorMathOp::Add),
         "colour math reaches the widened margins"
     );
-    assert!(!p.line_hires(0), "a widescreen line is not a hires line");
+    assert!(
+        p.line_hires(0).is_none(),
+        "a widescreen line is not a hires line"
+    );
 }
 
 // ---------------------------------------------------------------------

@@ -172,6 +172,11 @@ impl CoreSink for LayeredFrame {
         }
     }
 
+    /// Ticket W43-02: the main screen's dots, where `FrameBuffer` has them.
+    fn video_scanline_hires(&mut self, y: u16, pixels: &[PpuPixel], _field: Option<u8>) {
+        self.video_scanline(y, &crate::frame::centred_main_dots(pixels, self.width));
+    }
+
     /// Ticket W7-20: same as `FrameBuffer::palette_scanline`.
     fn palette_scanline(&mut self, y: u16, palette: &[u16], brightness: u8) {
         if let Some(slot) = self.palettes.get_mut(usize::from(y)) {

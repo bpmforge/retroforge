@@ -43,7 +43,7 @@
 //!   ticket's own escalation clause).
 use crate::core::CoreSink;
 use crate::event::CoreEvent;
-use crate::video::{LineRegisters, PixelLayer, PpuPixel, SubLine, SubPixel};
+use crate::video::{LineRegisters, PpuPixel, SubLine, SubPixel};
 
 /// One frame's worth of assembled [`CoreSink`] output, ready to cross a
 /// thread boundary via [`crate::triple_buffer`] (ARCHITECTURE §6).
@@ -152,13 +152,6 @@ impl Default for FrameBundle {
     }
 }
 
-const BLANK_PIXEL: PpuPixel = PpuPixel {
-    palette_index: 0,
-    layer: PixelLayer::Backdrop,
-    sprite_id: None,
-    priority: 0,
-};
-
 /// Accumulates one frame's worth of [`CoreSink`] output into a
 /// [`FrameBundle`] — the concrete answer to "the `FrameBundle` is
 /// assembled from `CoreSink` output by the app/enhancement side, not
@@ -191,7 +184,7 @@ impl FrameBundleBuilder {
         FrameBundleBuilder {
             width,
             height,
-            pixels: vec![BLANK_PIXEL; width as usize * height as usize],
+            pixels: vec![PpuPixel::BACKDROP; width as usize * height as usize],
             events: Vec::new(),
             capture_wide: false,
             sub: Vec::new(),
@@ -258,6 +251,24 @@ impl CoreSink for FrameBundleBuilder {
         let row_start = row * self.width as usize;
         let n = pixels.len().min(self.width as usize);
         self.pixels[row_start..row_start + n].copy_from_slice(&pixels[..n]);
+        // The sub-screen came first, at the line's full width. A widened
+        // line keeps the middle of it, as `Self::video_scanline_widened`
+        // keeps the middle of the line.
+        if let Some(Some(sub)) = self.sub.get_mut(row) {
+            let width = usize::from(self.width);
+            let pad = sub.pixels.len().saturating_sub(width) / 2;
+            sub.pixels.drain(..pad);
+            sub.pixels.truncate(width);
+        }
+    }
+
+    /// Ticket W43-02: the bundle is 256 dots wide, so it keeps the main
+    /// screen's, and what each of those is blended with.
+    fn video_scanline_hires(&mut self, y: u16, pixels: &[PpuPixel], _field: Option<u8>) {
+        if let Some(Some(sub)) = self.sub.get_mut(usize::from(y)) {
+            sub.pixels = sub.pixels.iter().skip(1).step_by(2).copied().collect();
+        }
+        self.video_scanline(y, &crate::video::hires_main_dots(pixels));
     }
 
     /// Deliberately a no-op, **not inherited silently** — spelled out here
@@ -287,20 +298,16 @@ impl CoreSink for FrameBundleBuilder {
         }
     }
 
-    /// Ticket W33-01: keep the line's sub-screen when capturing. A widened
-    /// line's sub-screen is `width + 2 * pad` dots long, the same shape as
-    /// the main line ([`Self::video_scanline_widened`] takes its middle), so
-    /// the console's own dots are the middle `width` here too.
+    /// Ticket W33-01: keep the line's sub-screen when capturing. It is as
+    /// long as the line that follows it, which says which of its dots are
+    /// the console's own.
     fn sub_scanline(&mut self, y: u16, pixels: &[SubPixel], fixed_color: u16) {
         if !self.capture_wide {
             return;
         }
-        let width = usize::from(self.width);
-        let pad = pixels.len().saturating_sub(width) / 2;
-        let middle = pixels.get(pad..pad + width).unwrap_or(pixels);
         if let Some(slot) = self.sub.get_mut(usize::from(y)) {
             *slot = Some(SubLine {
-                pixels: middle.to_vec(),
+                pixels: pixels.to_vec(),
                 fixed_color,
             });
         }

@@ -197,6 +197,24 @@ fn captured_sub_lines_are_cropped_to_the_consoles_own_dots_and_lines_are_kept() 
     assert_eq!(on.lines[1].map(|l| l.hofs[0]), Some(101));
 }
 
+/// Ticket W43-02: of a hi-res line the bundle keeps the main screen's dots,
+/// the right half of each pair, and what each of those is blended with.
+#[test]
+fn a_hires_line_keeps_the_main_screens_dots() {
+    let mut b = FrameBundleBuilder::new(4, 1);
+    b.set_capture_wide(true);
+    let subs: Vec<SubPixel> = (0..8).map(sub_px).collect();
+    let line: Vec<PpuPixel> = (0..8).map(pixel).collect();
+    b.sub_scanline(0, &subs, 0);
+    b.video_scanline_hires(0, &line, None);
+    let bundle = b.take(0);
+    let main: Vec<u8> = bundle.video.iter().map(|p| p.palette_index).collect();
+    assert_eq!(main, [1, 3, 5, 7]);
+    let sub = bundle.sub[0].as_ref().expect("captured");
+    let sub: Vec<u8> = sub.pixels.iter().map(|p| p.palette_index).collect();
+    assert_eq!(sub, [1, 3, 5, 7]);
+}
+
 #[test]
 fn a_taken_frames_sub_screen_does_not_leak_into_the_next() {
     let mut b = FrameBundleBuilder::new(4, 2);

@@ -118,6 +118,21 @@ pub trait CoreSink {
         self.video_scanline(y, pixels);
     }
 
+    /// A HI-RES scanline (ticket W43-02): `pixels` holds two half-dots for
+    /// each dot of the console's picture, the sub screen's on the left and
+    /// the main screen's on the right ([`crate::video::hires_main_dots`]).
+    /// `field` is `Some(0)` or `Some(1)` when the background also has twice
+    /// the lines and this frame shows the even or the odd ones.
+    ///
+    /// The default treats it as a plain [`Self::video_scanline`]. A sink
+    /// that keeps a frame at the console's own width overrides it, because
+    /// the first half of these pixels is only the left half of the picture.
+    /// A sink that WRAPS another must forward it explicitly.
+    fn video_scanline_hires(&mut self, y: u16, pixels: &[PpuPixel], field: Option<u8>) {
+        let _ = field;
+        self.video_scanline(y, pixels);
+    }
+
     /// One scanline's worth of overlay-only pixels (ticket W3-05a; see
     /// [`crate::video::OverlayPixel`]'s doc) — sprites the hardware
     /// per-scanline limit dropped, for a consumer that opted into drawing

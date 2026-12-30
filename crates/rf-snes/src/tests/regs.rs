@@ -339,6 +339,19 @@ fn slhv_latches_the_beam_and_the_counters_read_low_then_high() {
     assert_eq!(b.read(0x00_213D), 0x01);
 }
 
+/// `$213F` bit 7 is the field, which changes every frame whether or not the
+/// picture is interlaced (ticket W43-02).
+#[test]
+fn stat78_bit_7_is_the_interlace_field() {
+    let mut b = bus();
+    for frame in 0..4 {
+        b.timing.frame = frame;
+        let want = if frame % 2 == 0 { 0 } else { 0x80 };
+        assert_eq!(b.peek(0x00_213F) & 0x80, want, "peek, frame {frame}");
+        assert_eq!(b.read(0x00_213F) & 0x80, want, "read, frame {frame}");
+    }
+}
+
 /// STAT78 reports the latch flag once, resets the flip-flops, and says
 /// NTSC. `peek` must do none of that.
 #[test]

@@ -47,6 +47,16 @@ pub struct PpuPixel {
     pub priority: u8,
 }
 
+impl PpuPixel {
+    /// A dot nothing was drawn on.
+    pub const BACKDROP: Self = Self {
+        palette_index: 0,
+        layer: PixelLayer::Backdrop,
+        sprite_id: None,
+        priority: 0,
+    };
+}
+
 /// How colour math combines a [`SubPixel`] with the main-screen
 /// [`PpuPixel`] at the same x (ticket W7-16).
 ///
@@ -265,4 +275,13 @@ pub struct OverlayPixel {
     /// claims it, or an opaque background pixel outranks a
     /// behind-background dropped sprite) — never a sentinel palette index.
     pub opaque: bool,
+}
+
+/// The main screen's dots of a hi-res line
+/// ([`crate::CoreSink::video_scanline_hires`]): the right half of each
+/// pair. They line up with the 256-dot picture, so they stand for the line
+/// wherever a sink records one entry per dot.
+#[must_use]
+pub fn hires_main_dots(pixels: &[PpuPixel]) -> Vec<PpuPixel> {
+    pixels.iter().skip(1).step_by(2).copied().collect()
 }

@@ -5385,3 +5385,12 @@ stories, 10 decisions).
   debugger panel yet. Documented losses: cheat compare bytes, mirrored
   addresses fold, non-plain RA refs refused. Workspace: **4059 passing**,
   gate green.
+- **W43-02** (2026-12-29): a SNES hi-res line reaches the app whole. The
+  core sends it through its own sink call; the frame buffer keeps the
+  console-size picture (each pair of half-dots averaged) and a doubled one
+  that weaves both fields of an interlaced screen, which the app shows
+  whenever a frame has such a line. Also fixed on the way: the sub screen
+  of a hi-res line came from the row below, and every SNES sprite was drawn
+  one row too high. Checked dot for dot against Mesen on six interlaced
+  test programs (0 dots differ) and by eye on 15 games. `$213F` bit 7 is
+  the field. Workspace: **4110 passing**, gate green.

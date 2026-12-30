@@ -702,8 +702,8 @@ impl SnesCore {
             // sub-screen at the same width (it is not hires, even when it
             // is 512 dots long), or colour math silently drops on it.
             let hires_line = self.system.bus.ppu.line_hires(y);
-            let wide_line = width > crate::ppu::WIDTH && !hires_line;
-            if hires_line
+            let wide_line = width > crate::ppu::WIDTH && hires_line.is_none();
+            if hires_line.is_some()
                 && line.pixels.len() == 2 * crate::ppu::WIDTH
                 && self.system.bus.ppu.line_color_math_active(y)
             {
@@ -728,6 +728,13 @@ impl SnesCore {
             }
             if let Some(direct) = &line.direct {
                 sink.direct_color_scanline(y, direct);
+            }
+            if let Some(hires) = hires_line {
+                sink.video_scanline_hires(y, &line.pixels, hires.field);
+                // A dropped sprite is the main screen's: one entry per dot.
+                let dots: Vec<_> = line.overlay.iter().skip(1).step_by(2).copied().collect();
+                sink.overlay_scanline(y, &dots);
+                continue;
             }
             if wide_line {
                 let pad = line.pixels.len().saturating_sub(crate::ppu::WIDTH) / 2;

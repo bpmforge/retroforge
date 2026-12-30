@@ -841,6 +841,7 @@ impl SnesSystem {
         }
         if events.visible_line_started {
             let line = self.bus.timing.line;
+            self.bus.ppu.field = self.bus.timing.field();
             // Ticket W13-02h: one `Scanline` per visible line, carrying the
             // line it is about — the same payload contract rf-nes's own
             // `CoreEvent::Scanline` has.

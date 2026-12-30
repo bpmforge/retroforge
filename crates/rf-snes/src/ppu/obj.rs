@@ -188,13 +188,17 @@ pub fn render_objects(ppu: &Ppu, y: u16, width: usize, widen: bool) -> ObjScanli
     // --- range evaluation: at most 32 sprites intersect the line -------
     let mut in_range: Vec<Sprite> = Vec::with_capacity(MAX_SPRITES_PER_LINE);
     let mut range_dropped: Vec<Sprite> = Vec::new();
+    // `$2133` bit 1: "THE OBJ SEEMS REDUCED HALF VERTICALLY IN APPEARANCE"
+    // in the interlace mode (fullsnes "2133h"); each field shows every
+    // other row of it.
+    let half = ppu.setini.interlace && ppu.setini.obj_interlace;
     for step in 0..128u16 {
         let index = ((u16::from(first) + step) % 128) as u8;
         let mut s = decode_sprite(ppu, index);
         if convention {
             s.x = convention_sprite_x(s.x);
         }
-        if !intersects(&s, y) {
+        if !intersects(&s, y, half) {
             continue;
         }
         if in_range.len() < MAX_SPRITES_PER_LINE {
@@ -234,11 +238,11 @@ pub fn render_objects(ppu: &Ppu, y: u16, width: usize, widen: bool) -> ObjScanli
     out
 }
 
-fn intersects(s: &Sprite, y: u16) -> bool {
+fn intersects(s: &Sprite, y: u16, half: bool) -> bool {
     // Sprite Y wraps at 256, so one near the bottom reappears at the top.
     let top = u16::from(s.y);
     let dy = y.wrapping_sub(top) & 0xFF;
-    dy < s.height
+    dy < s.height >> u16::from(half)
 }
 
 fn draw_sprite(
@@ -253,7 +257,10 @@ fn draw_sprite(
     let pad = span.pad() as i16;
     let widen = span.widen;
     let row = {
-        let dy = y.wrapping_sub(u16::from(s.y)) & 0xFF;
+        let mut dy = y.wrapping_sub(u16::from(s.y)) & 0xFF;
+        if ppu.setini.interlace && ppu.setini.obj_interlace {
+            dy = dy * 2 + u16::from(ppu.field);
+        }
         if s.flip_y {
             s.height - 1 - dy
         } else {

@@ -178,6 +178,8 @@ pub struct LineState {
     /// split.
     pub setini: SetIni,
     pub direct_color: bool,
+    /// [`Ppu::field`] while this line was scanned.
+    pub field: bool,
 }
 
 /// Every register a mid-line write can touch, snapshotted (ticket W7-15).
@@ -215,6 +217,7 @@ struct PpuRegs {
     ts: u8,
     setini: SetIni,
     direct_color: bool,
+    field: bool,
     bgs: [BgLayer; 4],
 }
 
@@ -236,6 +239,7 @@ impl PpuRegs {
             ts: p.ts,
             setini: p.setini,
             direct_color: p.direct_color,
+            field: p.field,
             bgs: p.bgs,
         }
     }
@@ -256,6 +260,7 @@ impl PpuRegs {
         p.ts = self.ts;
         p.setini = self.setini;
         p.direct_color = self.direct_color;
+        p.field = self.field;
         p.bgs = self.bgs;
     }
 }
@@ -401,6 +406,15 @@ impl SetIni {
     }
 }
 
+/// What a sink needs to know about a hires line
+/// ([`rf_core_api::CoreSink::video_scanline_hires`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HiresLine {
+    /// The half of a 448-line background this frame shows, in modes 5 and 6
+    /// with interlace on.
+    pub field: Option<u8>,
+}
+
 /// One composed scanline: the accuracy-exact pixels, plus the
 /// overlay-only pixels for sprites the hardware limits dropped.
 #[derive(Debug, Clone)]
@@ -506,6 +520,10 @@ pub struct Ppu {
 
     /// `$2133` SETINI (ticket W7-06).
     pub setini: SetIni,
+    /// The interlace field being scanned, `false` for the first (`$213F` bit
+    /// 7). Set from the frame counter as each line starts, so it is not
+    /// saved.
+    pub field: bool,
     /// Set when `$2133` is written so the bus can push overscan into
     /// `Timing`, which owns the vblank boundary but not the register.
     pub overscan_changed: bool,
@@ -655,6 +673,7 @@ impl Ppu {
             mode7: mode7::Mode7::default(),
             ts: 0,
             setini: SetIni::default(),
+            field: false,
             overscan_changed: false,
             windows: window::Windows::default(),
             color_math: window::ColorMath::default(),
@@ -920,6 +939,7 @@ impl Ppu {
                 ts: self.ts,
                 setini: self.setini,
                 direct_color: self.direct_color,
+                field: self.field,
             });
         }
         let cgram = self.cgram;
@@ -980,20 +1000,24 @@ impl Ppu {
         }
     }
 
-    /// Whether visible row `y` composes as a true/pseudo-hires line (its
-    /// latched BG mode; SETINI's pseudo-hires bit as currently set). Ticket
-    /// W30-03 follow-up: a widescreen line and a hires line can both be 512
-    /// dots long, so the length alone cannot tell them apart.
+    /// How visible row `y` composes when it is a true/pseudo-hires line, by
+    /// its latched registers; `None` for an ordinary line. Ticket W30-03
+    /// follow-up: a widescreen line and a hires line can both be 512 dots
+    /// long, so the length alone cannot tell them apart.
     #[must_use]
-    pub fn line_hires(&self, y: u16) -> bool {
+    pub fn line_hires(&self, y: u16) -> Option<HiresLine> {
         let idx = usize::from(y + 1);
         let state = if self.line_uses_completed(idx) {
             self.completed_line_state[idx]
         } else {
             self.line_state.get(idx).copied().flatten()
         };
-        let mode = state.map_or(self.bg_mode, |s| s.bg_mode);
-        self.setini.hires_requested(mode)
+        let (mode, setini, field) = state.map_or((self.bg_mode, self.setini, self.field), |s| {
+            (s.bg_mode, s.setini, s.field)
+        });
+        setini.hires_requested(mode).then(|| HiresLine {
+            field: (setini.interlace && matches!(mode, 5 | 6)).then_some(u8::from(field)),
+        })
     }
 
     /// Line `y`'s palette and effective brightness (ticket W7-20), for
@@ -1283,6 +1307,7 @@ impl Ppu {
         self.ts = state.ts;
         self.setini = state.setini;
         self.direct_color = state.direct_color;
+        self.field = state.field;
         true
     }
 
@@ -1658,7 +1683,7 @@ impl Ppu {
             // earlier ones. That is the same reason `apply_line_state`
             // exists at all.
             let out = if self.setini.hires_requested(self.bg_mode) {
-                self.render_scanline_hires(line, composed)
+                self.render_scanline_hires(y, composed)
             } else {
                 composed
             };
@@ -1672,9 +1697,34 @@ impl Ppu {
         };
         let composed = self.compose_line_segmented(line, width);
         if self.setini.hires_requested(self.bg_mode) {
-            return self.render_scanline_hires(line, composed);
+            return self.render_scanline_hires(y, composed);
         }
         composed
+    }
+
+    /// Which half-dot `screen` fetches from, or `None` when this line is
+    /// not TRUE hires.
+    ///
+    /// **Only modes 5 and 6 take a phase**, and that is the whole point
+    /// of this function existing rather than reusing
+    /// [`SetIni::hires_requested`], which deliberately answers a
+    /// different question: "does this line emit 512 dots?" Both routes to
+    /// 512 answer yes, but only one of them changes the BG fetch.
+    ///
+    /// * **pseudo-hires** (`$2133` bit 3, any mode) — genuinely two
+    ///   independent 256-wide screens, interleaved. `None` for both.
+    /// * **true hires** (modes 5/6) — ONE 512-wide picture fetched at
+    ///   double rate, split across the two screens. `Even`/`Odd`.
+    ///
+    /// Collapsing the two is what made every mode-5 ROM render the 256
+    /// picture with its columns duplicated; see [`bg::HiresPhase`] for
+    /// the measurement.
+    fn hires_phase(&self, screen: bg::HiresPhase) -> bg::HiresPhase {
+        if matches!(self.bg_mode, 5 | 6) {
+            screen
+        } else {
+            bg::HiresPhase::None
+        }
     }
 
     /// Compose a 512-dot scanline for pseudo-hires and modes 5/6
@@ -1710,31 +1760,10 @@ impl Ppu {
     /// That is a deliberate narrowing: the fixed colour is a *colour
     /// math* input and this is the *picture* path, and law 4 forbids this
     /// crate from resolving either to RGB.
-    /// Which half-dot `screen` fetches from, or `None` when this line is
-    /// not TRUE hires.
     ///
-    /// **Only modes 5 and 6 take a phase**, and that is the whole point
-    /// of this function existing rather than reusing
-    /// [`SetIni::hires_requested`], which deliberately answers a
-    /// different question: "does this line emit 512 dots?" Both routes to
-    /// 512 answer yes, but only one of them changes the BG fetch.
-    ///
-    /// * **pseudo-hires** (`$2133` bit 3, any mode) — genuinely two
-    ///   independent 256-wide screens, interleaved. `None` for both.
-    /// * **true hires** (modes 5/6) — ONE 512-wide picture fetched at
-    ///   double rate, split across the two screens. `Even`/`Odd`.
-    ///
-    /// Collapsing the two is what made every mode-5 ROM render the 256
-    /// picture with its columns duplicated; see [`bg::HiresPhase`] for
-    /// the measurement.
-    fn hires_phase(&self, screen: bg::HiresPhase) -> bg::HiresPhase {
-        if matches!(self.bg_mode, 5 | 6) {
-            screen
-        } else {
-            bg::HiresPhase::None
-        }
-    }
-
+    /// `y` is the 0-based visible row, as [`Self::render_sub_scanline`] takes
+    /// it (ticket W43-02: given the hardware line, the sub screen's half-dots
+    /// came from the row below).
     fn render_scanline_hires(&mut self, y: u16, main: Scanline) -> Scanline {
         let (sub, _fixed_color) = self.render_sub_scanline(y);
         let width = main.pixels.len();
@@ -1837,7 +1866,11 @@ impl Ppu {
         }
 
         let bg_pixels = bg::render_backgrounds(self, y, phase, width, self.widen_mask.bg);
-        let objs = obj::render_objects(self, y, width, self.widen_mask.obj);
+        // Sprites are evaluated one line ahead: line V=YLOC collects the
+        // sprites of the next one (fullsnes "SNES PPU Interrupts, Events",
+        // "V=YLOC: too many OBJs in next line"; V=0 prefetches the first),
+        // so a sprite at Y 0 starts on the picture's first line, line 1.
+        let objs = obj::render_objects(self, y - 1, width, self.widen_mask.obj);
         self.range_over |= objs.range_over;
         self.time_over |= objs.time_over;
 

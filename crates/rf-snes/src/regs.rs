@@ -372,8 +372,8 @@ impl HvLatch {
     }
 
     /// `$213F` STAT78. Reading resets both flip-flops and the latch flag.
-    pub fn read_stat78(&mut self, pal: bool, open_bus: u8) -> u8 {
-        let v = self.peek_stat78(pal, open_bus);
+    pub fn read_stat78(&mut self, field: bool, pal: bool, open_bus: u8) -> u8 {
+        let v = self.peek_stat78(field, pal, open_bus);
         self.latched = false;
         self.h_second = false;
         self.v_second = false;
@@ -382,11 +382,14 @@ impl HvLatch {
 
     /// STAT78 without the read's side effects, for `peek`.
     #[must_use]
-    pub fn peek_stat78(&self, pal: bool, open_bus: u8) -> u8 {
-        // Bit 7 (interlace field) is not modelled: this core does not
-        // track fields. Bit 5 is PPU2 open bus. PPU2 version 3 — the
-        // value on every retail 5C78 after the earliest revision.
-        (u8::from(self.latched) << 6) | (open_bus & 0x20) | (u8::from(pal) << 4) | 0x03
+    pub fn peek_stat78(&self, field: bool, pal: bool, open_bus: u8) -> u8 {
+        // Bit 5 is PPU2 open bus. PPU2 version 3 — the value on every
+        // retail 5C78 after the earliest revision.
+        (u8::from(field) << 7)
+            | (u8::from(self.latched) << 6)
+            | (open_bus & 0x20)
+            | (u8::from(pal) << 4)
+            | 0x03
     }
 
     /// `$4201` WRIO write. Returns `true` when bit 7 went 1-to-0, which

@@ -613,6 +613,7 @@ impl SnesBus {
             0x213C => self.hv.h as u8,
             0x213D => self.hv.v as u8,
             0x213F => self.hv.peek_stat78(
+                self.timing.field(),
                 matches!(self.timing.region, crate::timing::Region::Pal),
                 self.ppu.open_bus2,
             ),
@@ -712,7 +713,8 @@ impl SnesBus {
             // $213F STAT78: reading resets the flip-flops and latch flag.
             0x213F => {
                 let pal = matches!(self.timing.region, crate::timing::Region::Pal);
-                self.hv.read_stat78(pal, self.ppu.open_bus2)
+                self.hv
+                    .read_stat78(self.timing.field(), pal, self.ppu.open_bus2)
             }
             // $4016/$4017 manual joypad read: each read shifts out one
             // bit, so this cannot be a pure read either. Ones follow the

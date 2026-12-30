@@ -354,6 +354,15 @@ fn render_layer(
         );
         let my = ppu.mosaic.snap_line(bg_index, y);
         let world_x = mx.wrapping_add(hofs);
+        // Interlace gives a true-hires background twice the lines, each
+        // field showing every other one, and "vertical BG scrolling is
+        // counted in half-pixels" then (fullsnes "Hires Notes"; nesdev
+        // "PPU registers", SETINI).
+        let my = if hires && ppu.setini.interlace {
+            my * 2 + u16::from(ppu.field)
+        } else {
+            my
+        };
         let world_y = my.wrapping_add(vofs);
 
         let entry = tilemap_entry(ppu, bg, world_x, world_y, tile_w, tile_h);

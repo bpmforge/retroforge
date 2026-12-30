@@ -28,7 +28,7 @@
 use rf_core_api::{FrameBundleBuilder, InputFrame, OverlayPixel};
 use rf_renderer::FrameBuffer;
 
-use crate::core_thread::{hd_mode7_frame, FanoutSink, HdMode7Frame};
+use crate::core_thread::{hd_mode7_frame, hires_frame, FanoutSink, ScaledFrame};
 use crate::stepper::EmuStepper;
 
 /// The most frames ahead the player can ask for.
@@ -42,7 +42,8 @@ pub struct SpecFrame {
     /// Per-row palettes of that frame (the SNES line palette table).
     pub line_palettes: Vec<Option<rf_renderer::LinePalette>>,
     /// The HD Mode 7 composite of that frame, when HD Mode 7 is on.
-    pub hd_mode7: Option<Box<HdMode7Frame>>,
+    pub hd_mode7: Option<Box<ScaledFrame>>,
+    pub hires: Option<Box<ScaledFrame>>,
     /// Ticket W36-06b: what the margin redraw needs of that frame.
     pub margin: SpecMargin,
 }
@@ -171,6 +172,7 @@ impl Speculator {
         let rgba = self.sink.to_vec();
         Some(SpecFrame {
             hd_mode7: hd_mode7_frame(shadow, &self.sink, &rgba),
+            hires: hires_frame(&self.sink, &rgba),
             line_palettes: self.sink.line_palettes().to_vec(),
             rgba,
             margin: SpecMargin {

@@ -220,6 +220,14 @@ impl Timing {
         }
     }
 
+    /// The interlace field, `false` for the first: it toggles at the start
+    /// of every frame, interlaced or not (fullsnes "H=1, V=0: toggle
+    /// interlace FIELD flag").
+    #[must_use]
+    pub fn field(&self) -> bool {
+        self.frame & 1 != 0
+    }
+
     /// Scanlines in a frame under the active region.
     #[must_use]
     pub fn lines_per_frame(&self) -> u16 {
