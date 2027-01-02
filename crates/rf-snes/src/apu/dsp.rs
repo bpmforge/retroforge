@@ -359,7 +359,9 @@ impl Envelope {
     /// The order of operations is the document's, and each numbered rule
     /// below is one of its four:
     ///
-    /// 1. the counter decides whether the level moves at all;
+    /// 1. the counter decides whether the level moves at all, and nothing
+    ///    else: the rules below look at the value of the next move in every
+    ///    sample (measured against the reference, W43-11);
     /// 2. Decay hands over to Sustain when the top 3 bits match `lll`;
     /// 3. Attack hands over to Decay when the new value exceeds `0x7FF`
     ///    **pre-clamp — negative values trigger it too**, which is the
@@ -389,10 +391,6 @@ impl Envelope {
             return;
         }
 
-        if !counter_fires(counter, rate) {
-            return;
-        }
-
         let e = i32::from(self.level);
         let next = match adjust {
             Adjust::FastAttack => e + 1024,
@@ -410,9 +408,12 @@ impl Envelope {
             Adjust::Direct(_) => unreachable!("handled above"),
         };
 
-        // Rule 4: save pre-clamp, then rule 1: store clamped.
+        // Rule 1: only the level waits for the counter. The rest looks at
+        // the value the next move would give, in every sample.
         self.pre_clamp = next.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-        self.level = next.clamp(0, i32::from(Self::MAX)) as i16;
+        if counter_fires(counter, rate) {
+            self.level = next.clamp(0, i32::from(Self::MAX)) as i16;
+        }
 
         match self.stage {
             // Rule 3. `next > 0x7FF` OR negative — a step that overflows
@@ -424,7 +425,7 @@ impl Envelope {
             }
             // Rule 2. "the upper 3 bits of E equal the Sustain Level".
             EnvelopeStage::Decay => {
-                if (self.level >> 8) as u8 == self.sustain_level {
+                if next >> 8 == i32::from(self.sustain_level) {
                     self.stage = EnvelopeStage::Sustain;
                 }
             }
@@ -509,6 +510,16 @@ pub fn interpolate(mode: Interpolation, history: &[i16; 4], fraction: u16) -> i1
     }
 }
 
+/// Samples between a key-on and the first sample of the note. This and
+/// [`BLOCK_LEFT`] are measured against the reference, which passes the timing
+/// tests of blargg's `spc_dsp6` (docs/TESTING.md, W43-11).
+const KEY_ON_DELAY: usize = 5;
+
+/// The DSP decodes 12 samples ahead and the filter's window holds 4 of them:
+/// when a voice has taken this many samples of a block, the DSP is done with
+/// the block and reads the header of the next one.
+const BLOCK_LEFT: usize = 8;
+
 /// One of the eight voices.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Voice {
@@ -554,11 +565,12 @@ pub struct Voice {
     history: [i16; 4],
     /// Current BRR block address.
     cursor: u16,
-    /// Position within the current block.
+    /// Position within the current block; before the first one, how many
+    /// samples of [`KEY_ON_DELAY`] have passed.
     index: usize,
     block: Option<BrrBlock>,
     prev: [i16; 2],
-    /// A block with the end flag was begun in this step
+    /// The decoder left a block with the end flag in this step
     /// ([`Self::take_end`]).
     ended: bool,
 }
@@ -584,11 +596,11 @@ impl Voice {
         self.envelope.key_off();
     }
 
-    /// Did the voice begin a block with the end flag since the last call?
-    /// Drives ENDX (`$7C`): "the bit is set at the START of decoding the BRR
-    /// block, not at the end", and once (fullsnes "7Ch - ENDX"), so a program
-    /// that clears it sees the next loop and not the rest of this one. Clay
-    /// Fighter 2 asks for the next piece of a sample by it (W43-04).
+    /// Did the decoder leave a block with the end flag since the last call?
+    /// Drives ENDX (`$7C`), once for each time: a program that clears it sees
+    /// the next loop and not the rest of this one. Clay Fighter 2 asks for the
+    /// next piece of a sample by it (W43-04). fullsnes "7Ch - ENDX" has the
+    /// bit set at the start of that block; the reference sets it at the end.
     fn take_end(&mut self) -> bool {
         std::mem::take(&mut self.ended)
     }
@@ -615,24 +627,47 @@ impl Voice {
         counter: u16,
         interp: Interpolation,
     ) -> i16 {
-        if self.block.is_none() && !self.keyed_on {
+        // The DSP reads the header of its block for every sample, and one
+        // that ends the note silences it from the next sample on.
+        let at_header = self.block.is_none() || self.index >= BLOCK_LEFT;
+        let ends = at_header && aram[usize::from(self.cursor) % aram.len()] & 0x03 == 0x01;
+        if self.block.is_none() {
             self.present = 0;
-            return 0;
-        }
-        // Advance the pitch counter; every overflow of the 12-bit
-        // fraction consumes one source sample.
-        let step = self.pitch & 0x3FFF;
-        let next = u32::from(self.pitch_counter) + u32::from(step);
-        let consumed = next >> 12;
-        self.pitch_counter = (next & 0x0FFF) as u16;
-        for _ in 0..consumed {
-            let s = self.next_raw(aram);
-            self.history.rotate_left(1);
-            self.history[3] = s;
+            if !self.keyed_on && self.index == 0 {
+                return 0;
+            }
+            if ends {
+                self.silence();
+            }
+            if self.index < KEY_ON_DELAY {
+                self.index += 1;
+                return 0;
+            }
+            // The window is full before the pitch counter runs, so with pitch
+            // 0 the note holds its first sample. A sound program can then play
+            // its own waveform through GAIN (W43-09).
+            for i in 0..self.history.len() {
+                self.history[i] = self.next_raw(aram);
+            }
+        } else {
+            // Advance the pitch counter; every overflow of the 12-bit
+            // fraction consumes one source sample.
+            let step = self.pitch & 0x3FFF;
+            let next = u32::from(self.pitch_counter) + u32::from(step);
+            let consumed = next >> 12;
+            self.pitch_counter = (next & 0x0FFF) as u16;
+            for _ in 0..consumed {
+                let s = self.next_raw(aram);
+                self.history.rotate_left(1);
+                self.history[3] = s;
+            }
         }
 
         self.envelope.step(counter);
         let level = i32::from(self.envelope.level);
+        if ends {
+            self.silence();
+        }
         if level == 0 {
             self.present = 0;
             return 0;
@@ -659,12 +694,6 @@ impl Voice {
     /// voices in the Release state" (fullsnes "7Ch - ENDX").
     fn next_raw(&mut self, aram: &[u8]) -> i16 {
         if self.block.is_none() || self.index >= 16 {
-            // Looked up when the last block is over, not when it begins: ENDX
-            // tells the program at its beginning, and what it then writes to
-            // `SRCN` is what plays next.
-            if self.block.is_some_and(|b| b.end) {
-                self.cursor = self.loop_addr;
-            }
             let mut raw = [0u8; 9];
             for (i, b) in raw.iter_mut().enumerate() {
                 *b = aram[usize::from(self.cursor.wrapping_add(i as u16)) % aram.len()];
@@ -672,18 +701,28 @@ impl Voice {
             let decoded = decode_brr(&raw, self.prev);
             self.prev = [decoded.samples[15], decoded.samples[14]];
             self.cursor = self.cursor.wrapping_add(9);
-            if decoded.end {
-                self.ended = true;
-                if !decoded.loops {
-                    self.silence();
-                }
-            }
             self.block = Some(decoded);
             self.index = 0;
         }
         let s = self.block.expect("just decoded").samples[self.index];
         self.index += 1;
+        if self.index == BLOCK_LEFT {
+            self.ended |= self.leave_block();
+        }
         s
+    }
+
+    /// The decoder is done with the block. After one with the end flag it goes
+    /// on at the loop address; says whether this was one.
+    fn leave_block(&mut self) -> bool {
+        let end = self
+            .block
+            .as_mut()
+            .is_some_and(|b| std::mem::take(&mut b.end));
+        if end {
+            self.cursor = self.loop_addr;
+        }
+        end
     }
 }
 
@@ -703,27 +742,17 @@ pub fn pmon_step(pitch: u16, prev_out: i16) -> u16 {
 /// Apply the 4-tap Gaussian kernel to a voice's sample window.
 ///
 /// The taps are read at four mirrored offsets into [`GAUSS`], which is
-/// how the hardware ROM is indexed. The result is shifted down by 11
-/// (rather than fullsnes's documented per-tap `SAR 10` then a final
-/// `SAR 1`) because summing first and shifting once is arithmetically
-/// identical when no intermediate term overflows 16 bits — fullsnes
-/// itself documents that overflow as a hardware **bug** on specific
-/// extreme BRR inputs ("some interpolation results will be +3FF8h
-/// instead of -4000h"), which this does not reproduce. Named here so it
-/// is not mistaken for full sample-exactness (FR-CORE-036 covers BRR
-/// decode; this specific overflow quirk is not modelled).
+/// how the hardware ROM is indexed. Each product is rounded by itself, to 16
+/// bits; the sum of the first three wraps and only the last addition is
+/// limited. Four samples of -$4000 therefore come out as +$3FF8, the hardware
+/// bug fullsnes lists under "4-Point Gaussian Interpolation" (W43-11).
 #[must_use]
 pub fn gaussian(history: &[i16; 4], fraction: u16) -> i16 {
     let f = usize::from(fraction >> 4) & 0xFF;
-    let t0 = i32::from(GAUSS[255 - f]);
-    let t1 = i32::from(GAUSS[511 - f]);
-    let t2 = i32::from(GAUSS[256 + f]);
-    let t3 = i32::from(GAUSS[f]);
-    let sum = t0 * i32::from(history[0])
-        + t1 * i32::from(history[1])
-        + t2 * i32::from(history[2])
-        + t3 * i32::from(history[3]);
-    (sum >> 11).clamp(-0x8000, 0x7FFF) as i16
+    let tap = |weight: usize, sample: i16| (i32::from(GAUSS[weight]) * i32::from(sample)) >> 10;
+    let first = tap(255 - f, history[0]) + tap(511 - f, history[1]) + tap(256 + f, history[2]);
+    let sum = i32::from(first as i16) + tap(f, history[3]);
+    (sum.clamp(-0x8000, 0x7FFF) >> 1) as i16
 }
 
 /// The shared noise generator: a 15-bit LFSR, as on hardware.
@@ -1617,7 +1646,7 @@ impl Dsp {
             }
 
             // S6: prepare the new VxOUTX. Not readable yet.
-            VStep::S6 => self.outx_pending[v] = (self.voices[v].last_output >> 8) as u8,
+            VStep::S6 => self.outx_pending[v] = (self.voices[v].last_output >> 7) as u8,
 
             // S7: ENDX becomes readable; prepare the new VxENVX.
             VStep::S7 => {
@@ -2038,6 +2067,11 @@ impl Dsp {
             };
             for p in &mut v.prev {
                 *p = i.i16()?;
+            }
+            // Before W43-11 a voice went to its loop address at the end of
+            // the block, so a state from then can still have that to do.
+            if v.index >= BLOCK_LEFT {
+                v.leave_block();
             }
         }
         self.noise.state = i.u16()?;

@@ -11811,7 +11811,7 @@ are right; which scale the console has was not measured.
 | An HDMA channel switched on mid-frame goes on from `$43x8`-`$43xA`; it moves a unit on its first line only if a channel was on at the start of the frame; one that has ended waits for the next frame | fullsnes "Starting HDMA midframe"; ten cases on a test cartridge, all bytes equal | `hdma` (mid-frame tests) |
 | The S-DD1's banks start at 0, 1, 2, 3 | measured | `sdd1::tests::after_reset_nothing_decompresses_and_the_rom_lies_in_order` |
 | The S-DD1's stream goes on in the byte after the header (fullsnes' `[src+1]` is a slip) | the shifts in the same formula, and Street Fighter Alpha 2's pictures | `sdd1::tests::the_stream_goes_on_in_the_byte_after_the_header` |
-| ENDX is set once, when a block with the end flag begins, with or without a loop | fullsnes "7Ch - ENDX" | `dsp::the_end_flag_comes_once_for_every_loop`, `dsp::a_sample_without_a_loop_sets_the_end_flag_too` |
+| ENDX is set once for every loop, and also at an end without one. When in the block: W43-11 below | fullsnes "7Ch - ENDX" | `dsp::the_end_flag_comes_twelve_samples_before_the_end`, `dsp::a_sample_without_a_loop_sets_the_end_flag_too` |
 | A new `SRCN` counts from the end of the block that is playing | fullsnes "BRR Samples" | `dsp::a_new_sample_number_counts_from_the_next_loop` |
 | Noise has no pitch, and ends with the sample beneath it | fullsnes "3Dh - NON" | `dsp::noise_ignores_the_pitch_and_ends_with_the_sample` |
 | Save RAM nobody has written holds `$FF`, not zeros, whose checksum is right | Big Sky Trooper | `mapping::new_save_ram_does_not_pass_for_a_save` |
@@ -11879,13 +11879,69 @@ Four rules came out of it:
 | HD Mode 7 rounds its products as the console does only at the console's own density. Finer rows all follow the exact transform: rounding only the ones that are console lines gave the track in F-Zero a fringe | `finer_rows_follow_one_exact_slope` |
 | A frame step sends the rows of its own picture and no others. A DMA can run from vblank into the next picture (43% of Star Fox's frames); the rows it passes there wait for the next step. Sent early they replaced the top of the picture, and the app, which takes the last row sent as the height, cut it to those few | `hdma::a_frame_step_sends_its_own_rows_only` |
 
+### Sound against the reference (W43-09 to W43-11)
+
+846 retail SNES files ran for 40 seconds in both, Start pressed every five
+seconds. A second counts as sounding here when the mixed output swings, and
+in the reference, which shows a script no samples, when a voice with volume
+has a level in OUTX. 826 files agree to within three of the 40 seconds. The
+other 20 were looked at one by one, the reference run up to three times and
+with Start a few frames earlier or later:
+
+| Rule | Source | Tests (`rf_snes::tests`) |
+|---|---|---|
+| A new note has its first samples in the filter's window before the pitch counter runs, so with pitch 0 it holds them. Williams Arcade's Greatest Hits plays its effects through GAIN on such a note and was silent | measured | `dsp::a_note_with_pitch_zero_holds_its_first_sample` |
+| OUTX is bits 7-14 of the sample; it was half that | fullsnes "x9h - VxOUTX"; all 54 GAIN steps of the same game give the reference's value | `dsp::outx_has_the_upper_eight_of_fifteen_bits` |
+| Below 2 MiB of ROM, LoROM save RAM fills the banks `$70-$7D` and `$F0-$FF`, 64 KiB to the bank; from 2 MiB on, their upper half is ROM. PGA Tour Golf keeps its music switch at `$70:9CFA`, read ROM there, and its title music stopped. A beta of Equinox ignored Start for the same reason | measured with test cartridges of seven ROM and five RAM sizes; the boards are named on a forum (SHVC-1A3B-11 to -13) | `mapping::a_small_lorom_cartridge_has_save_ram_in_both_halves_of_the_bank` |
+| A new note cuts the old one at once and is silent for 5 samples. Its first sample comes before the pitch counter has moved | measured | `dsp::a_note_starts_after_five_samples_with_its_first` |
+| The DSP decodes 12 samples ahead and sets ENDX when it leaves the block with the end flag. fullsnes has it at the start of that block | measured | `dsp::the_end_flag_comes_twelve_samples_before_the_end` |
+| By then it has read the loop address: a new SRCN is heard one loop later | measured | `dsp::a_new_sample_number_counts_from_the_next_loop` |
+| A last block without the loop flag is never heard: the note stops when its header is read, 12 samples ahead | measured | `dsp::a_note_without_a_loop_stops_at_the_header_of_its_last_block` |
+| The filter rounds each of its four products, wraps the sum of the first three and limits only the last addition: four samples of -$4000 give +$3FF8 | fullsnes "4-Point Gaussian Interpolation", measured | `dsp::the_loudest_negative_samples_overflow_in_the_filter` |
+| Of an envelope only the level waits for the counter. The change from Decay to Sustain looks at the value of the next move in every sample, so a note with the highest sustain level never decays. An attack ends the same way: attacks 14, 13 and 12 peak at $7E0 | measured | `dsp::a_note_goes_to_sustain_without_waiting_for_the_counter`, `dsp::a_slower_attack_peaks_one_move_below_the_limit` |
+
+The last six rows (W43-11) come from a cartridge made for it. It starts notes
+of one to three blocks at four pitches and records OUTX, ENVX and ENDX sample
+by sample. The reference is a sound witness here: it passes every check of
+blargg's `spc_dsp6`, note timing included. OUTX equals it in all 5,200 values
+compared at a fixed volume, extreme samples and all four BRR filters included,
+and OUTX and ENVX equal it for 21 ADSR and GAIN settings. ENVX was also
+recorded late in the note for eight settings with attacks 14 to 11, up to and
+after the peak, and equals it there. The DSP's counter
+runs on at power-on, so there a trace counts as equal when starting the note a
+few samples later gives it. Before, a note began 2 to 5 samples early and ENDX
+came 7 to 12 samples early. In the 846 files this changes little that a
+listener would notice: 841 sound in the same seconds as just before W43-11,
+and five come closer to the reference. (W43-09 had already moved Aladdin
+closer, and in Final Fantasy II, three files, the first note from just after a
+full second to just before it.) What it does change is when a sound program
+sees a note end. Save states of the older version load:
+120 of them, from ten games, play on at the same level.
+
+Not faults of ours: the reference has no DSP-1 or ST010 program here, so
+Super Mario Kart, PowerFest 94, Suzuka 8 Hours, Michael Andretti's Indy Car
+Challenge and F1-ROC II are not comparable. Mega Man X, Rise of the Robots,
+RoboCop 3, Super Street Fighter II, Super Turrican and Wayne Gretzky take the
+press one screen earlier or later when it falls on a change of screens.
+HyperZone and Legend differ by quiet seconds.
+
 ### What is still open (W43-03, W43-04)
 
 The library check covers the first 50 seconds of each game with only Start
-pressed, pictures only. Later levels and sound were not compared, and a fault
-too small for its limit would not be listed.
+pressed. Later levels were not compared, and a fault too small for its limit
+would not be listed.
 
 - Top Gear 3000 needs the DSP-4, which is not emulated; the game is refused.
+- F1-ROC II needs the ST010, of which only the frame is emulated (W19-04): its
+  menus work, and its race has no road.
+- Work RAM is zero at power-on here and random in the reference. Paperboy 2
+  never writes `$0D9E` and reads it when Start is pressed on its title: with
+  zero the press stops the title and the next one leads into the game, with
+  any other value the game rides by itself and comes back to the player
+  screen. Neither is a fault.
+- A manual pad read during the automatic one takes a bit from it on the
+  console. College Football USA 97 does that and then sees a button nobody
+  pressed; here the automatic read is not disturbed.
 - Writes to CGRAM and OAM while the picture is drawn, and VRAM reads then,
   behave as in blanking. None of the listed games was traced to it.
 - `spc_mem_access_times`, `spc_smp` and `spc_dsp6` still report a failure.

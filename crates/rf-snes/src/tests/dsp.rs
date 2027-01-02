@@ -118,10 +118,11 @@ fn adsr_moves_through_its_stages() {
     }
     assert_eq!(e.stage, EnvelopeStage::Sustain);
     // "When the upper 3 bits of E equal the Sustain Level, enter the
-    // Sustain state" — so the level lands inside that 256-wide band,
-    // NOT on a computed fraction of full scale.
+    // Sustain state", where E is the value of the next move: the level is
+    // in that 256-wide band or one move above it.
+    let next = e.level - (((e.level - 1) >> 8) + 1);
     assert_eq!(
-        (e.level >> 8) as u8,
+        (next >> 8) as u8,
         e.sustain_level,
         "decay hands over when the top 3 bits match lll, got {:#x}",
         e.level
@@ -132,6 +133,50 @@ fn adsr_moves_through_its_stages() {
     // Release is R=31 (every sample), E -= 8: 0x7FF needs at most 256.
     run_envelope(&mut e, 1000);
     assert_eq!(e.level, 0, "release reaches silence");
+}
+
+/// Only the level waits for the counter; the change to Sustain does not. A
+/// note with the highest sustain level never decays, and one with level 6
+/// holds one move above it. ENVX in the reference: 127 and 112 (W43-11).
+#[test]
+fn a_note_goes_to_sustain_without_waiting_for_the_counter() {
+    for (sustain_level, held) in [(7, 0x7FF), (6, 0x707)] {
+        let mut e = Envelope {
+            adsr_enabled: true,
+            attack_rate: 0x0F,
+            decay_rate: 7,
+            sustain_level,
+            ..Envelope::default()
+        };
+        e.key_on();
+        run_envelope(&mut e, 200);
+        assert_eq!(e.stage, EnvelopeStage::Sustain);
+        assert_eq!(e.level, held, "sustain level {sustain_level}");
+    }
+}
+
+/// The same rule ends an attack: it is over once its next move would pass
+/// $7FF, so the slower attacks peak at $7E0. ENVX in the reference: 126 for
+/// attacks 14, 13 and 12 (W43-11).
+#[test]
+fn a_slower_attack_peaks_one_move_below_the_limit() {
+    for attack_rate in [14, 13, 12] {
+        let mut e = Envelope {
+            adsr_enabled: true,
+            attack_rate,
+            decay_rate: 0,
+            sustain_level: 6,
+            ..Envelope::default()
+        };
+        e.key_on();
+        let mut peak = 0;
+        for counter in (0..=COUNTER_MAX).rev().take(1000) {
+            e.step(counter);
+            peak = peak.max(e.level);
+        }
+        assert_eq!(peak, 0x7E0, "attack {attack_rate}");
+        assert_ne!(e.stage, EnvelopeStage::Attack);
+    }
 }
 
 /// Attack with `aaaa == %1111` is the documented special case: rate 31
@@ -745,22 +790,185 @@ fn until_end_flag(dsp: &mut Dsp, aram: &mut [u8]) -> Option<u32> {
     })
 }
 
-/// fullsnes "7Ch - ENDX": set at the START of the block with the end flag,
-/// once. A program that clears it must not see it again before the next loop,
-/// 32 samples on (W43-04: Clay Fighter 2 sent its next data at once and
+/// A note with pitch 0 holds its first sample, and the volume steps a program
+/// writes to GAIN are then heard as sound. Williams Arcade's Greatest Hits
+/// makes all its effects this way and was silent (W43-09).
+#[test]
+fn a_note_with_pitch_zero_holds_its_first_sample() {
+    let (mut dsp, mut aram) = two_samples(0x03);
+    dsp.write_register(0x03, 0x00, &aram);
+    let mut level = |gain: u8| {
+        dsp.write_register(0x07, gain, &aram);
+        for _ in 0..8 {
+            dsp.mix(&mut aram);
+        }
+        dsp.mix(&mut aram).0
+    };
+    let (full, half, off) = (level(0x7F), level(0x40), level(0x00));
+    assert!(full > 0, "the held sample must be heard");
+    assert!(half > 0 && half < full, "GAIN scales it: {half} of {full}");
+    assert_eq!(off, 0);
+    assert_eq!(level(0x7F), full, "and it does not move on");
+}
+
+/// OUTX is the upper 8 of the sample's 15 bits (fullsnes "x9h - VxOUTX"). The
+/// levels below are some of the 54 that the reference has in Williams Arcade's Greatest
+/// Hits, whose held sample is the lowest one of a range-12 block (W43-09).
+#[test]
+fn outx_has_the_upper_eight_of_fifteen_bits() {
+    let (mut dsp, mut aram) = two_samples(0x03);
+    aram[0x0400] = 0xC3;
+    aram[0x0401..0x0409].fill(0x99);
+    dsp.write_register(0x03, 0x00, &aram);
+    for (gain, outx) in [
+        (0x02, 0xFE),
+        (0x10, 0xF1),
+        (0x31, 0xD5),
+        (0x47, 0xC1),
+        (0x5B, 0xB0),
+        (0x6D, 0xA0),
+        (0x7D, 0x92),
+        (0x7F, 0x90),
+    ] {
+        dsp.write_register(0x07, gain, &aram);
+        for _ in 0..8 {
+            dsp.mix(&mut aram);
+        }
+        assert_eq!(dsp.read_register(0x09), outx, "GAIN {gain:02X}");
+    }
+}
+
+/// Voice 0 plays the blocks with these headers, all with the same data, at
+/// `$x3` = `pitch` and full level. What OUTX reads after each sample from the
+/// one that keys it on, and at which sample the end flag shows.
+fn notes_outx(headers: &[u8], pitch: u8, samples: usize) -> (Vec<u8>, Option<usize>) {
+    let (mut dsp, mut aram) = two_samples(0x03);
+    for (block, header) in aram[0x0400..].chunks_mut(9).zip(headers) {
+        block.copy_from_slice(&[*header, 0x47, 0x65, 0x74, 0x53, 0x46, 0x57, 0x64, 0x35]);
+    }
+    dsp.write_register(0x03, pitch, &aram);
+    let mut end = None;
+    let outx = (0..samples)
+        .map(|n| {
+            dsp.mix(&mut aram);
+            if end.is_none() && dsp.read_register(0x7C) & 1 != 0 {
+                end = Some(n);
+            }
+            dsp.read_register(0x09)
+        })
+        .collect::<Vec<_>>();
+    (outx, end)
+}
+
+/// A new note cuts the old one and is silent for five samples, and its first
+/// sample comes before the pitch counter has moved. The numbers are the
+/// reference's OUTX for the same blocks (W43-11).
+#[test]
+fn a_note_starts_after_five_samples_with_its_first() {
+    for (pitch, sounds) in [
+        (0x08, [49, 50, 47, 44, 44, 47, 48, 43, 37, 35, 35, 31]),
+        (0x10, [49, 47, 44, 48, 37, 35, 28, 33, 43, 44, 51, 46]),
+        (0x20, [49, 44, 37, 28, 43, 51, 33, 35, 49, 44, 37, 28]),
+        (0x3F, [49, 37, 42, 35, 47, 40, 40, 38, 43, 44, 37, 42]),
+    ] {
+        let (outx, _) = notes_outx(&[0xB0, 0xB0, 0xB3], pitch, 20);
+        let keyed = outx.iter().position(|&v| v != 0).expect("it sounds");
+        assert_eq!(outx[keyed..keyed + 12], sounds, "pitch {pitch:02X}00");
+    }
+
+    let (mut dsp, mut aram) = two_samples(0x03);
+    dsp.write_register(0x04, 1, &aram);
+    for _ in 0..40 {
+        dsp.mix(&mut aram);
+    }
+    assert_ne!(dsp.read_register(0x09), 0, "another note sounds");
+    dsp.write_register(0x04, 0, &aram);
+    dsp.write_register(0x4C, 0x01, &aram);
+    let outx: Vec<u8> = (0..20)
+        .map(|_| {
+            dsp.mix(&mut aram);
+            dsp.read_register(0x09)
+        })
+        .collect();
+    assert_eq!(outx.iter().filter(|&&v| v == 0).count(), 5, "{outx:?}");
+}
+
+/// The DSP decodes 12 samples ahead, and ENDX is set when it leaves the block
+/// with the end flag: 36 of three blocks' 48 samples in, once in every loop.
+/// Measured against the reference; fullsnes "7Ch - ENDX" has it at the start
+/// of that block. A program that clears the flag must not see it again before
+/// the next loop (W43-04: Clay Fighter 2 sent its next data at once and
 /// stopped).
 #[test]
-fn the_end_flag_comes_once_for_every_loop() {
+fn the_end_flag_comes_twelve_samples_before_the_end() {
+    for (headers, pitch, after) in [
+        (&[0xB3][..], 0x08, 8),
+        (&[0xB3], 0x10, 4),
+        (&[0xB3], 0x20, 2),
+        (&[0xB3], 0x3F, 2),
+        (&[0xB0, 0xB0, 0xB3], 0x08, 72),
+        (&[0xB0, 0xB0, 0xB3], 0x10, 36),
+        (&[0xB0, 0xB0, 0xB3], 0x20, 18),
+        (&[0xB0, 0xB0, 0xB3], 0x3F, 10),
+        (&[0xB0, 0xB1], 0x08, 40),
+        (&[0xB0, 0xB1], 0x10, 20),
+        (&[0xB0, 0xB1], 0x20, 10),
+        (&[0xB0, 0xB1], 0x3F, 6),
+    ] {
+        let (outx, end) = notes_outx(headers, pitch, 100);
+        let first = outx.iter().position(|&v| v != 0).expect("it sounds");
+        assert_eq!(end, Some(first + after), "{headers:02X?} at {pitch:02X}00");
+    }
     let (mut dsp, mut aram) = two_samples(0x03);
-    let first = until_end_flag(&mut dsp, &mut aram).expect("the sample ends");
-    assert!(
-        (17..=20).contains(&first),
-        "at the start of block 2: {first}"
-    );
+    until_end_flag(&mut dsp, &mut aram).expect("the sample ends");
     for _ in 0..3 {
         dsp.write_register(0x7C, 0, &aram);
         assert_eq!(until_end_flag(&mut dsp, &mut aram), Some(32));
     }
+}
+
+/// The filter rounds each of its four products and wraps the sum of the first
+/// three. Four samples of -$4000 therefore flip to positive where the newest
+/// has no weight, and stop at the limit elsewhere. The first OUTX values of
+/// such a note in the reference, at pitch $0100 (W43-11).
+#[test]
+fn the_loudest_negative_samples_overflow_in_the_filter() {
+    let (mut dsp, mut aram) = two_samples(0x03);
+    for block in aram[0x0400..0x0412].chunks_mut(9) {
+        block[0] = 0xC0 | (block[0] & 0x03);
+        block[1..].fill(0x88);
+    }
+    dsp.write_register(0x03, 0x01, &aram);
+    let outx: Vec<i8> = (0..30)
+        .map(|_| {
+            dsp.mix(&mut aram);
+            dsp.read_register(0x09) as i8
+        })
+        .skip_while(|&v| v == 0)
+        .take(18)
+        .collect();
+    assert_eq!(
+        (outx[0], outx[1], outx[16], outx[17]),
+        (126, -127, 126, -127)
+    );
+    assert_eq!(gaussian(&[-0x4000; 4], 0), 0x3FF8);
+    assert_eq!(gaussian(&[0x3FFF; 4], 0x0800), 0x3FFE);
+}
+
+/// A block with the end flag and no loop flag is not heard: the note stops as
+/// soon as the DSP has seen its header, 12 samples ahead. How many samples
+/// the reference plays of the block before it (W43-11).
+#[test]
+fn a_note_without_a_loop_stops_at_the_header_of_its_last_block() {
+    for (pitch, heard) in [(0x08, 10), (0x10, 6), (0x20, 4), (0x3F, 4)] {
+        let (outx, _) = notes_outx(&[0xB0, 0xB1], pitch, 60);
+        let first = outx.iter().position(|&v| v != 0).expect("it sounds");
+        assert!(outx[first..first + heard].iter().all(|&v| v != 0));
+        assert!(outx[first + heard..].iter().all(|&v| v == 0), "{outx:?}");
+    }
+    let (outx, end) = notes_outx(&[0xB1], 0x10, 60);
+    assert!(outx.iter().all(|&v| v == 0), "a single one is never heard");
+    assert!(end.is_some());
 }
 
 /// A block with the end flag and no loop flag ends the note, sets ENDX like
@@ -778,7 +986,9 @@ fn a_sample_without_a_loop_sets_the_end_flag_too() {
 }
 
 /// fullsnes "SNES APU DSP BRR Samples": "Changing DIR or VxSRCN has no
-/// immediate effect (until/unless voices are newly Looped or Keyed-ON)".
+/// immediate effect (until/unless voices are newly Looped or Keyed-ON)". When
+/// ENDX shows, the DSP is already on its way through this loop: a number
+/// written then is heard one loop later, as in the reference (W43-11).
 #[test]
 fn a_new_sample_number_counts_from_the_next_loop() {
     let (mut dsp, mut aram) = two_samples(0x03);
@@ -786,7 +996,7 @@ fn a_new_sample_number_counts_from_the_next_loop() {
     let before = dsp.mix(&mut aram).0;
     assert!(before > 0);
     dsp.write_register(0x04, 1, &aram);
-    for _ in 0..10 {
+    for _ in 0..40 {
         assert_eq!(dsp.mix(&mut aram).0, before, "the old sample goes on");
     }
     let after = (0..20).map(|_| dsp.mix(&mut aram).0).last();

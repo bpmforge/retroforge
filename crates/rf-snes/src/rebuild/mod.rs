@@ -265,12 +265,11 @@ impl Isa for Wdc65816 {
         if self.map == SnesMapMode::Sdd1 && bank >= 0xC0 {
             return None;
         }
-        // LoROM save RAM: `$70-$7D,$F0-$FF:0000-7FFF` is SRAM on a board that has
-        // any and a ROM mirror on one that has none; the ISA does not know
-        // which, so it places nothing there rather than guess.
+        // The LoROM save RAM window is SRAM on a board that has any and a ROM
+        // mirror on one that has none; the ISA does not know which, so it
+        // places nothing there rather than guess.
         if matches!(self.map, SnesMapMode::LoRom | SnesMapMode::Sdd1)
-            && matches!(bank, 0x70..=0x7D | 0xF0..=0xFF)
-            && cpu & 0xFFFF < 0x8000
+            && mapping::lorom_save_ram(bank, (cpu & 0xFFFF) as u16, self.rom_len)
         {
             return None;
         }
