@@ -700,6 +700,7 @@ impl RetroForgeApp {
     /// switch, 0.96, 0.92 ... against a flat 0.0 in a fresh session).
     pub(super) fn reset_diorama_session(&mut self) {
         self.diorama_pass = None;
+        self.scene_card.forget();
         self.diorama_render = None;
         self.diorama_texture = None;
         self.diorama_lensed_rgba = None;

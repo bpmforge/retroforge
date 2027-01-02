@@ -26,6 +26,7 @@
 //! SNES-only and a different cell size from the learned keys, so the two are
 //! not merged cell by cell.
 
+use crate::scene_motion::Motion;
 use rf_enhance::heights::{Class, HeightCanvas, HeightGrid, Orientation, SpriteBox, TileGrid};
 use rf_renderer::diorama::camera_matrices;
 use rf_renderer::diorama_mesh::{Billboard, DioramaScene, SideBillboard, SideScene};
@@ -486,15 +487,31 @@ pub fn yaw_cap_deg(distance: f32, fovy_deg: f32, aspect: f32, reach: f32) -> f32
         .clamp(0.0, rf_renderer::diorama::DioramaCamera::YAW_LIMIT)
 }
 
-/// Render one side-view frame.
-///
-/// # Errors
-/// Propagates the pass's `Err` (GPU readback timeout).
-pub fn render_side(
-    gpu: &GpuContext,
-    pass: &rf_renderer::diorama::DioramaPass,
-    f: &SideFrame<'_>,
-) -> Result<DioramaRender, String> {
+/// The mesh of one side-view frame and the camera over it.
+pub struct SideMesh {
+    pub vertices: Vec<rf_renderer::diorama_mesh::Vertex>,
+    /// The same where the frame before had them (ticket W44-07).
+    pub before: Option<Vec<rf_renderer::diorama_mesh::Vertex>>,
+    pub vp: camera_matrices::Mat4,
+    /// The point the far planes are scaled about.
+    pub ref_eye: [f32; 3],
+}
+
+impl SideFrame<'_> {
+    /// The ground texture and its size.
+    #[must_use]
+    pub fn ground_picture(&self) -> (&[u8], (u32, u32)) {
+        match self.planes {
+            Some(p) => (&p.atlas_rgba, p.atlas_size),
+            None => (self.ground_rgba, self.ground),
+        }
+    }
+}
+
+/// Build one side-view frame. `moved`: what moved since the frame before, and
+/// that frame's [`SideMesh::ref_eye`].
+#[must_use]
+pub fn side_mesh(f: &SideFrame<'_>, moved: Option<(&Motion, [f32; 3])>) -> SideMesh {
     let (gw, gh) = (f.ground.0 as f32, f.ground.1 as f32);
     let camera = f.view.camera_at((f.centre.0, f.centre.1)).clamped();
     let aspect = f.view.projection_aspect(f.out);
@@ -540,20 +557,13 @@ pub fn render_side(
         camera.yaw_deg = cap.copysign(camera.yaw_deg);
         placement = place(&camera);
     }
-    let (atlas, back_planes, back_px, ground_rgba, ground_size) = match f.planes {
-        Some(p) => (
-            p.atlas,
-            p.back.as_slice(),
-            0.0,
-            p.atlas_rgba.as_slice(),
-            p.atlas_size,
-        ),
+    let (ground_rgba, ground_size) = f.ground_picture();
+    let (atlas, back_planes, back_px) = match f.planes {
+        Some(p) => (p.atlas, p.back.as_slice(), 0.0),
         None => (
             rf_renderer::diorama_side::Atlas::single(gh),
             &[][..],
             f.back_px,
-            f.ground_rgba,
-            f.ground,
         ),
     };
     let mut stage = f.stage;
@@ -594,24 +604,50 @@ pub fn render_side(
         u64::try_from(t_mesh.elapsed().as_micros()).unwrap_or(u64::MAX),
         std::sync::atomic::Ordering::Relaxed,
     );
-    let vp = camera_matrices::view_proj_side(
-        f.window.0,
-        f.window.1,
-        aspect,
-        rf_renderer::diorama::WINDOW_FOV_Y_DEG,
-        &camera,
-        target,
-    );
+    let before = moved.map(|(m, ref_eye)| {
+        let moved = rf_renderer::diorama_side::Moved {
+            slots: &m.planes,
+            billboards: &m.figures,
+            ref_eye,
+        };
+        rf_renderer::diorama_side::before(&scene, &vertices, &moved)
+    });
+    SideMesh {
+        before,
+        ref_eye: scene.ref_eye,
+        vp: camera_matrices::view_proj_side(
+            f.window.0,
+            f.window.1,
+            aspect,
+            rf_renderer::diorama::WINDOW_FOV_Y_DEG,
+            &camera,
+            target,
+        ),
+        vertices,
+    }
+}
+
+/// Draw a side-view frame.
+///
+/// # Errors
+/// Whatever the pass reports.
+pub fn render_side(
+    gpu: &GpuContext,
+    pass: &rf_renderer::diorama::DioramaPass,
+    f: &SideFrame<'_>,
+) -> Result<DioramaRender, String> {
+    let mesh = side_mesh(f, None);
+    let (ground_rgba, ground_size) = f.ground_picture();
     let rgba = pass.render_with_vp(
         gpu,
-        &vertices,
+        &mesh.vertices,
         ground_rgba,
         ground_size.0,
         ground_size.1,
         f.sprite_rgba,
         f.sprite_size.0,
         f.sprite_size.1,
-        vp,
+        mesh.vp,
         f.out.0,
         f.out.1,
     )?;

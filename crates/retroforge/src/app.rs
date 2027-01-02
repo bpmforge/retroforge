@@ -46,6 +46,7 @@ mod profiles_ui;
 mod recording;
 mod rewind;
 mod saves;
+mod scene_card;
 mod scene_view;
 mod scripts;
 mod session;
@@ -114,7 +115,8 @@ const THUMB_GAMEPLAY_FRAMES: u64 = 600;
 /// picture on quit.
 const THUMB_MIN_FRAMES: u64 = 60;
 
-/// Ticket W34-05: the longest side, in pixels, the Diorama is rendered at.
+/// Ticket W34-05: the longest side, in pixels, the Diorama is rendered at when
+/// its picture is read back (`scene_card` goes further).
 const DIORAMA_MAX_SIDE: f32 = 2048.0;
 
 /// Ticket W20-11: seconds without pointer movement before the bars hide
@@ -412,6 +414,11 @@ const SETTINGS_INDEX: &[(&str, SettingsTab, &str)] = &[
         "Shader",
         SettingsTab::Video,
         "crt scanlines lcd filter smooth",
+    ),
+    (
+        "3D view sharpness",
+        SettingsTab::Video,
+        "resolution 5k 4k upscale metalfx diorama hd-2d",
     ),
     ("V-sync", SettingsTab::Video, "vsync tearing latency"),
     ("MetalFX", SettingsTab::Video, "upscale scaler"),
@@ -1569,7 +1576,9 @@ pub struct RetroForgeApp {
     /// The egui texture built from [`Self::diorama_render`]'s `rgba`, same
     /// "persistent `TextureHandle`, `.set()` on later frames" shape
     /// [`Self::ultrawide_texture`] already uses.
-    diorama_texture: Option<egui::TextureHandle>,
+    diorama_texture: Option<scene_card::ScenePicture>,
+    /// Ticket W44-07: what shows it without a way through memory.
+    scene_card: scene_card::SceneCard,
     /// W34-06b: the lens's output over [`Self::diorama_render`], when it ran.
     diorama_lensed_rgba: Option<Vec<u8>>,
     /// Whether Diorama is currently EFFECTIVE (ticket W16-13:
@@ -2280,6 +2289,7 @@ impl RetroForgeApp {
             diorama_hud_ms: 0.0,
             diorama_layers: true,
             diorama_texture: None,
+            scene_card: scene_card::SceneCard::new(cc.wgpu_render_state.as_ref()),
             diorama_lensed_rgba: None,
             diorama_wanted: false,
             diorama_ground_rgba: None,

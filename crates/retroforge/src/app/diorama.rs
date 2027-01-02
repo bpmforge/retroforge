@@ -1,5 +1,6 @@
 //! The 3D view: what it is drawn from, its camera, fog and lens.
 
+use super::scene_card::ScenePicture;
 use super::*;
 
 impl RetroForgeApp {
@@ -335,6 +336,9 @@ impl RetroForgeApp {
     /// was never involved — `compose_diorama` only ever runs on the UI
     /// thread, reading data the core thread already published.
     pub(super) fn refresh_diorama_render(&mut self, msg: &core_thread::FrameMsg) {
+        if self.mode7_ground_wanted || self.diorama_wanted {
+            self.begin_diorama_frame();
+        }
         // Ticket W16-14: Mode 7 ground takes priority when both are
         // somehow wanted at once (a collision-sourced profile matching a
         // BG-mode-7 title would be unusual, but never ambiguous this way)
@@ -459,8 +463,7 @@ impl RetroForgeApp {
             player_on_screen,
             &mut self.diorama_smoother,
         );
-        self.diorama_budget
-            .record_sample_ms(start.elapsed().as_secs_f64() * 1000.0);
+        self.note_diorama_ms(start.elapsed().as_secs_f64() * 1000.0);
 
         self.store_diorama_result(result, msg.frame_count);
     }
@@ -852,7 +855,7 @@ impl RetroForgeApp {
         };
         // The wide picture is built before the clock above starts: it is part
         // of what the Diorama costs, so it is counted.
-        self.diorama_budget.record_sample_ms(
+        self.note_diorama_ms(
             start.elapsed().as_secs_f64() * 1000.0 + self.diorama_hud_ms + wide_ms,
         );
         self.diorama_stage[1] += split_ms;
@@ -976,7 +979,8 @@ impl RetroForgeApp {
     /// Ticket W34-05 (D5): how many pixels the Diorama is rendered with --
     /// the rect the flat view would fill, in physical pixels, so the 3D
     /// image is sharp rather than a 256-wide picture scaled up. Never below
-    /// the console frame, never above [`DIORAMA_MAX_SIDE`] on its long edge.
+    /// the console frame, never above [`Self::diorama_max_side`] on its long
+    /// edge.
     /// Before the first layout (no play area known yet, and headless tests)
     /// it is the console frame's own size.
     pub(super) fn diorama_out_size(&self, frame_w: u32, frame_h: u32) -> (u32, u32) {
@@ -993,8 +997,9 @@ impl RetroForgeApp {
         let ppp = self.ctx.pixels_per_point();
         let (mut w, mut h) = (rect.width() * ppp, rect.height() * ppp);
         let long = w.max(h);
-        if long > DIORAMA_MAX_SIDE {
-            let k = DIORAMA_MAX_SIDE / long;
+        let most = self.diorama_max_side();
+        if long > most {
+            let k = most / long;
             (w, h) = (w * k, h * k);
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1014,6 +1019,12 @@ impl RetroForgeApp {
     ) {
         let hud = std::mem::take(&mut self.diorama_hud);
         match result {
+            Ok(render) if render.rgba.is_empty() => {
+                self.diorama_hud_ms = 0.0;
+                self.show_from_card((render.width, render.height), hud, frame_count);
+                self.diorama_lensed_rgba = None;
+                self.diorama_render = Some(render);
+            }
             Ok(mut render) => {
                 // W34-06b: the lens (bloom, tilt-shift, grade, weather) runs
                 // over the 3D image when it is the picture shown. `render`
@@ -1058,13 +1069,15 @@ impl RetroForgeApp {
                     shown,
                 );
                 match &mut self.diorama_texture {
-                    Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
-                    None => {
-                        self.diorama_texture = Some(self.ctx.load_texture(
+                    Some(ScenePicture::Uploaded(tex)) => {
+                        tex.set(image, egui::TextureOptions::LINEAR);
+                    }
+                    _ => {
+                        self.diorama_texture = Some(ScenePicture::Uploaded(self.ctx.load_texture(
                             "diorama-frame",
                             image,
                             egui::TextureOptions::LINEAR,
-                        ));
+                        )));
                     }
                 }
                 self.diorama_lensed_rgba = lensed;
@@ -1147,18 +1160,16 @@ impl RetroForgeApp {
         }
     }
 
-    /// Ticket W34-06b: the HD-2D lens over a finished Diorama frame, or
-    /// `None` when it is off, not on screen, over budget, or failed (the
-    /// plain 3D image is shown). HD2D_PLAN section 3: 2D shadows forced off
+    /// Ticket W34-06b: what the HD-2D lens does to a finished Diorama frame, or
+    /// `None` when it is off or not on screen (the plain 3D image is shown). HD2D_PLAN section 3: 2D shadows forced off
     /// (the shadow map casts them); bloom, grade and weather as in the flat
     /// view. Tilt-shift keeps the lens's screen-row band: the Diorama's pitch
     /// camera maps depth onto rows, and reading the depth buffer back would
     /// cost a second readback for no visible difference.
-    pub(super) fn lens_over_diorama(
+    pub(super) fn lens_params_over_diorama(
         &mut self,
-        render: &enhanced_view::DioramaRender,
         frame_count: u64,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<rf_renderer::lens::LensParams> {
         if !self.diorama_view_active() || !self.lens_effective() {
             return None;
         }
@@ -1176,6 +1187,17 @@ impl RetroForgeApp {
         if self.scene_view.focused {
             params.tilt_shift = rf_renderer::lens::Effect::OFF;
         }
+        Some(params)
+    }
+
+    /// [`Self::lens_params_over_diorama`] applied to a picture in memory;
+    /// `None` also when the pass failed.
+    pub(super) fn lens_over_diorama(
+        &mut self,
+        render: &enhanced_view::DioramaRender,
+        frame_count: u64,
+    ) -> Option<Vec<u8>> {
+        let params = self.lens_params_over_diorama(frame_count)?;
         let gpu = self.gpu.as_ref()?;
         let pass = self
             .lens_pass
@@ -1323,8 +1345,7 @@ impl RetroForgeApp {
             out.1,
             self.diorama_view(),
         );
-        self.diorama_budget
-            .record_sample_ms(start.elapsed().as_secs_f64() * 1000.0);
+        self.note_diorama_ms(start.elapsed().as_secs_f64() * 1000.0);
 
         self.store_diorama_result(result, msg.frame_count);
     }

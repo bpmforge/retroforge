@@ -30,6 +30,7 @@ use retroforge::app::{RetroForgeApp, WINDOW_SIZE};
 use retroforge::cheats::{CheatSet, RamCheat};
 use retroforge::core_thread::CoreCommand;
 use retroforge::game_settings::Mode;
+use retroforge::settings::SceneSharpness;
 use rf_enhance::widescreen::{Aspect, MarginSource};
 
 type H = Harness<'static, RetroForgeApp>;
@@ -4118,7 +4119,8 @@ fn shot_diorama_layers_smw(readme: &mut Vec<String>) {
 /// before, a picture every two seconds of play. The pictures are for looking
 /// at and stay in `target/screens-probe`. `RF_SCREENS_ONLY=scene-walk-smw`;
 /// `RF_WALK_SHOTS` (default 20), `RF_WALK_CAMERA` (`pitch,yaw`, as the sliders
-/// have them), `RF_WALK_HD2D` (the one-click look instead).
+/// have them), `RF_WALK_HD2D` (the one-click look instead), `RF_WALK_SHARP`
+/// (`standard` or `upscaled`, W44-07), `RF_WALK_WINDOW` (default `1900x800`).
 fn shot_scene_walk(readme: &mut Vec<String>) {
     let name = "scene-walk-smw";
     if !wanted(name) {
@@ -4127,7 +4129,8 @@ fn shot_scene_walk(readme: &mut Vec<String>) {
     // SAFETY: set before the harness of this shot is built.
     #[allow(unsafe_code)]
     unsafe {
-        std::env::set_var("RF_SCREENS_WINDOW", "1900x800");
+        let window = std::env::var("RF_WALK_WINDOW").unwrap_or_else(|_| "1900x800".into());
+        std::env::set_var("RF_SCREENS_WINDOW", window);
         std::env::set_var("RF_SCREENS_KEEP", "1");
     }
     let Some(path) = rom("snes", "Super Mario World (USA).zip") else {
@@ -4161,6 +4164,12 @@ fn shot_scene_walk(readme: &mut Vec<String>) {
     if var("RF_WALK_HD2D").is_some() {
         h.state_mut().toggle_hd2d_for_test();
     }
+    h.state_mut().video_settings_mut_for_test().scene_sharpness =
+        match var("RF_WALK_SHARP").as_deref() {
+            Some("standard") => SceneSharpness::Standard,
+            Some("upscaled") => SceneSharpness::Upscaled,
+            _ => SceneSharpness::Full,
+        };
     h.state_mut().resume_for_test();
     // Nothing hurts him; a pit still does.
     let code = "7E1497:7F".to_string();
@@ -4198,6 +4207,25 @@ fn shot_scene_walk(readme: &mut Vec<String>) {
         }
     }
     release_all(&mut h);
+    // What one frame costs: the app's own work, and the card's after it.
+    let mut card: Vec<f64> = Vec::new();
+    h.state_mut().clear_diorama_budget_for_test();
+    for _ in 0..90 {
+        h.run_steps(1);
+        card.extend(h.state().diorama_card_ms_for_test());
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    card.sort_by(f64::total_cmp);
+    let at = |k: usize| card.get(card.len() * k / 100).copied().unwrap_or(0.0);
+    println!(
+        "COST {:?} by {:?}: app {:.2} / {:.2} ms, card {:.2} / {:.2} ms (p50 / p95)",
+        h.state().diorama_size_for_test(),
+        h.state().diorama_upscaler_for_test(),
+        h.state().diorama_p50_ms_for_test(),
+        h.state().diorama_p95_ms_for_test(),
+        at(50),
+        at(95),
+    );
     note(readme, format!("SCENE-WALK: {}", level_numbers(&h)));
 }
 

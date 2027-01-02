@@ -854,9 +854,9 @@ impl RetroForgeApp {
     #[doc(hidden)]
     #[must_use]
     pub fn diorama_rgba_hash_for_test(&self) -> Option<u64> {
-        let render = self.diorama_render.as_ref()?;
+        let (rgba, _) = self.diorama_bytes(false)?;
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in &render.rgba {
+        for &b in &rgba {
             hash ^= u64::from(b);
             hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
@@ -915,7 +915,7 @@ impl RetroForgeApp {
     #[doc(hidden)]
     pub fn fill_diorama_budget_for_test(&mut self, ms: f64) {
         for _ in 0..rf_renderer::fog::GATE_WINDOW {
-            self.diorama_budget.record_sample_ms(ms);
+            self.note_diorama_ms(ms);
         }
     }
 
@@ -948,9 +948,8 @@ impl RetroForgeApp {
     /// Ticket W34-08: the raw Diorama image of the last frame (RGBA, what
     /// the pass drew plus the flat HUD) and its size.
     #[doc(hidden)]
-    pub fn diorama_pixels_for_test(&self) -> Option<(&[u8], (u32, u32))> {
-        let r = self.diorama_render.as_ref()?;
-        Some((&r.rgba, (r.width, r.height)))
+    pub fn diorama_pixels_for_test(&self) -> Option<(Vec<u8>, (u32, u32))> {
+        self.diorama_bytes(false)
     }
 
     /// Ticket W30-06: how many pixels of the current Diorama render are not
@@ -958,8 +957,8 @@ impl RetroForgeApp {
     #[doc(hidden)]
     #[must_use]
     pub fn diorama_opaque_pixels_for_test(&self) -> Option<usize> {
-        let render = self.diorama_render.as_ref()?;
-        Some(render.rgba.chunks_exact(4).filter(|px| px[3] != 0).count())
+        let (rgba, _) = self.diorama_bytes(false)?;
+        Some(rgba.chunks_exact(4).filter(|px| px[3] != 0).count())
     }
 
     /// Ticket W34-06b: a fingerprint of the Diorama bytes actually uploaded
@@ -968,14 +967,17 @@ impl RetroForgeApp {
     #[doc(hidden)]
     #[must_use]
     pub fn diorama_shown_hash_for_test(&self) -> Option<(u64, bool)> {
-        let render = self.diorama_render.as_ref()?;
-        let bytes = self.diorama_lensed_rgba.as_deref().unwrap_or(&render.rgba);
+        let (bytes, _) = self.diorama_bytes(true)?;
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in bytes {
+        for &b in &bytes {
             hash ^= u64::from(b);
             hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
-        Some((hash, self.diorama_lensed_rgba.is_some()))
+        let on_card = match &self.diorama_texture {
+            Some(scene_card::ScenePicture::OnCard { lensed, .. }) => lensed.is_some(),
+            _ => false,
+        };
+        Some((hash, on_card || self.diorama_lensed_rgba.is_some()))
     }
 
     /// The status-bar badge text exactly as the toolbar renders it

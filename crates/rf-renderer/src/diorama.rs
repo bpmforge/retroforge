@@ -1350,7 +1350,8 @@ struct Target {
     depth_view: wgpu::TextureView,
     /// Two readback buffers: the synchronous path uses the first; the
     /// double-buffered path alternates (one frame in flight).
-    readbacks: [wgpu::Buffer; 2],
+    /// Two, or none for a picture that stays on the card.
+    readbacks: Vec<wgpu::Buffer>,
     padded_bytes_per_row: u32,
     _tally: Tally,
 }
@@ -1772,8 +1773,7 @@ impl DioramaPass {
 
     /// Keep frames on the GPU (W39-05): with this on, `render_with_vp`
     /// submits the frame, skips the copy to the CPU and returns an empty
-    /// `Vec`; the image is [`Self::resolved_texture`]. Do not switch it while
-    /// [`Self::set_async_readback`] has a frame in flight.
+    /// `Vec`; the image is [`Self::resolved_texture`].
     pub fn set_texture_only(&self, on: bool) {
         self.texture_only
             .store(on, std::sync::atomic::Ordering::Relaxed);
@@ -1781,7 +1781,8 @@ impl DioramaPass {
 
     /// The resolved colour image of the last frame (`Rgba8Unorm`, colour
     /// premultiplied by coverage over the transparent clear, usage
-    /// `RENDER_ATTACHMENT | COPY_SRC`), with its size; `None` before a frame.
+    /// `RENDER_ATTACHMENT | COPY_SRC | TEXTURE_BINDING`), with its size; `None`
+    /// before a frame.
     #[must_use]
     pub fn resolved_texture(&self) -> Option<(wgpu::Texture, (u32, u32))> {
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -2248,23 +2249,25 @@ impl DioramaPass {
 
         let t_stage = stage_us(2, t_stage);
         // Targets and readback: rebuilt only when the output size changes.
+        let texture_only = self.texture_only.load(std::sync::atomic::Ordering::Relaxed);
         if cache
             .target
             .as_ref()
-            .is_none_or(|t| t.size != (out_w, out_h))
+            .is_none_or(|t| t.size != (out_w, out_h) || (t.readbacks.is_empty() && !texture_only))
         {
-            cache.target = Some(self.make_target(gpu, out_w, out_h));
+            cache.target = Some(self.make_target(gpu, out_w, out_h, !texture_only));
             cache.pending = None;
             cache.primed = None;
             cache.cursor = 0;
             made.textures += 3;
             made.buffers += 1;
         }
-        let async_mode = self.async_readback();
+        let async_mode = self.async_readback() && !texture_only;
         if !async_mode {
             cache.primed = None;
-            // Switched back to synchronous with a frame in flight: collect
-            // and drop it so its buffer is not left mapped.
+            // Switched back to synchronous (or to no readback at all) with a
+            // frame in flight: collect and drop it so its buffer is not left
+            // mapped.
             if let (Some(p), Some(t)) = (cache.pending.take(), &cache.target) {
                 let _ = finish_pending(
                     &gpu.device,
@@ -2385,7 +2388,6 @@ impl DioramaPass {
             }
             flush(&mut rpass, run_start, vertices.len(), run_shadow);
         }
-        let texture_only = self.texture_only.load(std::sync::atomic::Ordering::Relaxed);
         if !texture_only {
             encoder.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {
@@ -2477,7 +2479,7 @@ impl DioramaPass {
         Ok(rgba)
     }
 
-    fn make_target(&self, gpu: &GpuContext, w: u32, h: u32) -> Target {
+    fn make_target(&self, gpu: &GpuContext, w: u32, h: u32, read_back: bool) -> Target {
         let extent = wgpu::Extent3d {
             width: w,
             height: h,
@@ -2499,7 +2501,9 @@ impl DioramaPass {
             "rf-renderer::diorama::resolved",
             COLOR_FORMAT,
             1,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
         );
         let resolved_view = resolved.create_view(&wgpu::TextureViewDescriptor::default());
         let msaa_view = (self.samples > 1).then(|| {
@@ -2527,16 +2531,18 @@ impl DioramaPass {
                 mapped_at_creation: false,
             })
         };
-        let readbacks = [make_readback(), make_readback()];
+        let readbacks: Vec<wgpu::Buffer> = (0..if read_back { 2 } else { 0 })
+            .map(|_| make_readback())
+            .collect();
         Target {
             size: (w, h),
             msaa_view,
             resolved,
             resolved_view,
             depth_view,
+            _tally: Tally::new(&LIVE_READBACKS, readbacks.len()),
             readbacks,
             padded_bytes_per_row,
-            _tally: Tally::new(&LIVE_READBACKS, 2),
         }
     }
 }

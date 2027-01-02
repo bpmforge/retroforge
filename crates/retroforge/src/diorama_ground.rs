@@ -704,6 +704,7 @@ mod tests {
             atlas: Atlas::single(h as f32),
             back: Vec::new(),
             hud: crate::diorama_layers::HudOverlay::default(),
+            layers: Vec::new(),
         }
     }
 

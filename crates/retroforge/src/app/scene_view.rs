@@ -17,6 +17,7 @@ use crate::diorama_ground::{self as ground, Footing, Terrain};
 use crate::diorama_layers as layers;
 use crate::diorama_learned as dl;
 use crate::diorama_scene::{self as scene, NARROW};
+use crate::scene_motion::{self, Seen};
 
 /// Rows drawn below the picture at least: a figure that stands in front of
 /// the picture's last row is seen against them.
@@ -312,46 +313,52 @@ impl RetroForgeApp {
 
         let clock = self.diorama_clock();
         let lighting = crate::lens_view::diorama_lighting(&self.current_game_settings, clock, true);
+        let upscaled = self.diorama_upscaled();
         let Some(gpu) = &self.gpu else {
             return false;
         };
-        let pass = self
-            .diorama_pass
-            .get_or_insert_with(|| new_live_diorama_pass(gpu));
+        let Some(pass) = &self.diorama_pass else {
+            return false;
+        };
         pass.set_lighting(Some(lighting));
         let build_ms = start.elapsed().as_secs_f64() * 1000.0;
         let t_pass = std::time::Instant::now();
-        let result = dl::render_side(
-            gpu,
-            pass,
-            &dl::SideFrame {
-                lattice,
-                ground_rgba: &[],
-                ground: (planes.atlas_size.0, (rows + below) as u32),
-                sprites: &sprites,
-                sprite_rgba: &msg.sprite_rgba,
-                sprite_size: (width, height),
-                back_px: 0.0,
-                planes: Some(&planes),
-                window: size,
-                bounds: Some([first, 0.0, first + size.0, size.1]),
-                stage: Stage {
-                    tops: terrain.as_ref().map_or(&[], |t| &t.tops),
-                    bands: terrain.as_ref().map_or(&[], |t| &t.bands),
-                    edges: terrain.as_ref().map_or(&[], |t| &t.edges),
-                    stands: &stands,
-                    plain_edges: true,
-                },
-                centre,
-                out,
-                view,
+        let frame = dl::SideFrame {
+            lattice,
+            ground_rgba: &[],
+            ground: (planes.atlas_size.0, (rows + below) as u32),
+            sprites: &sprites,
+            sprite_rgba: &msg.sprite_rgba,
+            sprite_size: (width, height),
+            back_px: 0.0,
+            planes: Some(&planes),
+            window: size,
+            bounds: Some([first, 0.0, first + size.0, size.1]),
+            stage: Stage {
+                tops: terrain.as_ref().map_or(&[], |t| &t.tops),
+                bands: terrain.as_ref().map_or(&[], |t| &t.bands),
+                edges: terrain.as_ref().map_or(&[], |t| &t.edges),
+                stands: &stands,
+                plain_edges: true,
             },
-        );
+            centre,
+            out,
+            view,
+        };
+        let result = if upscaled {
+            let seen = Seen {
+                place: (frames.scene, left, planes.atlas_size),
+                origins: scene_motion::origins(frames, playfield, &planes.layers, rows / 2),
+                figures: sprites.clone(),
+            };
+            self.scene_card.upscale(gpu, pass, &frame, seen)
+        } else {
+            dl::render_side(gpu, pass, &frame)
+        };
         let pass_ms = t_pass.elapsed().as_secs_f64() * 1000.0;
         self.diorama_hud = planes.hud;
         self.scene_view.focused = focus > 0.0;
-        self.diorama_budget
-            .record_sample_ms(build_ms + pass_ms + self.diorama_hud_ms);
+        self.note_diorama_ms(build_ms + pass_ms + self.diorama_hud_ms);
         self.note_diorama_stages(build_ms, pass_ms);
         self.store_diorama_result(result, msg.frame_count);
         true

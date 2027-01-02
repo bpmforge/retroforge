@@ -524,6 +524,118 @@ impl LensPass {
                 && s.height > 0
                 && s.rgba.len() == (s.width as usize) * (s.height as usize) * 4
         });
+        let scene_view = upload_texture(gpu, "rf-renderer::lens::scene", scene_rgba, width, height);
+        let sprite_view = sprite
+            .map(|s| upload_texture(gpu, "rf-renderer::lens::sprite", s.rgba, s.width, s.height));
+        let output_tex = Self::output_texture(gpu, width, height);
+        let output_view = output_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rf-renderer::lens::encoder"),
+            });
+        self.encode(
+            gpu,
+            &mut encoder,
+            (&scene_view, sprite_view.as_ref()),
+            (width, height),
+            params,
+            &output_view,
+        );
+        let bytes_per_row = width * 4;
+        let padded_bytes_per_row = align_up(bytes_per_row, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rf-renderer::lens::readback"),
+            size: u64::from(padded_bytes_per_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &output_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        gpu.queue.submit(std::iter::once(encoder.finish()));
+
+        let padded = read_buffer_sync(&gpu.device, &readback_buffer)?;
+        let mut rgba = Vec::with_capacity((bytes_per_row as usize) * (height as usize));
+        for row in padded
+            .chunks(padded_bytes_per_row as usize)
+            .take(height as usize)
+        {
+            rgba.extend_from_slice(&row[..bytes_per_row as usize]);
+        }
+        Ok(rgba)
+    }
+
+    /// The same pass for a picture that is already on the graphics card
+    /// (W44-07): `scene` in, `out` (an [`Self::output_texture`] of the same
+    /// size) drawn, nothing read back. Colour may be premultiplied.
+    pub fn render_texture(
+        &self,
+        gpu: &GpuContext,
+        scene: &wgpu::TextureView,
+        size: (u32, u32),
+        params: &LensParams,
+        out: &wgpu::TextureView,
+    ) {
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rf-renderer::lens::encoder"),
+            });
+        self.encode(gpu, &mut encoder, (scene, None), size, params, out);
+        gpu.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    /// A texture the pass can draw its result into.
+    #[must_use]
+    pub fn output_texture(gpu: &GpuContext, width: u32, height: u32) -> wgpu::Texture {
+        gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rf-renderer::lens::output"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TEX_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+    }
+
+    /// Every draw of the pass: `scene` (and the sprite layer beside it) into
+    /// `out`.
+    fn encode(
+        &self,
+        gpu: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        (scene, sprite): (&wgpu::TextureView, Option<&wgpu::TextureView>),
+        (width, height): (u32, u32),
+        params: &LensParams,
+        out: &wgpu::TextureView,
+    ) {
         let (sw, sh, footprint) = small_size(width, height);
         let geometry = Geometry {
             width,
@@ -533,28 +645,7 @@ impl LensPass {
             sprite_present: sprite.is_some(),
         };
         let blur = params.needs_blur(sprite.is_some());
-
-        let scene_view = upload_texture(gpu, "rf-renderer::lens::scene", scene_rgba, width, height);
-        let sprite_view = sprite
-            .map(|s| upload_texture(gpu, "rf-renderer::lens::sprite", s.rgba, s.width, s.height));
-        let sprite_in = sprite_view.as_ref().unwrap_or(&self.dummy);
-
-        let extent = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-        let output_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("rf-renderer::lens::output"),
-            size: extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: TEX_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let output_view = output_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let sprite_in = sprite.unwrap_or(&self.dummy);
 
         // Two sets of three small targets, ping-ponged by the blur; only
         // allocated when a blur is needed.
@@ -647,33 +738,19 @@ impl LensPass {
             rpass.draw(0..3, 0..1);
         };
 
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rf-renderer::lens::encoder"),
-            });
-        // Keep the buffers alive until submit.
-        let mut buffers = Vec::new();
         let final_inputs: [&wgpu::TextureView; 3] = if let (Some(s0), Some(s1)) = (&set0, &set1) {
             let b_down = ubo((0.0, 0.0));
             let g = bind(
                 &b_down,
-                [
-                    &scene_view,
-                    sprite_in,
-                    &self.dummy,
-                    &self.dummy,
-                    &self.dummy,
-                ],
+                [scene, sprite_in, &self.dummy, &self.dummy, &self.dummy],
             );
-            draw(&mut encoder, &self.down, &g, &[&s0[0], &s0[1], &s0[2]]);
+            draw(encoder, &self.down, &g, &[&s0[0], &s0[1], &s0[2]]);
             let b_h = ubo((1.0, 0.0));
             let g = bind(&b_h, [&s0[0], &s0[1], &s0[2], &self.dummy, &self.dummy]);
-            draw(&mut encoder, &self.blur, &g, &[&s1[0], &s1[1], &s1[2]]);
+            draw(encoder, &self.blur, &g, &[&s1[0], &s1[1], &s1[2]]);
             let b_v = ubo((0.0, 1.0));
             let g = bind(&b_v, [&s1[0], &s1[1], &s1[2], &self.dummy, &self.dummy]);
-            draw(&mut encoder, &self.blur, &g, &[&s0[0], &s0[1], &s0[2]]);
-            buffers.extend([b_down, b_h, b_v]);
+            draw(encoder, &self.blur, &g, &[&s0[0], &s0[1], &s0[2]]);
             [&s0[0], &s0[1], &s0[2]]
         } else {
             [&self.dummy, &self.dummy, &self.dummy]
@@ -682,53 +759,14 @@ impl LensPass {
         let g = bind(
             &b_final,
             [
-                &scene_view,
+                scene,
                 sprite_in,
                 final_inputs[0],
                 final_inputs[1],
                 final_inputs[2],
             ],
         );
-        draw(&mut encoder, &self.fin, &g, &[&output_view]);
-        buffers.push(b_final);
-
-        let bytes_per_row = width * 4;
-        let padded_bytes_per_row = align_up(bytes_per_row, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let readback_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rf-renderer::lens::readback"),
-            size: u64::from(padded_bytes_per_row) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &output_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback_buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            extent,
-        );
-        gpu.queue.submit(std::iter::once(encoder.finish()));
-        drop(buffers);
-
-        let padded = read_buffer_sync(&gpu.device, &readback_buffer)?;
-        let mut rgba = Vec::with_capacity((bytes_per_row as usize) * (height as usize));
-        for row in padded
-            .chunks(padded_bytes_per_row as usize)
-            .take(height as usize)
-        {
-            rgba.extend_from_slice(&row[..bytes_per_row as usize]);
-        }
-        Ok(rgba)
+        draw(encoder, &self.fin, &g, &[out]);
     }
 }
 

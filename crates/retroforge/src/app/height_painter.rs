@@ -370,7 +370,7 @@ impl RetroForgeApp {
                     if session.preview {
                         match &self.diorama_texture {
                             Some(tex) => {
-                                ui.add(egui::Image::from_texture(tex).max_width(306.0));
+                                ui.add(egui::Image::from_texture(tex.sized()).max_width(306.0));
                             }
                             None => {
                                 ui.label(

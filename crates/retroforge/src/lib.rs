@@ -94,6 +94,7 @@ pub mod run_ahead;
 pub mod save_state;
 pub mod scene_facts;
 pub mod scene_key;
+pub mod scene_motion;
 pub mod scout;
 pub mod scout_discovery;
 pub mod scout_find;

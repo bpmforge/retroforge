@@ -194,6 +194,7 @@ pub fn build(s: &Source<'_>) -> Option<Planes> {
             })
             .collect(),
         hud: hud.centred_in(s.window as u32),
+        layers: slots.sets,
     })
 }
 

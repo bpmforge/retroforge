@@ -99,6 +99,9 @@ pub struct Planes {
     pub atlas: Atlas,
     pub back: Vec<BackPlane>,
     pub hud: HudOverlay,
+    /// The layers on each plane, one bit each; the last plane is the sky.
+    /// Empty where nobody asks ([`split`]).
+    pub layers: Vec<u8>,
 }
 
 /// The HUD pixels of a frame, kept apart from the picture.
@@ -482,6 +485,7 @@ pub fn split(s: &LayerSplit<'_>) -> Option<Planes> {
         },
         back,
         hud,
+        layers: Vec::new(),
     })
 }
 

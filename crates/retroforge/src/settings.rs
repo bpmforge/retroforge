@@ -97,6 +97,46 @@ impl PixelAspect {
     }
 }
 
+/// How many dots the 3D view is drawn with (ticket W44-07). It is the one
+/// picture that gains detail from more of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneSharpness {
+    /// At most 2048 across, stretched to the window.
+    Standard,
+    /// Every dot of the window, up to 5120 across.
+    #[default]
+    Full,
+    /// As sharp as `Full`, from half the dots each way and the frames before:
+    /// less work for the graphics card.
+    Upscaled,
+}
+
+impl SceneSharpness {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Full, Self::Upscaled];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Full => "Full",
+            Self::Upscaled => "Upscaled",
+        }
+    }
+
+    /// What it does, for the line below the switch.
+    #[must_use]
+    pub const fn note(self) -> &'static str {
+        match self {
+            Self::Standard => "At most 2048 dots across, stretched to the window.",
+            Self::Full => "Every dot of the window, up to 5120 across.",
+            Self::Upscaled => {
+                "Nearly as sharp as Full with a quarter of the dots: each picture is rebuilt with                  the help of the ones before it. Less work for the graphics card. Games seen from                  above are drawn as with Full."
+            }
+        }
+    }
+}
+
 /// Which MetalFX mode (if any) Settings > Video should use (ticket W16-08;
 /// `docs/design/ENHANCEMENT_WAVE_16.md` §7 Path B). A **scaler** choice,
 /// not an enhancement-ladder toggle (CLAUDE.md law 6: it upscales the
@@ -225,6 +265,8 @@ pub struct VideoSettings {
     /// MetalFX scaler choice (ticket W16-08). `Off` by default; see
     /// [`MetalFxSetting`].
     pub metalfx: MetalFxSetting,
+    /// How sharp the 3D view is drawn (ticket W44-07).
+    pub scene_sharpness: SceneSharpness,
     /// Graphics backend (ticket W29-01). App-wide: it is read once at
     /// startup from the "everything" layer, never per game. `Auto` by
     /// default, so an older settings file loads unchanged.
@@ -247,6 +289,7 @@ impl Default for VideoSettings {
             bezel: false,
             fit_window: true,
             metalfx: MetalFxSetting::default(),
+            scene_sharpness: SceneSharpness::default(),
             graphics_backend: GraphicsBackend::default(),
         }
     }

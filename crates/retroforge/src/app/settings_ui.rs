@@ -721,6 +721,8 @@ changed = true;
             changed = true;
         }
         ui.add_space(6.0);
+        changed |= self.scene_sharpness_controls(ui, &tokens);
+        ui.add_space(6.0);
         // Ticket W21-12.
         changed |= ui
             .checkbox(&mut self.video.fit_window, "Fit the window to the game")

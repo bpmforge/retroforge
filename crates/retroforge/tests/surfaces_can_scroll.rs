@@ -187,6 +187,7 @@ const APP: &[&str] = &[
     include_str!("../src/app/recording.rs"),
     include_str!("../src/app/rewind.rs"),
     include_str!("../src/app/saves.rs"),
+    include_str!("../src/app/scene_card.rs"),
     include_str!("../src/app/scene_view.rs"),
     include_str!("../src/app/scripts.rs"),
     include_str!("../src/app/session.rs"),

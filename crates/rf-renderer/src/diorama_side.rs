@@ -167,6 +167,19 @@ pub struct Band {
 /// far as its art is drawn. `None`: it has no face there.
 pub type Edges = [Option<u8>; 2];
 
+/// How far what a scene shows has moved since the last frame, picture pixels
+/// right and down (ticket W44-07).
+#[derive(Debug, Clone, Copy)]
+pub struct Moved<'a> {
+    /// Per slot of the [`Atlas`], its picture; the blocks move with the
+    /// playfield's.
+    pub slots: &'a [[f32; 2]],
+    /// Per billboard.
+    pub billboards: &'a [[f32; 2]],
+    /// Last frame's [`SideScene::ref_eye`].
+    pub ref_eye: [f32; 3],
+}
+
 /// What a caller that knows more than heights per tile adds to a scene
 /// (ticket W44-06). Each part may be empty: the scene is then drawn as
 /// before.
@@ -461,6 +474,45 @@ pub fn build_vertices_side_classed(
         );
     }
     verts
+}
+
+/// The mesh `verts` of `scene` where last frame had what it shows: a level
+/// scrolls inside the textures, so the mesh itself says nothing of it.
+#[must_use]
+pub fn before(scene: &SideScene<'_>, verts: &[Vertex], moved: &Moved<'_>) -> Vec<Vertex> {
+    let by = |all: &[[f32; 2]], n: usize| all.get(n).copied().unwrap_or([0.0; 2]);
+    let slot_h = 1.0 / scene.atlas.slots.max(1) as f32;
+    let (eye, was) = (scene.ref_eye, moved.ref_eye);
+    let mut out = verts.to_vec();
+    for face in out.chunks_mut(6) {
+        let middle = |i: usize| face.iter().map(|v| v.uv[i]).sum::<f32>() / face.len() as f32;
+        let (u, v) = (middle(0), middle(1));
+        let mut scale = (1.0, 1.0);
+        let shift = match face[0].kind {
+            kind::SPRITE => {
+                let holds = |b: &SideBillboard| {
+                    (b.uv[0]..=b.uv[2]).contains(&u) && (b.uv[1]..=b.uv[3]).contains(&v)
+                };
+                let n = scene.billboards.iter().position(holds);
+                n.map_or([0.0; 2], |n| by(moved.billboards, n))
+            }
+            kind::BACK | kind::SOFT => {
+                // A plane further back is drawn larger, about the eye.
+                let of = |eye: f32| (eye - face[0].pos[2]) / eye.max(1.0);
+                scale = (of(eye[2]), of(was[2]));
+                by(moved.slots, (v / slot_h) as usize)
+            }
+            _ => by(moved.slots, scene.atlas.playfield as usize),
+        };
+        let (now, then) = scale;
+        for v in face {
+            let x = eye[0] + (v.pos[0] - eye[0]) / now - shift[0];
+            let y = eye[1] + (v.pos[1] - eye[1]) / now + shift[1];
+            v.pos[0] = was[0] + (x - was[0]) * then;
+            v.pos[1] = was[1] + (y - was[1]) * then;
+        }
+    }
+    out
 }
 
 /// One back plane: the whole picture of its atlas slot at `z = -back_px`,

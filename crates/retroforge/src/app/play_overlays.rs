@@ -327,12 +327,14 @@ impl RetroForgeApp {
                         // (same grid, same TV stretch, same scale mode), and
                         // the render was made at this rect's size, so toggling
                         // Diorama neither jumps nor letterboxes.
-                        let [tw, th] = texture.size();
-                        let (fw, fh) = self.display_frame_size().unwrap_or((tw, th));
+                        let picture = texture.sized();
+                        let drawn = (picture.size.x as usize, picture.size.y as usize);
+                        let (fw, fh) = self.display_frame_size().unwrap_or(drawn);
                         #[allow(clippy::cast_precision_loss)]
                         let grid = self.display_grid(fw as f32, fh as f32);
                         let response =
-                            crate::play_view::show_frame(ui, texture, grid, par, scale_mode, glow);
+                            crate::play_view::show_frame(ui, picture, grid, par, scale_mode, glow);
+                        texture.paint_over(ui.painter(), response.rect);
                         self.last_play_rect = Some(response.rect);
                     } else {
                         ui.centered_and_justified(|ui| {
