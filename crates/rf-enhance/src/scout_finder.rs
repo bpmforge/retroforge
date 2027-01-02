@@ -228,6 +228,12 @@ const MIN_WALK_FRAMES: u32 = 30;
 /// W35-05: frames walked in a scene that make it a room played in, though the screen never
 /// scrolled.
 const MIN_ROOM_WALK: u32 = 100;
+/// Changes of two bytes together before they can be told to be one number.
+const MIN_WORD_CHANGES: u32 = 8;
+/// What is left of a mode byte's score when it is half of such a number.
+const HALF_OF_A_WORD: f32 = 0.8;
+/// How many frames of play that read a pause's or a speech's value one frame of these excuses.
+const EXCUSED_PER_FRAME: u32 = 50;
 /// W35-05: a direction held counts as walking while the picture changed within this many frames.
 const WALK_LIVE: u32 = 8;
 /// W35-05: the busiest the game's memory has to be (bytes changing per frame, on average) for a
@@ -637,6 +643,8 @@ pub struct ScoutFinder {
     /// Per byte: frames it changed on, those inside a cut's zone, and the
     /// frame of its last change outside one (0: none yet).
     g_changes: Vec<u32>,
+    /// Frames a byte and the one after it changed on together.
+    g_both: Vec<u32>,
     g_cut_changes: Vec<u32>,
     g_last_off: Vec<u64>,
     // frozen states (W35-05)
@@ -739,6 +747,7 @@ impl ScoutFinder {
             zone_until: 0,
             cuts: Vec::new(),
             g_changes: vec![0; len],
+            g_both: vec![0; len],
             g_cut_changes: vec![0; len],
             g_last_off: vec![0; len],
             prev_shown: 0,
@@ -1338,8 +1347,14 @@ impl ScoutFinder {
         }
         let in_zone = f.scene.is_none() || frame <= self.zone_until;
         let m = n.min(self.prev.len());
+        let mut before = false;
         for b in 0..m {
-            if f.ram[b] != self.prev[b] {
+            let changed = f.ram[b] != self.prev[b];
+            if changed && before {
+                self.g_both[b - 1] = self.g_both[b - 1].saturating_add(1);
+            }
+            before = changed;
+            if changed {
                 self.g_changes[b] = self.g_changes[b].saturating_add(1);
                 if in_zone {
                     self.g_cut_changes[b] = self.g_cut_changes[b].saturating_add(1);
@@ -1632,6 +1647,18 @@ impl ScoutFinder {
             .absorb(&gone);
     }
 
+    /// Whether byte `b` and one beside it are one number of two bytes, such as a pointer: they
+    /// changed some times, and mostly together. A mode is a byte of its own: the one above it
+    /// stays 0, or (a mode within the mode) also changes by itself.
+    fn half_of_a_word(&self, b: usize) -> bool {
+        let pair = |lo: usize| {
+            let both = self.g_both[lo];
+            let most = self.g_changes[lo].max(self.g_changes.get(lo + 1).copied().unwrap_or(0));
+            both >= MIN_WORD_CHANGES && both * 2 >= most
+        };
+        pair(b) || b.checked_sub(1).is_some_and(pair)
+    }
+
     /// The values of byte `b` in each state the session showed, as text (diagnostics for the
     /// discovery tests): per scene its frames, the frames inside cut zones and the commonest
     /// values with their counts; then the pause and the speech.
@@ -1672,10 +1699,12 @@ impl ScoutFinder {
                 format!(" zone[{}]", top(&h.zone))
             };
             out += &format!(
-                "\n   scene {:?} frames {} zone {}: {}{z}",
+                "\n   scene {:?} frames {} zone {} scrolled {} walked {}: {}{z}",
                 k.map(|k| k % 100_000),
                 h.frames,
                 h.zone_frames,
+                self.scene_play.get(&k).copied().unwrap_or(0),
+                self.scene_walk.get(&k).copied().unwrap_or(0),
                 top(&h.bins)
             );
         }
@@ -2305,7 +2334,12 @@ impl ScoutFinder {
             let calm = 1.0 / (1.0 + off_cut as f32 / 16.0);
             // A counter changes all the time away from the states' changes: the score is held
             // against it a little.
-            let mode_score = score.mode * (0.8 + 0.2 * calm);
+            let half = if self.half_of_a_word(b) {
+                HALF_OF_A_WORD
+            } else {
+                1.0
+            };
+            let mode_score = score.mode * (0.8 + 0.2 * calm) * half;
             let (freeze_apart, frozen_frames) = score.pause;
             let (speech_apart, speech_frames) = score.speech;
             let same: u32 = rest.iter().map(|h| u32::from(h.bins[b * 256 + mode])).sum();
@@ -2576,13 +2610,19 @@ impl<'a> States<'a> {
         }
     }
 
+    /// The frames of the pauses and the speeches.
+    fn frozen_frames(&self) -> u32 {
+        let hists = [self.paused, self.ignored];
+        hists.into_iter().flatten().map(|h| h.frames).sum()
+    }
+
     /// The values (other than `mode`) byte `b` read on at least a quarter of the frames of a
     /// pause or a speech: when the byte reads one of them in the middle of play, the game was
     /// not in control then either (a door, a text box that does not freeze the picture).
     fn frozen_values(&self, b: usize, mode: usize) -> [bool; 256] {
         let mut out = [false; 256];
         let hists: Vec<&SceneHist> = [self.paused, self.ignored].into_iter().flatten().collect();
-        let total: u32 = hists.iter().map(|h| h.frames).sum();
+        let total = self.frozen_frames();
         if total < MIN_FROZEN_FRAMES {
             return out;
         }
@@ -2604,12 +2644,18 @@ impl<'a> States<'a> {
         };
         let mut play = [0u32; 256];
         self.play.iter().for_each(|h| h.tally(b, false, &mut play));
+        // (Only as much of it as the pauses and speeches seen can speak for: a few frames of a
+        // fade, in which the byte read what it reads in all of the next room, do not make that
+        // room no play.)
+        let mut excused = self.frozen_frames().saturating_mul(EXCUSED_PER_FRAME);
         for (c, _) in play
             .iter_mut()
             .zip(self.frozen_values(b, mode))
             .filter(|(_, f)| *f)
         {
-            *c = 0;
+            let n = excused.min(*c);
+            *c -= n;
+            excused -= n;
         }
         // The share of play the value holds on (a value that changes from room to room while
         // play goes on is data of the room).
@@ -3647,6 +3693,67 @@ mod tests {
         // Fewer than two states: no information.
         assert_eq!(state_information(&[&a]), (0.0, 0.0));
         assert_eq!(state_information(&[]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_short_fade_does_not_write_off_a_room() {
+        // Play is two rooms. Byte 0 is the mode, 3 in both. Byte 1 is room data: 0x84 in the
+        // first, 0x0C in the second, and 0x0C too in the fade between them.
+        let hist = |n: u32, ram: [u8; 2]| {
+            let mut h = SceneHist::new(2);
+            (0..n).for_each(|_| h.count(&ram, false));
+            h
+        };
+        let (one, two) = (hist(1200, [3, 0x84]), hist(3400, [3, 0x0C]));
+        let menu = hist(600, [1, 0]);
+        let cover = |fade: u32, b: usize, mode: usize| {
+            let held = hist(fade, [2, 0x0C]);
+            let states = States {
+                play: vec![&one, &two],
+                scenes: vec![&menu],
+                transit: Vec::new(),
+                all: Vec::new(),
+                paused: None,
+                ignored: Some(&held),
+            };
+            states.score(b, mode).cover
+        };
+        assert!(
+            (cover(14, 0, 3) - 1.0).abs() < 1e-6,
+            "the mode holds in both rooms"
+        );
+        assert!(cover(14, 1, 0x84) < 0.5, "14 frames do not speak for 3400");
+        // A speech as long as that may (its text box is in the room too).
+        assert!(cover(200, 1, 0x84) > 0.9);
+    }
+
+    #[test]
+    fn two_bytes_of_one_number_are_told_from_a_mode_and_its_submode() {
+        const LEN: usize = 0x80;
+        let mut f = ScoutFinder::new(LEN, 1);
+        let mut ram = [0u8; LEN];
+        for t in 0..400u32 {
+            if t % 20 == 0 {
+                // A pointer: both halves, each time.
+                ram[0x10] = ram[0x10].wrapping_add(0x37);
+                ram[0x11] = ram[0x11].wrapping_add(0x15);
+                // A mode: alone, with a high byte that stays 0.
+                ram[0x20] = ram[0x20].wrapping_add(1);
+                // A mode and its submode, which starts over with it and steps in between.
+                ram[0x30] = ram[0x30].wrapping_add(1);
+                ram[0x31] = 0;
+            } else if t % 5 == 0 {
+                ram[0x31] += 1;
+            }
+            f.observe(&Frame {
+                ram: &ram,
+                scene: Some(1),
+                shown: 1,
+                ..Frame::default()
+            });
+        }
+        let half: Vec<usize> = (0..LEN).filter(|&b| f.half_of_a_word(b)).collect();
+        assert_eq!(half, [0x10, 0x11]);
     }
 
     #[test]
