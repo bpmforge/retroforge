@@ -2086,6 +2086,9 @@ fn core_thread_main(
             let feed = feed.with_scene_hints(rf_enhance::scene_tracker::SceneHints {
                 level: level_bytes.as_deref(),
                 axis_sections: scene_key.as_ref().and_then(|k| k.axis_sections),
+                camera: scene_key
+                    .as_ref()
+                    .map_or([None; 2], |k| k.camera(|addr| stepper.peek_bus(addr))),
             });
             let scene = canvases.observe_frame(&bundle, &feed);
             let bundle_size = (bundle.width, bundle.height);

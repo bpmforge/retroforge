@@ -1413,6 +1413,7 @@ impl Scout {
             let hints = rf_enhance::scene_tracker::SceneHints {
                 level: level.as_deref(),
                 axis_sections: self.plan.scene_key.as_ref().and_then(|k| k.axis_sections),
+                ..Default::default()
             };
             let scene = self
                 .acc

@@ -21,7 +21,7 @@ use crate::persistence::Reader;
 use crate::scene_identity::SceneId;
 
 /// Cache-key version tag.
-pub const SETTINGS_HASH: &str = "heights-canvas-v1";
+pub const SETTINGS_HASH: &str = "heights-canvas-v2";
 /// Format version inside the file.
 pub const VERSION: u16 = 1;
 /// Most cells one canvas may hold (a long SMW level is ~5 M 8 px cells at

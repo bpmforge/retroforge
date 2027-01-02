@@ -66,7 +66,9 @@ const PRODUCER: &str = "rf-enhance-stitcher";
 /// v3 (W35-01): scenes cached before the scene-cut world-axis rebase
 /// could sit 512 px off their own scroll, so v2 entries are dropped (the
 /// scout rebuilds them).
-pub const SETTINGS_HASH: &str = "canvas-chunk-v3";
+/// v4 (W44-06): that rebase reached the NES only. A SNES level started over
+/// after a death was written beside itself, 512 px on.
+pub const SETTINGS_HASH: &str = "canvas-chunk-v4";
 
 /// The tag of the retired single-canvas entries (W4-03b), for tests.
 pub const LEGACY_SETTINGS_HASH: &str = "canvas-chunk-v1";

@@ -137,11 +137,15 @@ impl RetroForgeApp {
                 .map(crate::scene_key::SceneKeySpec::from_profile);
             Some(plan)
         });
-        // Ticket W33-09: the `[scene]` table (which RAM bytes name the level).
-        self.scene_key_spec = matched
-            .as_ref()
-            .and_then(|(p, _)| p.scene.as_ref())
-            .map(crate::scene_key::SceneKeySpec::from_profile);
+        // Ticket W33-09: the `[scene]` table (which RAM bytes name the level);
+        // W44-06: with the camera words the `[scout]` table knows.
+        self.scene_key_spec = matched.as_ref().and_then(|(p, _)| {
+            let spec = crate::scene_key::SceneKeySpec::from_profile(p.scene.as_ref()?);
+            Some(match &p.scout {
+                Some(scout) => spec.with_camera(scout),
+                None => spec,
+            })
+        });
         self.send_command(CoreCommand::SetSceneKey(self.scene_key_spec.clone()));
         self.matched_profile = matched.map(|(_, path)| path);
         // Ticket W16-06 bug fix: `self.profile_matched` (the `bool` this

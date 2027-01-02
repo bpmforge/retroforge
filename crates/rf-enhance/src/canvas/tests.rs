@@ -890,6 +890,24 @@ fn a_layer_with_a_different_scroll_on_each_line_lands_each_row_at_its_own_world_
     assert!((0..i64::from(H)).all(|y| row_offsets(bg1, y) == [0].into()));
 }
 
+/// Ticket W44-06: rows below the picture have no registers, and the per-frame
+/// read is a step ahead of what was drawn: they go with the last row shown.
+#[test]
+fn a_row_below_the_picture_goes_with_the_last_one_shown() {
+    let mut acc = CanvasModel::new();
+    let mut b = line_bundle([[0, 0], [0, 8], [0, 0], [0, 0]]);
+    (b.lines[2], b.lines[3]) = (None, None);
+    acc.feed(&b, SceneId(1), Some(&scrolls(2, 2)));
+    let dx: Vec<_> = acc
+        .frames()
+        .unwrap()
+        .row_dx
+        .iter()
+        .map(|r| r[..2].to_vec())
+        .collect();
+    assert_eq!(dx, [[0, 0], [0, 8], [0, 8], [0, 8]]);
+}
+
 #[test]
 fn without_line_registers_the_per_frame_scroll_is_used_as_before() {
     let mut acc = CanvasModel::new();
@@ -1145,7 +1163,16 @@ fn math_applies_to_the_main_layer_only_when_its_own_enable_bit_is_set() {
 /// A bundle of `rows` rows 8 dots wide whose sub screen is opaque (`word` per dot) on the rows
 /// `covered` says, a fixed-colour gap elsewhere, every row with `regs()`.
 fn sub_bundle(rows: u16, covered: impl Fn(u16) -> bool) -> rf_core_api::FrameBundle {
-    use rf_core_api::{ColorMathOp, CoreSink, FrameBundleBuilder, PixelLayer, SubPixel};
+    sub_bundle_over(rows, covered, rf_core_api::PixelLayer::Background(1))
+}
+
+/// The sub screen over a main screen that shows `main` on every dot.
+fn sub_bundle_over(
+    rows: u16,
+    covered: impl Fn(u16) -> bool,
+    main: rf_core_api::PixelLayer,
+) -> rf_core_api::FrameBundle {
+    use rf_core_api::{ColorMathOp, CoreSink, FrameBundleBuilder, PixelLayer, PpuPixel, SubPixel};
     let mut b = FrameBundleBuilder::new(8, rows);
     b.set_capture_wide(true);
     for y in 0..rows {
@@ -1157,6 +1184,13 @@ fn sub_bundle(rows: u16, covered: impl Fn(u16) -> bool) -> rf_core_api::FrameBun
             main_black: false,
             direct: None,
         };
+        let over = PpuPixel {
+            palette_index: 1,
+            layer: main,
+            sprite_id: None,
+            priority: 0,
+        };
+        b.video_scanline(y, &[over; 8]);
         b.sub_scanline(y, &[dot; 8], 0);
         b.line_registers(y, &regs());
     }
@@ -1172,6 +1206,9 @@ fn a_sub_screen_over_the_whole_picture_gives_the_margins_its_row_mean() {
     // Scenery on the lower rows only (a hill band): no overlay, no fill on any row.
     let hills = sub_fill_rows(&sub_bundle(10, |y| y >= 6), &words);
     assert!(hills.iter().all(Option::is_none), "{hills:?}");
+    // A full layer seen through an open main screen (a world map): the scenery, no overlay.
+    let map = sub_bundle_over(10, |_| true, rf_core_api::PixelLayer::Backdrop);
+    assert!(sub_fill_rows(&map, &words).iter().all(Option::is_none));
     // No bundle sub screen at all: nothing.
     assert!(sub_fill_rows(&rf_core_api::FrameBundle::default(), &words).is_empty());
 }
@@ -2169,7 +2206,7 @@ mod scenes {
     fn feed<'a>(level: Option<&'a [u8]>) -> FrameFeed<'a> {
         FrameFeed::bands().with_scene_hints(SceneHints {
             level,
-            axis_sections: None,
+            ..SceneHints::default()
         })
     }
 
@@ -2186,6 +2223,69 @@ mod scenes {
             id = m.observe_frame(&picture(*frame, from + i * 3, 1), &feed(Some(key)));
         }
         id
+    }
+
+    /// Ticket W44-06: a SNES level that starts over lies where it lay, however
+    /// far the camera had come; and where it starts away from its beginning
+    /// (half way, out of a pipe) the game's camera says so.
+    #[test]
+    fn a_level_played_again_lies_where_it_lay() {
+        for known in [true, false] {
+            let mut m = CanvasModel::new();
+            let mut frame = 0;
+            let mut play = |m: &mut CanvasModel, key: Option<&[u8]>, from: i64, n: i64| {
+                let mut last = (SETTLING, None);
+                for at in (0..n).map(|i| from + i * 3) {
+                    frame += 1;
+                    let scroll = LayerScroll {
+                        hofs: at.rem_euclid(512) as u16,
+                        vofs: 0,
+                        tilemap_width: 512,
+                        tilemap_height: 256,
+                        mosaic: false,
+                    };
+                    let scrolls = [Some(scroll), None, None, None];
+                    let hints = SceneHints {
+                        level: key,
+                        camera: if known {
+                            [Some(at), Some(0)]
+                        } else {
+                            [None; 2]
+                        },
+                        ..SceneHints::default()
+                    };
+                    let feed = FrameFeed::registers(Some(&scrolls))
+                        .with_scene_scroll(Some((scroll.hofs, 0)))
+                        .with_scene_hints(hints);
+                    let base = if key.is_some() { 1 } else { 40 };
+                    let id = m.observe_frame(&picture(frame, at, base), &feed);
+                    let world = m.frames().and_then(|f| f.origins[0]);
+                    last = (id, world.map(|(x, _)| x - at));
+                }
+                last
+            };
+            let n = i64::from(SETTLE_FRAMES);
+            let (level, off) = play(&mut m, Some(&[1]), 0, n + 300);
+            assert_ne!(level, SETTLING);
+            assert_eq!(off, Some(0));
+            let before = m.scene_canvases(level.0).expect("canvas")[0].clone();
+            // He dies far into it: the map, and from the beginning again.
+            let (map, _) = play(&mut m, None, 0, n + 30);
+            assert!(map != level && map != SETTLING);
+            assert_eq!(play(&mut m, Some(&[1]), 0, n + 60), (level, Some(0)));
+            let after = &m.scene_canvases(level.0).expect("canvas")[0];
+            assert!(*after == before, "nothing is written beside itself");
+            // He dies again and no map is shown, only a black picture.
+            for _ in 0..4 {
+                assert_eq!(m.observe_frame(&black(0), &feed(None)), SETTLING);
+            }
+            assert_eq!(play(&mut m, Some(&[1]), 0, n + 60), (level, Some(0)));
+            if known {
+                play(&mut m, None, 0, n + 30);
+                let half_way = play(&mut m, Some(&[1]), 1300, n + 60);
+                assert_eq!(half_way, (level, Some(0)));
+            }
+        }
     }
 
     #[test]

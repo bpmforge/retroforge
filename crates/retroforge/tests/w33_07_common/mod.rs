@@ -181,6 +181,7 @@ impl Rig {
         let hints = SceneHints {
             level: level.as_deref(),
             axis_sections: self.scene_key.as_ref().and_then(|k| k.axis_sections),
+            ..Default::default()
         };
         let (scene, scroll): (_, Vec<(Vec<u8>, Vec<u8>)>);
         if self.snes {

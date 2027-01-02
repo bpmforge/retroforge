@@ -124,6 +124,7 @@ pub fn frame(st: &mut EmuStepper, sink: &mut Sink, mask: u16) -> FrameBundle {
             let feed = FrameFeed::bands().with_scene_hints(rf_enhance::scene_tracker::SceneHints {
                 level: level.as_deref(),
                 axis_sections: ob.spec.as_ref().and_then(|k| k.axis_sections),
+                ..Default::default()
             });
             let t0 = std::time::Instant::now();
             let id = ob.model.observe_frame(&bundle, &feed);

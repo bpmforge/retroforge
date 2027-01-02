@@ -192,7 +192,12 @@ pub fn margin_color_layer(
 /// `None` for a transparent sub screen = the fixed colour `$2132`), then
 /// brightness. The rules are fullsnes "SNES PPU Color-Math" (see
 /// [`margin_color`]); shared so the backdrop and the cells agree.
-fn shade(regs: &LineRegisters, main_word: u16, main_bit: u32, sub: Option<u16>) -> [u8; 3] {
+pub(super) fn shade(
+    regs: &LineRegisters,
+    main_word: u16,
+    main_bit: u32,
+    sub: Option<u16>,
+) -> [u8; 3] {
     let main_black = regs.clip_mode == 3;
     let main_word = if main_black { 0 } else { main_word };
     let op = if regs.prevent_mode == 3 || regs.math_enable & (1 << main_bit) == 0 {
@@ -317,7 +322,9 @@ pub fn margin_palette_index(
 /// `word(row, index)` through the row's palette), for rows whose registers
 /// select the sub screen as the second operand AND whose sub screen covers at
 /// least nine dots in ten, and only when nine rows in ten are so covered (a
-/// full-picture overlay, not scenery on part of the picture). `None` elsewhere.
+/// full-picture overlay, not scenery on part of the picture) and the picture
+/// blends it over something on at least half of those dots (a layer seen only
+/// through the open main screen is the scenery itself). `None` elsewhere.
 ///
 /// An animated overlay (A Link to the Past's rain, a moving BG1 on the sub
 /// screen) cannot be remembered cell by cell; its mean over the row is what it
@@ -325,6 +332,8 @@ pub fn margin_palette_index(
 /// the bundle carries no sub screen or no registers.
 #[must_use]
 pub fn sub_fill_rows(bundle: &FrameBundle, word: &dyn Fn(usize, u8) -> u16) -> Vec<Option<u16>> {
+    let width = usize::from(bundle.width);
+    let (mut covered, mut blended) = (0u32, 0u32);
     let mut rows: Vec<Option<u16>> = bundle
         .lines
         .iter()
@@ -336,13 +345,17 @@ pub fn sub_fill_rows(bundle: &FrameBundle, word: &dyn Fn(usize, u8) -> u16) -> V
                 return None;
             }
             let (mut sum, mut n) = ([0u32; 3], 0u32);
-            for p in sub.pixels.iter().filter(|p| !p.fixed) {
+            let main = bundle.video.get(y * width..).unwrap_or_default();
+            for (x, p) in sub.pixels.iter().enumerate().filter(|(_, p)| !p.fixed) {
                 let w = word(y, p.palette_index);
                 for (c, s) in sum.iter_mut().enumerate() {
                     *s += u32::from((w >> (5 * c)) & 0x1F);
                 }
                 n += 1;
+                let open = main.get(x).is_none_or(|m| m.layer == PixelLayer::Backdrop);
+                blended += u32::from(!open && p.op != rf_core_api::ColorMathOp::None);
             }
+            covered += n;
             // Uncovered rows keep the fixed colour as their second operand.
             (n > 0 && n * 10 >= u32::try_from(sub.pixels.len()).unwrap_or(0) * 9).then(|| {
                 (0..3).fold(0u16, |acc, c| {
@@ -353,9 +366,11 @@ pub fn sub_fill_rows(bundle: &FrameBundle, word: &dyn Fn(usize, u8) -> u16) -> V
         .collect();
     // Only a sub screen that covers the whole picture is an overlay (rain, a haze): a layer that
     // fills the bottom of it and not the top (Super Mario World's hills) is scenery, and its
-    // margins are the layer's own cells or the backdrop, never a row mean.
+    // margins are the layer's own cells or the backdrop, never a row mean. Nor is a layer that
+    // shows through the open main screen (that game's world map): its row means streaked the
+    // margins.
     let seen = bundle.lines.iter().filter(|r| r.is_some()).count();
-    if rows.iter().flatten().count() * 10 < seen * 9 {
+    if rows.iter().flatten().count() * 10 < seen * 9 || blended * 2 < covered {
         rows.fill(None);
     }
     rows
