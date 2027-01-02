@@ -469,6 +469,7 @@ pub fn split(s: &LayerSplit<'_>) -> Option<Planes> {
         .map(|slot| BackPlane {
             slot: slot as u32,
             back_px: map.back[slot],
+            ..Default::default()
         })
         .collect();
     Some(Planes {

@@ -30,6 +30,14 @@ pub const NARROW: usize = 256;
 /// rows, a block of most games.
 const BLOCK: usize = 16;
 
+/// Rows between two planes in the atlas. They repeat the planes' edge rows, so
+/// that a plane out of focus is not blurred into the next one.
+const GAP: usize = 8;
+/// How far the blur of the furthest layer reaches at full strength, in dots.
+const BLUR: f32 = 9.0;
+/// How much of the sky's colour lies over that layer then.
+const HAZE: f32 = 0.45;
+
 /// What each row of the picture was drawn with.
 #[derive(Clone, Copy)]
 pub struct Rows<'a> {
@@ -78,6 +86,8 @@ pub struct Source<'a> {
     pub below: usize,
     /// How wide the picture the camera frames is, for the status bar.
     pub window: usize,
+    /// How much the layers behind the playfield are out of focus, `0..=1`.
+    pub focus: f32,
 }
 
 /// Which plane each layer stands on.
@@ -134,7 +144,7 @@ pub fn build(s: &Source<'_>) -> Option<Planes> {
     let slots = Slots::of(s);
     let used = slots.sets.len();
     let count = (used as u32).max(layers::MIN_SLOTS);
-    let pitch = rows + layers::SLOT_GAP as usize;
+    let pitch = rows + GAP;
     let line = width * 4;
     let mut atlas = vec![0u8; count as usize * pitch * line];
 
@@ -160,6 +170,7 @@ pub fn build(s: &Source<'_>) -> Option<Planes> {
         }
     });
     continue_below(&mut atlas[..pitch * line], line, s.height, rows);
+    repeat_edges(&mut atlas, line, rows, used);
 
     Some(Planes {
         atlas_rgba: atlas,
@@ -170,9 +181,16 @@ pub fn build(s: &Source<'_>) -> Option<Planes> {
             playfield: 0,
         },
         back: (1..used)
-            .map(|slot| rf_renderer::diorama_side::BackPlane {
-                slot: slot as u32,
-                back_px: slots.back[slot],
+            .map(|slot| {
+                // The sky itself is all one distance, and nothing behind it.
+                let far = (slots.back[slot] / layers::SET_BACK_PX).clamp(0.0, 1.0);
+                let amount = if slot + 1 < used { far * s.focus } else { 0.0 };
+                rf_renderer::diorama_side::BackPlane {
+                    slot: slot as u32,
+                    back_px: slots.back[slot],
+                    blur_px: amount * BLUR,
+                    haze: amount * HAZE,
+                }
             })
             .collect(),
         hud: hud.centred_in(s.window as u32),
@@ -262,6 +280,23 @@ fn draw_row(s: &Source<'_>, slots: &Slots, hidden: &[bool], y: usize, planes: &m
             if px[3] == 0 {
                 px[..3].copy_from_slice(&behind[..3]);
             }
+        }
+    }
+}
+
+/// Fill the [`GAP`] below each of the first `used` planes: its last row goes on
+/// for one half of it, the next plane's first row begins early in the other.
+fn repeat_edges(atlas: &mut [u8], line: usize, rows: usize, used: usize) {
+    let pitch = rows + GAP;
+    for slot in 0..used {
+        let (last, next) = (slot * pitch + rows - 1, (slot + 1) * pitch);
+        for y in last + 1..next {
+            let from = if y - last > GAP / 2 && slot + 1 < used {
+                next
+            } else {
+                last
+            };
+            atlas.copy_within(from * line..(from + 1) * line, y * line);
         }
     }
 }
@@ -385,6 +420,16 @@ mod tests {
         hud: &HudInfo,
         regs: &[Option<LineRegisters>],
     ) -> Planes {
+        planes_in_focus(live, ids, hud, regs, 0.0)
+    }
+
+    fn planes_in_focus(
+        live: &[u8],
+        ids: &[u8],
+        hud: &HudInfo,
+        regs: &[Option<LineRegisters>],
+        focus: f32,
+    ) -> Planes {
         let c = canvases();
         let frames = LayerFrames {
             scene: 1,
@@ -412,6 +457,7 @@ mod tests {
             right: 200,
             below: 16,
             window: 398,
+            focus,
         })
         .expect("planes")
     }
@@ -482,6 +528,35 @@ mod tests {
             "a block further up"
         );
         assert_eq!(dot(&p, 0, 300, H + 9)[3], 255);
+    }
+
+    #[test]
+    fn hills_are_out_of_focus_and_the_sky_is_not() {
+        let (live, ids) = nothing();
+        let with = |focus| planes_in_focus(&live, &ids, &HudInfo::default(), &[], focus).back;
+        let (none, half, full) = (with(0.0), with(0.5), with(1.0));
+        assert!(none.iter().all(|p| p.blur_px == 0.0 && p.haze == 0.0));
+        assert!(half[0].blur_px > 0.0 && half[0].haze > 0.0);
+        assert!(full[0].blur_px > half[0].blur_px && full[0].haze > half[0].haze);
+        assert_eq!((full[1].blur_px, full[1].haze), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_plane_is_not_blurred_into_the_next_one() {
+        let (line, rows) = (4, 3);
+        let pitch = rows + GAP;
+        let mut atlas = vec![0u8; 3 * pitch * line];
+        for (slot, first, last) in [(0, 10, 12), (1, 20, 22)] {
+            atlas[slot * pitch * line..][..line].fill(first);
+            atlas[(slot * pitch + rows - 1) * line..][..line].fill(last);
+        }
+        repeat_edges(&mut atlas, line, rows, 2);
+        let gap = |slot: usize| -> Vec<u8> {
+            let from = slot * pitch + rows;
+            (from..from + GAP).map(|y| atlas[y * line]).collect()
+        };
+        assert_eq!(gap(0), [12, 12, 12, 12, 20, 20, 20, 20]);
+        assert_eq!(gap(1), [22; GAP], "nothing comes after the last one");
     }
 
     #[test]

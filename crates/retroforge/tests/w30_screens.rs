@@ -4118,7 +4118,7 @@ fn shot_diorama_layers_smw(readme: &mut Vec<String>) {
 /// before, a picture every two seconds of play. The pictures are for looking
 /// at and stay in `target/screens-probe`. `RF_SCREENS_ONLY=scene-walk-smw`;
 /// `RF_WALK_SHOTS` (default 20), `RF_WALK_CAMERA` (`pitch,yaw`, as the sliders
-/// have them).
+/// have them), `RF_WALK_HD2D` (the one-click look instead).
 fn shot_scene_walk(readme: &mut Vec<String>) {
     let name = "scene-walk-smw";
     if !wanted(name) {
@@ -4158,6 +4158,9 @@ fn shot_scene_walk(readme: &mut Vec<String>) {
     h.state_mut()
         .set_diorama_camera_for_test(pitch, yaw, 100, false);
     set_time_of_day(&mut h, 40);
+    if var("RF_WALK_HD2D").is_some() {
+        h.state_mut().toggle_hd2d_for_test();
+    }
     h.state_mut().resume_for_test();
     // Nothing hurts him; a pit still does.
     let code = "7E1497:7F".to_string();

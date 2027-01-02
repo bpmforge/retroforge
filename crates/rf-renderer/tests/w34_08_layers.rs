@@ -160,10 +160,12 @@ fn a_back_plane_matches_the_picture_from_the_front_and_shows_parallax_when_the_c
         BackPlane {
             slot: 1,
             back_px: 40.0,
+            ..Default::default()
         },
         BackPlane {
             slot: 2,
             back_px: 64.0,
+            ..Default::default()
         },
     ];
     let front = render(&gpu, &f, &cam(0.0, 0.0));
@@ -303,6 +305,7 @@ fn a_back_plane_is_not_shadowed_by_the_plane_in_front_of_it() {
     f.back = vec![BackPlane {
         slot: 1,
         back_px: 40.0,
+        ..Default::default()
     }];
     let lum =
         |p: &[u8]| 0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]);

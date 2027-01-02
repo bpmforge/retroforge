@@ -346,6 +346,7 @@ impl RetroForgeApp {
         }
         // Ticket W34-04: without a decoded level the heights are painted or
         // learned from play, on either console.
+        self.scene_view.focused = false;
         if self.diorama_wanted && !self.decoded_diorama_available() {
             if !self.refresh_scene_view(msg) {
                 self.refresh_learned_diorama(msg);
@@ -1164,7 +1165,7 @@ impl RetroForgeApp {
         let settings = &self.current_game_settings;
         let clock =
             (settings.lens_grade && settings.lens_follow_clock).then(|| self.lens_clock.fraction());
-        let params = crate::lens_view::without_shadows_over_diorama(
+        let mut params = crate::lens_view::without_shadows_over_diorama(
             crate::lens_view::lens_params(
                 &self.current_game_settings,
                 clock,
@@ -1172,6 +1173,9 @@ impl RetroForgeApp {
             ),
             true,
         );
+        if self.scene_view.focused {
+            params.tilt_shift = rf_renderer::lens::Effect::OFF;
+        }
         let gpu = self.gpu.as_ref()?;
         let pass = self
             .lens_pass

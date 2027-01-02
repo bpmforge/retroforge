@@ -51,6 +51,8 @@ impl Spec {
 pub struct Facts {
     /// Where the picture's top-left dot is in the level.
     pub camera: Option<(i64, i64)>,
+    /// The player's middle column and the row of their feet, in picture dots.
+    pub player: Option<(i32, i32)>,
     /// The middles of the player and the live objects, in picture dots.
     pub figures: Vec<(i32, i32)>,
     pub ground: Option<Ground>,
@@ -87,14 +89,16 @@ impl Reader {
             (word(x) + HALF - now.cam.0, word(y) + 2 * HALF - now.cam.1)
         });
         let objects = now.objects.iter().flatten().filter(|o| o.alive);
+        let dots = |(x, y): (i64, i64)| Some((i32::try_from(x).ok()?, i32::try_from(y).ok()?));
         let figures = player
             .into_iter()
             .chain(objects.map(|o| (o.world_x + HALF - now.cam.0, o.y + HALF)))
-            .filter_map(|(x, y)| Some((i32::try_from(x).ok()?, i32::try_from(y).ok()?)))
+            .filter_map(dots)
             .collect();
         let ground = self.spec.ground.as_ref();
         Facts {
             camera: Some(camera),
+            player: player.and_then(|(x, y)| dots((x, y + 2 * HALF))),
             figures,
             ground: ground.map(|g| g.read(camera, (REACH, REACH + 256), peek)),
         }
@@ -190,6 +194,7 @@ source = "t"
         let facts = reader.read(None, &|a| ram[a as usize]);
         assert_eq!(facts.camera, Some((256, 0)));
         assert_eq!(facts.figures, [(108, 66), (28, 68)], "slot 0 is not alive");
+        assert_eq!(facts.player, Some((108, 82)), "his middle, his feet");
         assert_eq!(facts.ground, None);
         // Without a recipe there is nothing to read.
         let none = Reader::new(Spec::default()).read(None, &|_| 7);

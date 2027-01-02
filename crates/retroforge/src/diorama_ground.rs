@@ -11,13 +11,15 @@
 //!   shallower than that line, and each one behind it shallower still
 //!   ([`LEDGES`]), so a figure in front of a hill is in front of it from every
 //!   side.
+//! * Solid blocks right under a sloping ledge are the inside of one slanted
+//!   thing (a pipe lying on its side), as deep as the ledge.
 //!
 //! The map knows a ledge but not its body: below it the game has open blocks
 //! with a picture. They belong to the ledge as long as the playfield covers
 //! them.
 
 use rf_enhance::heights::{cluster, Entity, SpriteBox};
-use rf_renderer::diorama_side::{Band, Stand};
+use rf_renderer::diorama_side::{Band, Edges, Stand};
 
 use crate::diorama_layers::Planes;
 use crate::diorama_learned::Lattice;
@@ -54,6 +56,8 @@ pub struct Terrain {
     pub lattice: Lattice,
     pub tops: Vec<[u8; 2]>,
     pub bands: Vec<Band>,
+    /// [`side_edges`].
+    pub edges: Vec<Edges>,
     /// The blocks, in the coordinates of the planes' picture.
     ground: Ground,
     /// The depth of every block of `ground`, in eighths.
@@ -132,6 +136,37 @@ pub fn top_bands(lattice: &Lattice, rgba: &[u8], size: (u32, u32)) -> Vec<Band> 
         .collect()
 }
 
+/// How many dots inside each block its art begins at the left and at the right
+/// edge (the body of a pipe is narrower than its rim). `None`: it does not
+/// reach that edge, so there is no side to show; a slanted outline that
+/// crosses a block leaves one edge open.
+#[must_use]
+pub fn side_edges(lattice: &Lattice, rgba: &[u8], size: (u32, u32)) -> Vec<Edges> {
+    let plane = Plane {
+        rgba,
+        size: (i64::from(size.0), i64::from(size.1)),
+    };
+    let (cols, px) = (lattice.cols as usize, i64::from(lattice.tile_px));
+    let (ox, oy) = (i64::from(lattice.origin.0), i64::from(lattice.origin.1));
+    let filled = |x: i64, y: i64| {
+        let drawn = (y..y + px).filter(|y| plane.drawn(x, *y)).count();
+        drawn as i64 * 2 >= px
+    };
+    let inset = |x: i64, y: i64, step: i64| {
+        let n = (0..=px / 5).find(|n| filled(x + n * step, y))?;
+        u8::try_from(n).ok()
+    };
+    (0..lattice.depth.len())
+        .map(|at| {
+            if lattice.depth[at] == 0 {
+                return [None; 2];
+            }
+            let (x, y) = (ox + (at % cols) as i64 * px, oy + (at / cols) as i64 * px);
+            [inset(x, y, 1), inset(x + px - 1, y, -1)]
+        })
+        .collect()
+}
+
 impl Terrain {
     /// The ground of the picture `planes` shows, whose own 256 dots start at
     /// column `left` and end at row `shown`. `None` when the map does not fit
@@ -165,6 +200,7 @@ impl Terrain {
             }
         }
         level_ledges(&ground, &mut columns);
+        join_slanted(&ground, &mut columns);
         let cols = ground.cols as usize;
         let mut depth = vec![0u8; ground.cells.len()];
         for (c, column) in columns.iter().enumerate() {
@@ -184,8 +220,9 @@ impl Terrain {
                 slope: vec![0; depth.len()],
                 depth: depth.clone(),
             },
-            tops: ground.cells.iter().map(|c| c.surface).collect(),
+            tops: cuts(&ground, &depth),
             bands: vec![Band::default(); depth.len()],
+            edges: Vec::new(),
             ground,
             depth,
         };
@@ -193,6 +230,11 @@ impl Terrain {
         for (at, surface, band) in ends {
             (out.tops[at], out.bands[at]) = (surface, band);
         }
+        out.edges = side_edges(
+            &out.lattice,
+            plane.rgba,
+            (plane.size.0 as u32, plane.size.1 as u32),
+        );
         Some(out)
     }
 
@@ -373,6 +415,18 @@ fn outline(ground: &Ground, plane: &Plane<'_>, (c, r): (usize, usize)) -> Option
     straight.then_some([l as u8, r as u8])
 }
 
+/// Whether the picture shows a block but for a few dots: some are not known
+/// yet where a figure stood in front of it.
+fn mostly_drawn(ground: &Ground, plane: &Plane<'_>, (c, r): (usize, usize)) -> bool {
+    let px = i64::from(ground.cell_px);
+    let (x, y) = (
+        ground.origin.0 + c as i64 * px,
+        ground.origin.1 + r as i64 * px,
+    );
+    let drawn = (0..px * px).filter(|i| plane.drawn(x + i % px, y + i / px));
+    drawn.count() as i64 * 4 >= px * px * 3
+}
+
 /// The body of a ledge goes on beside its columns as long as the game fills it
 /// with the block most such bodies are made of, and ends with the block that
 /// borders on it: earth that hangs over its own ledge is as deep as the rest
@@ -408,8 +462,13 @@ fn fill_sideways(
                 } else if let Some(deep) = body.take() {
                     // It must begin where the body ends, near the top.
                     let near = usize::from(!right);
-                    let surface = outline(ground, plane, (c, r))
-                        .filter(|s| i64::from(s[near]) <= px / 4 && cell.block == Block::Open);
+                    let more = cell.id == earth && mostly_drawn(ground, plane, (c, r));
+                    let surface = (if more {
+                        Some([0, 0])
+                    } else {
+                        outline(ground, plane, (c, r))
+                    })
+                    .filter(|s| i64::from(s[near]) <= px / 4 && cell.block == Block::Open);
                     let Some(surface) = surface else {
                         continue;
                     };
@@ -435,6 +494,34 @@ fn fill_sideways(
         }
     }
     ends
+}
+
+/// How far below its top edge each block is cut off. A slope that comes out of
+/// the side of another hill is not: the earth above it is that hill's.
+fn cuts(ground: &Ground, depth: &[u8]) -> Vec<[u8; 2]> {
+    let cols = ground.cols as usize;
+    let inside = |at: usize| at >= cols && depth[at] > 0 && depth[at - cols] >= depth[at];
+    let cells = ground.cells.iter().enumerate();
+    cells
+        .map(|(at, c)| if inside(at) { [0, 0] } else { c.surface })
+        .collect()
+}
+
+/// Solid blocks a sloping ledge lies on, with no more than one open block
+/// between them, get its depth.
+fn join_slanted(ground: &Ground, columns: &mut [Vec<Piece>]) {
+    for (c, column) in columns.iter_mut().enumerate() {
+        // Lowest first.
+        for i in 1..column.len() {
+            let (over, under) = (column[i], column[i - 1]);
+            let [l, r] = ground.cell(c as i64, over.top).surface;
+            let slope = over.block == Block::Ledge && l != r;
+            let close = over.end == under.top && over.end - over.top <= 2;
+            if slope && close && under.block == Block::Solid && under.depth != FLOOR {
+                column[i - 1].depth = over.depth;
+            }
+        }
+    }
 }
 
 /// A ledge keeps one depth along its whole length, the shallowest any of its
@@ -744,10 +831,57 @@ mod tests {
         assert_eq!(t.tops[2 * 16 + 10], [0, 15], "a slope");
         let band = t.bands[2 * 16 + 10];
         assert_eq!((band.x, band.y, band.rows), (144, 32, 16));
+        // So does a slope with more of the same earth right above it, but for
+        // the cut: that earth is another hill's.
+        let mut deeper = g.clone();
+        deeper.cells[3 * 16 + 7].surface = [16, 0];
+        let t = Terrain::new(&deeper, &p, 0, 128).expect("fits");
+        assert_eq!(t.tops[3 * 16 + 7], [0, 0]);
+        // A few dots nobody has seen yet do not matter, where the block is the
+        // same earth as the body.
+        for x in 130..135 {
+            p.atlas_rgba[(40 * 256 + x) * 4 + 3] = 0;
+        }
+        let t = Terrain::new(&g, &p, 0, 128).expect("fits");
+        assert_eq!(depth(&t, 8, 2), LEDGES[0]);
         // A block with a hole in its picture stays flat and ends the body.
-        p.atlas_rgba[(40 * 256 + 8 * 16) * 4 + 3] = 0;
+        for i in 0..16 * 6 {
+            p.atlas_rgba[((36 + i / 16) * 256 + 8 * 16 + i % 16) * 4 + 3] = 0;
+        }
         let t = Terrain::new(&g, &p, 0, 128).expect("fits");
         assert_eq!((depth(&t, 7, 2), depth(&t, 8, 2)), (LEDGES[0], 0));
+    }
+
+    /// A pipe on its side: a slope, solid blocks under it, one open between.
+    #[test]
+    fn a_slanted_thing_is_as_deep_as_the_ledge_on_top_of_it() {
+        let mut g = ground();
+        g.cells[5 * 16 + 5].block = Block::Solid;
+        let t = Terrain::new(&g, &planes(), 0, 128).expect("fits");
+        assert_eq!(depth(&t, 5, 3), LEDGES[0], "the slope");
+        assert_eq!(depth(&t, 5, 5), LEDGES[0], "and what is inside");
+        // Under level ground a solid block is a thing of its own.
+        g.cells[3 * 16 + 5].surface = [0, 0];
+        let t = Terrain::new(&g, &planes(), 0, 128).expect("fits");
+        assert_eq!(depth(&t, 5, 5), SOLID);
+    }
+
+    #[test]
+    fn a_side_stands_where_the_picture_begins() {
+        let (t, mut p) = (terrain(), planes());
+        let pipe = 4 * 16 + 12;
+        let edge = |p: &Planes| side_edges(&t.lattice, &p.atlas_rgba, (256, 128))[pipe][0];
+        assert_eq!(edge(&p), Some(0));
+        let mut open = |columns: std::ops::Range<usize>| {
+            for y in 64..80 {
+                for x in columns.clone() {
+                    p.atlas_rgba[(y * 256 + 192 + x) * 4 + 3] = 0;
+                }
+            }
+            edge(&p)
+        };
+        assert_eq!(open(0..3), Some(3), "a pipe narrower than its rim");
+        assert_eq!(open(3..8), None, "no side here");
     }
 
     #[test]

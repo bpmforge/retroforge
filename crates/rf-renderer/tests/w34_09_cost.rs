@@ -167,6 +167,7 @@ fn layered_side_pass_cost_at_the_4x_window() {
                 .map(|s| BackPlane {
                     slot: s,
                     back_px: 24.0 * s as f32,
+                    ..Default::default()
                 })
                 .collect();
             for i in 0..30 {

@@ -50,6 +50,9 @@ pub(super) struct SceneView {
     /// past the start of the level, in dots.
     slide: f32,
     scene: Option<u64>,
+    /// The picture on screen is this scene with its distance out of focus, so
+    /// the lens leaves that alone.
+    pub(super) focused: bool,
 }
 
 impl SceneView {
@@ -161,10 +164,12 @@ impl RetroForgeApp {
         // Where the camera looks: the player, or the middle of the picture,
         // in the picture's own dots.
         let view = self.diorama_view();
-        let player = heights
-            .player
-            .filter(|p| p.visible)
-            .map(|p| (p.centre.0 as f32, p.feet_y as f32));
+        let facts = msg.scene.as_deref();
+        let learned = heights.player.filter(|p| p.visible);
+        let player = facts
+            .and_then(|f| f.player)
+            .map(|(x, feet)| (x as f32, feet as f32))
+            .or(learned.map(|p| (p.centre.0 as f32, p.feet_y as f32)));
         let middle = (NARROW as f32 / 2.0, rows as f32 / 2.0);
         let centre = if view.follow {
             self.diorama_smoother
@@ -191,6 +196,14 @@ impl RetroForgeApp {
         let core_pad = (msg.width - NARROW) / 2;
         let live = middle_dots(&msg.rgba, msg.width, core_pad, rows);
         let nothing = LayerCanvases::default();
+        // The lens's focus by screen rows would blur the player's own feet; the
+        // scene knows how far away each layer is.
+        let tilt = crate::lens_view::lens_params(&self.current_game_settings, None, 0).tilt_shift;
+        let focus = if self.lens_effective() {
+            tilt.level()
+        } else {
+            0.0
+        };
         let planes = scene::build(&scene::Source {
             canvases: if fresh {
                 &self.ultrawide_layers
@@ -218,13 +231,13 @@ impl RetroForgeApp {
             right,
             below,
             window,
+            focus,
         });
         let Some(planes) = planes else {
             return false;
         };
 
         // The ground: the game's own map, where it fits the picture.
-        let facts = msg.scene.as_deref();
         let terrain = facts
             .and_then(|f| f.ground.as_ref())
             .and_then(|g| Terrain::new(g, &planes, left as i64, rows as i64));
@@ -325,6 +338,7 @@ impl RetroForgeApp {
                 stage: Stage {
                     tops: terrain.as_ref().map_or(&[], |t| &t.tops),
                     bands: terrain.as_ref().map_or(&[], |t| &t.bands),
+                    edges: terrain.as_ref().map_or(&[], |t| &t.edges),
                     stands: &stands,
                     plain_edges: true,
                 },
@@ -335,6 +349,7 @@ impl RetroForgeApp {
         );
         let pass_ms = t_pass.elapsed().as_secs_f64() * 1000.0;
         self.diorama_hud = planes.hud;
+        self.scene_view.focused = focus > 0.0;
         self.diorama_budget
             .record_sample_ms(build_ms + pass_ms + self.diorama_hud_ms);
         self.note_diorama_stages(build_ms, pass_ms);

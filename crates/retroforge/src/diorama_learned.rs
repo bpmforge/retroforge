@@ -557,11 +557,12 @@ pub fn render_side(
         ),
     };
     let mut stage = f.stage;
-    let bands;
+    let (bands, edges);
     if stage.bands.is_empty() {
         let size = (ground_size.0, atlas.pitch_px as u32);
         bands = crate::diorama_ground::top_bands(f.lattice, ground_rgba, size);
-        stage.bands = &bands;
+        edges = crate::diorama_ground::side_edges(f.lattice, ground_rgba, size);
+        (stage.bands, stage.edges) = (&bands, &edges);
     }
     let scene = SideScene {
         plane_w: gw,

@@ -94,6 +94,11 @@ pub mod kind {
     /// shadow falls on the plane it stands on; on a plane tens of pixels
     /// behind it, it would land displaced and read as a floating blob.
     pub const BACK: u32 = 5;
+    /// A [`BACK`] plane out of focus in the distance (W44-07). Its
+    /// `color` holds no colour: `r` is how much of the furthest plane's
+    /// colour lies over it, `g` the reach of the blur in texels, `b` how far
+    /// below its own slot the furthest plane's lies, in `v`.
+    pub const SOFT: u32 = 6;
 }
 
 /// World-space height (pixels) of one [`WALL_HEIGHT_EIGHTHS`]-style
