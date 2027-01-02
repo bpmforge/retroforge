@@ -307,7 +307,7 @@ repo's `profiles/` (shipped profiles stay byte-identical; tested). A shipped
 or saved table is always tried with the W33-06 self-check, so a wrong row costs
 margins, never corruption. With the hand tables removed the finder reached SMW
 5120 px, SMB3 2816, MM2 2560 (100% of each), and a scout for Mega Man X with
-no hand table: 1024 px.
+no hand table: 2820 px (1024 until the test's script was corrected in W44).
 
 A scout stops at its frame budget, after `stall_frames` without new level, or
 when the camera jumps (a scene change). Sprites are never taken from it. See

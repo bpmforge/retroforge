@@ -185,7 +185,12 @@ fn discover_mm2() {
 #[test]
 #[ignore = "needs MMX"]
 fn discover_mmx() {
-    let _ = discover_game(MMX, MMX_TO_LEVEL, MMX_PLAY, false);
+    // (No hand-made table to compare with.)
+    if rom_file(MMX.0, MMX.1).is_none() {
+        return;
+    }
+    let (_, width, _) = discover_game(MMX, MMX_TO_LEVEL, MMX_PLAY, false).expect("a table");
+    assert!(width >= 1024, "scouted {width} px");
 }
 
 /// Explore: scout trials with the hand-made table, with and without its hold.
