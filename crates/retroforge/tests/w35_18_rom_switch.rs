@@ -35,6 +35,7 @@ use retroforge::core_thread::{CoreCommand, SnesDebugFrame};
 use retroforge::game_settings::Mode;
 use retroforge::live_heights::HeightTable;
 use retroforge::live_learn::HeightsFrame;
+use retroforge::settings::SceneSharpness;
 use rf_enhance::heights::{
     Class, HeightGrid, Orientation, OrientationGuess, OrientationSource, SpriteBox, Stats,
     TileCell, TileGrid,
@@ -342,7 +343,11 @@ struct Shown {
 
 struct Rig {
     h: H,
+    sharpness: SceneSharpness,
 }
+
+/// Both ways the picture reaches the window.
+const WAYS: [SceneSharpness; 2] = [SceneSharpness::Standard, SceneSharpness::Full];
 
 fn new_harness(w: f32, h: f32) -> H {
     let mut harness = Harness::builder()
@@ -354,14 +359,23 @@ fn new_harness(w: f32, h: f32) -> H {
 }
 
 impl Rig {
-    fn new() -> Option<Self> {
+    fn new(sharpness: SceneSharpness) -> Option<Self> {
         let h = new_harness(WINDOW_SIZE[0], WINDOW_SIZE[1]);
         if !h.state().gpu_available_for_test() {
             assert!(std::env::var_os("CI").is_none(), "cannot skip in CI");
             eprintln!("SKIP: no wgpu adapter");
             return None;
         }
-        Some(Self { h })
+        Some(Self { h, sharpness })
+    }
+
+    /// Staging buffers of a running pass: a fixed pair where the picture is
+    /// read back (Standard), none where it stays on the card (W44-07).
+    fn staging(&self) -> usize {
+        match self.sharpness {
+            SceneSharpness::Standard => 2,
+            SceneSharpness::Full | SceneSharpness::Upscaled => 0,
+        }
     }
 
     fn app(&mut self) -> &mut RetroForgeApp {
@@ -372,6 +386,9 @@ impl Rig {
     /// its own), so the frames in these tests are the ones injected.
     fn open(&mut self, p: &Path) {
         self.app().open_rom_path(p);
+        // Opening a game loads the saved settings.
+        let sharpness = self.sharpness;
+        self.app().video_settings_mut_for_test().scene_sharpness = sharpness;
         self.h.run_steps(3);
     }
 
@@ -450,12 +467,12 @@ fn assert_nothing_alive(what: &str) {
     );
 }
 
-fn assert_one_pass_alive(what: &str) {
+fn assert_one_pass_alive(what: &str, staging: usize) {
     let live = live_resources();
     assert_eq!(live.passes, 1, "{what}: {live:?}");
     assert_eq!(
-        live.readback_buffers, 2,
-        "{what}: a fixed pair of staging buffers: {live:?}"
+        live.readback_buffers, staging,
+        "{what}: a fixed number of staging buffers: {live:?}"
     );
     assert!(live.sampled_textures <= 2, "{what}: {live:?}");
 }
@@ -473,8 +490,8 @@ struct Case {
 }
 
 /// The new game's frames from a session that never ran another game.
-fn reference(path: &Path, to: Scene, n: usize) -> Vec<Shown> {
-    let mut rig = Rig::new().expect("gpu checked by the caller");
+fn reference(path: &Path, to: Scene, n: usize, sharpness: SceneSharpness) -> Vec<Shown> {
+    let mut rig = Rig::new(sharpness).expect("gpu checked by the caller");
     rig.open(path);
     rig.setup(to.kind);
     rig.arm(to.kind);
@@ -483,20 +500,28 @@ fn reference(path: &Path, to: Scene, n: usize) -> Vec<Shown> {
 
 const N: usize = 8;
 
-/// Run `from` (path, scene) then switch to `to`; assert every property.
+/// Run `from` (path, scene) then switch to `to`, both ways; assert every property.
 fn switch_case(case: Case, from: (&Path, Scene), to: (&Path, Scene)) {
-    let Some(mut rig) = Rig::new() else { return };
+    for sharpness in WAYS {
+        switch_one_way(case, from, to, sharpness);
+    }
+}
+
+fn switch_one_way(case: Case, from: (&Path, Scene), to: (&Path, Scene), sharpness: SceneSharpness) {
+    let Some(mut rig) = Rig::new(sharpness) else {
+        return;
+    };
     // Seed both games' saved settings: Diorama on, HD-2D preset on.
     rig.open(to.0);
     rig.setup(to.1.kind);
     rig.open(from.0);
     rig.setup(from.1.kind);
     rig.arm(from.1.kind);
-    let want = reference(to.0, to.1, N);
+    let want = reference(to.0, to.1, N, sharpness);
     // A reference session is deterministic, or nothing below means anything.
     assert_eq!(
         want,
-        reference(to.0, to.1, N),
+        reference(to.0, to.1, N, sharpness),
         "{}: reference differs run to run",
         case.name
     );
@@ -519,7 +544,7 @@ fn switch_case(case: Case, from: (&Path, Scene), to: (&Path, Scene)) {
         "{}: old game drew nothing",
         case.name
     );
-    assert_one_pass_alive("old game running");
+    assert_one_pass_alive("old game running", rig.staging());
     let old_hashes: Vec<u64> = old.iter().filter_map(|s| s.hash).collect();
     let old_size = old.last().and_then(|s| s.size);
     let old_sender = rig.app().core_cmd_sender_for_test().expect("old core");
@@ -612,7 +637,7 @@ fn switch_case(case: Case, from: (&Path, Scene), to: (&Path, Scene)) {
             frame.1
         );
     }
-    assert_one_pass_alive("new game running");
+    assert_one_pass_alive("new game running", rig.staging());
     assert!(
         !rig.app().widescreen_on_for_test(),
         "{}: widescreen outlived the switch",
@@ -710,7 +735,9 @@ fn nes_to_snes_different_frame_size() {
 #[test]
 fn switching_with_a_readback_in_flight_never_panics_or_leaks() {
     let _g = lock();
-    let Some(mut rig) = Rig::new() else { return };
+    let Some(mut rig) = Rig::new(SceneSharpness::Standard) else {
+        return;
+    };
     let games = [
         (
             fixture(SNES_A),
@@ -755,7 +782,7 @@ fn switching_with_a_readback_in_flight_never_panics_or_leaks() {
         // drops the pass before anything collects it.
         let shown = rig.frame(*s);
         assert!(shown.hash.is_some(), "round {round}: no Diorama");
-        assert_one_pass_alive(&format!("round {round}"));
+        assert_one_pass_alive(&format!("round {round}"), rig.staging());
         last_sender = rig.app().core_cmd_sender_for_test();
     }
 }
@@ -821,7 +848,9 @@ fn switching_with_32_9_widescreen_on() {
 #[test]
 fn diorama_settings_follow_the_per_game_rule() {
     let _g = lock();
-    let Some(mut rig) = Rig::new() else { return };
+    let Some(mut rig) = Rig::new(SceneSharpness::default()) else {
+        return;
+    };
     let (a, b) = (fixture(SNES_A), fixture(NES_A));
     rig.open(&a);
     rig.setup(Kind::Snes);
@@ -882,7 +911,9 @@ fn diorama_settings_follow_the_per_game_rule() {
 )]
 fn ten_switches_with_real_cores_are_flat() {
     let _g = lock();
-    let Some(mut rig) = Rig::new() else { return };
+    let Some(mut rig) = Rig::new(SceneSharpness::default()) else {
+        return;
+    };
     let snes = fixture(SNES_A);
     let nes = env().nrom.clone();
     rig.open(&snes);
@@ -989,7 +1020,9 @@ fn real_switch(name: &str, a: (&str, &str, Kind), b: (&str, &str, Kind)) {
         eprintln!("SKIP {name}: ROMs not found");
         return;
     };
-    let Some(mut rig) = Rig::new() else { return };
+    let Some(mut rig) = Rig::new(SceneSharpness::default()) else {
+        return;
+    };
     rig.open(&pb);
     rig.setup(b.2);
     rig.open(&pa);
@@ -1030,7 +1063,7 @@ fn real_switch(name: &str, a: (&str, &str, Kind), b: (&str, &str, Kind)) {
     // new game's own cold start produces it (a blank boot screen is blank in
     // both): ask a clean session what the new game shows first.
     let reference = {
-        let mut r = Rig::new().expect("gpu");
+        let mut r = Rig::new(SceneSharpness::default()).expect("gpu");
         r.open(&pb);
         r.setup(b.2);
         r.arm(b.2);

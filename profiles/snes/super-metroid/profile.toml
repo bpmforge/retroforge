@@ -78,6 +78,8 @@ entity_overlay = false
 
 [camera]
 mode = "side_scroller"
+x = { addr = 0x7E0911, type = "u16" }
+y = { addr = 0x7E0915, type = "u16" }
 
 # Observed: the energy, the weapons and the small map are the top 31 lines, on
 # black; they stay where they are while the layer that draws them scrolls below.
@@ -85,8 +87,6 @@ mode = "side_scroller"
 region = "top"
 scanlines = [0, 31]
 detect = "static_rows"
-x = { addr = 0x7E0911, type = "u16" }
-y = { addr = 0x7E0915, type = "u16" }
 
 [[memory_map]]
 addr = 0x7E09C2
