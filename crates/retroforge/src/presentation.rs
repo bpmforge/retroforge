@@ -176,6 +176,7 @@ impl Tracker {
         let cam_y = self.spec.cam_y.map_or(0, |(a, w)| word(a, w));
         let key = self.spec.scene.map_or(0, |(a, w)| word(a, w) as u64);
         let scene = key.wrapping_mul(1_000_003).wrapping_add(self.bump) + 1;
+        let scrolls_up = self.spec.cam_y.is_some();
         let objects = self.spec.table.as_ref().map(|t| {
             let at = |off: Option<u32>, k: u32| off.map(|o| t.base + o + k * t.stride);
             (0..t.slots)
@@ -183,12 +184,20 @@ impl Tracker {
                     let lo = at(t.x_lo, k).map_or(0, |a| i64::from(peek(a)));
                     let hi = at(t.x_hi, k).map_or(0, |a| i64::from(peek(a)));
                     let alive = at(t.state, k).map_or(lo | hi != 0, |a| peek(a) != 0);
+                    let y_lo = at(t.y, k).map_or(0, |a| i64::from(peek(a)));
+                    // Ticket W44-04: a game whose camera moves up and down keeps a place in the
+                    // level, the others the row of the picture.
+                    let y = match (scrolls_up, at(t.y_hi, k)) {
+                        (false, _) => y_lo,
+                        (true, Some(a)) => i64::from(peek(a)) * 256 + y_lo - cam_y,
+                        (true, None) => (y_lo - cam_y).rem_euclid(256),
+                    };
                     ObjectFact {
                         slot: k as u16,
                         kind: at(t.kind, k).map_or(0, peek),
                         alive,
                         world_x: hi * 256 + lo,
-                        y: at(t.y, k).map_or(0, |a| i64::from(peek(a))),
+                        y,
                     }
                 })
                 .collect()
@@ -260,6 +269,27 @@ source = "t"
         assert_eq!((o[1].world_x, o[1].y), (0x334, 90));
     }
 
+    /// Ticket W44-04.
+    #[test]
+    fn a_place_in_the_level_becomes_a_row_of_the_picture() {
+        let camera = "[[ram]]\naddr = 0x30\nwidth = 2\nname = \"camera_y\"\ngrade = \"observed\"\nsource = \"t\"\n";
+        let mut ram = vec![0u8; 0x800];
+        ram[0x401] = 1;
+        ram[0x4a1] = 0x50;
+        ram[0x4b1] = 0x01;
+        (ram[0x30], ram[0x31]) = (0xC0, 0x00);
+        let read = |text: &str| {
+            let spec = Spec::from_recipe(&recipe(text)).expect("spec");
+            let o = Tracker::new(spec).read(&|a| ram[a as usize]).objects;
+            o.expect("table")[1].y
+        };
+        let high = MM2.replace("y = 0xa0", "y = 0xa0\ny_hi = 0xb0");
+        assert_eq!(read(&format!("{camera}{high}")), 0x150 - 0xC0);
+        // Without the high byte the row is the nearest one below the picture's top.
+        assert_eq!(read(&format!("{camera}{MM2}")), 0x150 - 0xC0);
+        assert_eq!(read(MM2), 0x50, "no vertical camera: the row itself");
+    }
+
     #[test]
     fn low_byte_camera_is_unwrapped_and_jumps_start_a_scene() {
         let spec = Spec::from_recipe(&recipe(
@@ -316,7 +346,7 @@ source = "t"
     fn shipped_recipes_resolve() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
         for (p, objects, full) in [
-            ("snes/super-mario-world", false, true),
+            ("snes/super-mario-world", true, true),
             ("snes/super-metroid", false, false),
             ("nes/castlevania", true, false),
             ("nes/mega-man-2", true, false),

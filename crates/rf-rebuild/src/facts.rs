@@ -119,6 +119,16 @@ pub fn merge_facts(base: &Recipe, facts: &Recipe) -> Result<FactMerge, FactRefus
         );
         tally(t, "tile", format!("{:#x}..={:#x}", row.first, row.last));
     }
+    for row in &facts.tile_maps {
+        let t = merge_row(
+            &mut r.tile_maps,
+            row,
+            |a, b| a.name == b.name,
+            |x| x.grade,
+            |x, g| x.grade = g,
+        );
+        tally(t, "tile_map", row.name.clone());
+    }
     for row in &facts.data_regions {
         let t = merge_row(
             &mut r.data_regions,
@@ -185,6 +195,7 @@ const _: fn(&Recipe) = |r| {
         patches: _,
         object_tables: _,
         tiles: _,
+        tile_maps: _,
         data_regions: _,
     } = r;
 };

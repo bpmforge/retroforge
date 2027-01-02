@@ -55,8 +55,22 @@
 //! last = 0x1f                          # inclusive
 //! layer = 1                            # optional
 //! tileset = "grass"                    # optional
+//! surface = [16, 12]                   # optional: dots below the top edge, left and right
 //! grade = "candidate"
 //! source = "ai:..."
+//!
+//! # The blocks of the level being played, in RAM (ticket W44-10). Block
+//! # (col, row) is at base + (col / cols) * cols * rows + row * cols + col % cols.
+//! [[tile_map]]
+//! name = "blocks"
+//! base = 0x7EC800
+//! high = 0x7FC800                      # optional: the ids' high bytes
+//! tile_px = 16
+//! cols = 16                            # of one screen of the map
+//! rows = 27
+//! screens = 20
+//! grade = "observed"
+//! source = "observed: ..."
 //!
 //! # Data regions (ticket W38-01): where ROM tables and level data are, found
 //! # by the data-region finder from how the code reads ROM. Offsets and sizes
@@ -100,7 +114,7 @@ use std::path::Path;
 use rf_rebuild::dataregion::{Part, RegionKind};
 use rf_rebuild::{
     DataRegion, EntryKind, Grade, HookPoints, ObjectTable, PatchRow, RamMeaning, Recipe,
-    RecipeFunction, TileClass, TileSemantics,
+    RecipeFunction, TileClass, TileMap, TileSemantics,
 };
 use serde::Deserialize;
 
@@ -234,6 +248,8 @@ struct RecipeDoc {
     #[serde(default)]
     tile: Vec<TileDoc>,
     #[serde(default)]
+    tile_map: Vec<TileMapDoc>,
+    #[serde(default)]
     data_region: Vec<DataRegionDoc>,
 }
 
@@ -320,6 +336,21 @@ struct TileDoc {
     last: u32,
     layer: Option<u8>,
     tileset: Option<String>,
+    surface: Option<[u8; 2]>,
+    source: Option<String>,
+    grade: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TileMapDoc {
+    name: String,
+    base: u32,
+    high: Option<u32>,
+    tile_px: u32,
+    cols: u32,
+    rows: u32,
+    screens: u32,
     source: Option<String>,
     grade: Option<String>,
 }
@@ -573,7 +604,40 @@ pub fn load_recipe_noted(text: &str) -> Result<(Recipe, usize), RecipeError> {
             last: row.last,
             layer: row.layer,
             tileset: row.tileset,
+            surface: row.surface,
             source,
+        });
+    }
+    let mut tile_maps: Vec<TileMap> = Vec::new();
+    for row in doc.tile_map {
+        let bad = |why| RecipeError::BadFact {
+            table: "tile_map",
+            name: row.name.clone(),
+            why,
+        };
+        if tile_maps.iter().any(|t| t.name == row.name) {
+            return Err(bad("appears twice"));
+        }
+        if !matches!(row.tile_px, 8 | 16 | 32) {
+            return Err(bad("tile_px is not 8, 16 or 32"));
+        }
+        let cells = [row.cols, row.rows, row.screens]
+            .iter()
+            .try_fold(1u32, |n, v| n.checked_mul(*v));
+        if !cells.is_some_and(|n| (1..=1 << 20).contains(&n)) {
+            return Err(bad("needs cols, rows and screens that fit a memory"));
+        }
+        let source = source_of("tile_map", &row.name, row.source.clone())?;
+        tile_maps.push(TileMap {
+            grade: grade_of(&row.name, row.grade.as_deref(), &source, &mut legacy)?,
+            source,
+            name: row.name,
+            base: row.base,
+            high: row.high,
+            tile_px: row.tile_px,
+            cols: row.cols,
+            rows: row.rows,
+            screens: row.screens,
         });
     }
     let mut data_regions: Vec<DataRegion> = Vec::new();
@@ -627,6 +691,7 @@ pub fn load_recipe_noted(text: &str) -> Result<(Recipe, usize), RecipeError> {
             patches,
             object_tables,
             tiles,
+            tile_maps,
             data_regions,
         },
         legacy,
@@ -893,9 +958,33 @@ pub fn recipe_to_toml(recipe: &Recipe) -> String {
         if let Some(ts) = &t.tileset {
             let _ = writeln!(out, "tileset = {}", quote(ts));
         }
+        if let Some([l, r]) = t.surface {
+            let _ = writeln!(out, "surface = [{l}, {r}]");
+        }
         let _ = writeln!(
             out,
             "grade = \"{}\"\nsource = {}",
+            t.grade.as_str(),
+            quote(&t.source)
+        );
+    }
+    for t in &recipe.tile_maps {
+        let _ = writeln!(
+            out,
+            "\n[[tile_map]]\nname = {}\nbase = {:#06x}",
+            quote(&t.name),
+            t.base
+        );
+        if let Some(h) = t.high {
+            let _ = writeln!(out, "high = {h:#06x}");
+        }
+        let _ = writeln!(
+            out,
+            "tile_px = {}\ncols = {}\nrows = {}\nscreens = {}\ngrade = \"{}\"\nsource = {}",
+            t.tile_px,
+            t.cols,
+            t.rows,
+            t.screens,
             t.grade.as_str(),
             quote(&t.source)
         );
@@ -1089,6 +1178,25 @@ mod tests {
         last = 0x40
         grade = "confirmed"
         source = "profile"
+
+        [[tile]]
+        class = "one_way"
+        first = 0x50
+        last = 0x54
+        surface = [16, 12]
+        grade = "observed"
+        source = "observed: stood on it"
+
+        [[tile_map]]
+        name = "blocks"
+        base = 0x600
+        high = 0x1600
+        tile_px = 16
+        cols = 16
+        rows = 13
+        screens = 2
+        grade = "observed"
+        source = "observed: stood on them"
     "#;
 
     #[test]
@@ -1112,6 +1220,18 @@ mod tests {
         );
         assert_eq!(r.tiles[0].tileset.as_deref(), Some("grass"));
         assert_eq!(r.tiles[1].grade, Grade::Confirmed);
+        assert_eq!(
+            (r.tiles[1].surface, r.tiles[2].surface),
+            (None, Some([16, 12]))
+        );
+        let m = &r.tile_maps[0];
+        assert_eq!((m.high, m.tile_px), (Some(0x1600), 16));
+        // The second screen starts a whole screen further on; outside there is nothing.
+        assert_eq!(m.address(17, 2), Some(0x600 + 16 * 13 + 2 * 16 + 1));
+        assert_eq!(
+            (m.address(32, 0), m.address(0, 13), m.address(-1, 0)),
+            (None, None, None)
+        );
         let text = recipe_to_toml(&r);
         assert_eq!(load_recipe_noted(&text), Ok((r, 0)));
     }
@@ -1163,6 +1283,19 @@ mod tests {
             with("last = 0x1f", "last = 0x01"),
             Err(RecipeError::BadFact { .. })
         ));
+        for (from, to) in [
+            ("tile_px = 16", "tile_px = 12"),
+            ("screens = 2", "screens = 0"),
+            ("rows = 13", "rows = 4294967295"),
+        ] {
+            assert!(matches!(
+                with(from, to),
+                Err(RecipeError::BadFact {
+                    table: "tile_map",
+                    ..
+                })
+            ));
+        }
         assert!(matches!(
             with("source = \"observed: slot flag bytes in 1-1 play\"", ""),
             Err(RecipeError::MissingSource {

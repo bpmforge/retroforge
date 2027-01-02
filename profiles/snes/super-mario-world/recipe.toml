@@ -446,6 +446,385 @@ name = "timer_digits"
 grade = "observed"
 source = "profile.toml [[memory_map]] timer_digits"
 
+[[object_table]]
+name = "objects"
+base = 0x7e009e
+slots = 12
+stride = 1
+x_lo = 0x46
+x_hi = 0x1442
+y = 0x3a
+y_hi = 0x1436
+type = 0x0
+state = 0x142a
+grade = "observed"
+source = "observed: the W38-02 finder on Yoshi's Island 1 (x, low y, state: 99% of the live slots match a sprite); y_hi is the only column that puts every live slot on the screen's rows (827 of 827); the columns lie 12 bytes apart; kind keeps one value while an object keeps its look and differs between looks"
+
+[[tile]]
+class = "one_way"
+first = 0x5
+last = 0x5
+surface = [1, 1]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "solid"
+first = 0xec
+last = 0xfb
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x100
+last = 0x110
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "solid"
+first = 0x112
+last = 0x112
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "solid"
+first = 0x114
+last = 0x114
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "solid"
+first = 0x117
+last = 0x12e
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "solid"
+first = 0x12f
+last = 0x12f
+surface = [1, 1]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "solid"
+first = 0x130
+last = 0x16d
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x16e
+last = 0x172
+surface = [16, 12]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x173
+last = 0x177
+surface = [12, 8]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x178
+last = 0x17c
+surface = [8, 4]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x17d
+last = 0x181
+surface = [4, 0]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x182
+last = 0x186
+surface = [0, 4]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x187
+last = 0x18b
+surface = [4, 8]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x18c
+last = 0x190
+surface = [8, 12]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x191
+last = 0x195
+surface = [12, 16]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x196
+last = 0x19a
+surface = [16, 8]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x19b
+last = 0x19f
+surface = [8, 0]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1a0
+last = 0x1a4
+surface = [0, 8]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1a5
+last = 0x1a9
+surface = [8, 16]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1aa
+last = 0x1ae
+surface = [16, 0]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1af
+last = 0x1b3
+surface = [0, 16]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1b4
+last = 0x1b4
+surface = [16, 0]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1b5
+last = 0x1b5
+surface = [0, 16]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1b6
+last = 0x1b6
+surface = [5, 0]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1b7
+last = 0x1b7
+surface = [0, 5]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1b8
+last = 0x1b9
+surface = [4, 0]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1ba
+last = 0x1bb
+surface = [0, 4]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1bc
+last = 0x1bd
+surface = [8, 0]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1be
+last = 0x1bf
+surface = [0, 8]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1c0
+last = 0x1c1
+surface = [16, 0]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1c2
+last = 0x1c3
+surface = [0, 16]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1c4
+last = 0x1c4
+surface = [16, 0]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1c5
+last = 0x1c6
+surface = [0, 16]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1c7
+last = 0x1c7
+surface = [16, 0]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1ce
+last = 0x1ce
+surface = [16, 0]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1cf
+last = 0x1d0
+surface = [0, 16]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1d1
+last = 0x1d1
+surface = [16, 0]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1d2
+last = 0x1d2
+surface = [16, 8]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1d3
+last = 0x1d3
+surface = [8, 0]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1d4
+last = 0x1d4
+surface = [0, 8]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1d5
+last = 0x1d5
+surface = [8, 16]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1d6
+last = 0x1d6
+surface = [16, 0]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1d7
+last = 0x1d7
+surface = [0, 16]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile]]
+class = "one_way"
+first = 0x1fb
+last = 0x1ff
+surface = [1, 1]
+grade = "observed"
+source = "observed: the block was put in the air, Mario fell on it at four places and jumped into it from below (W44-10)"
+
+[[tile_map]]
+name = "blocks"
+base = 0x7ec800
+high = 0x7fc800
+tile_px = 16
+cols = 16
+rows = 27
+screens = 32
+grade = "observed"
+source = "observed: a block id written at a place of this map holds Mario at that place of the level (W44-10, horizontal levels)"
+
 # ---- data-region finder: ROM tables and level data (finder: sources) ----
 
 [[data_region]]

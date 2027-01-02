@@ -650,6 +650,7 @@ pub fn to_rows(
                 last,
                 layer,
                 tileset: tileset.map(str::to_string),
+                surface: None,
                 source: format!(
                     "collision-table finder W38-03: routine at rom {:#x} reads {ids_are}; {experiment}",
                     site.site
@@ -987,6 +988,7 @@ mod tests {
             last: 2,
             layer: None,
             tileset: None,
+            surface: None,
             source: String::new(),
             grade: Grade::Candidate,
         }];

@@ -81,6 +81,9 @@ fn regenerating_the_smw_recipe_reproduces_the_committed_rows() {
                 },
             })
             .collect(),
+        object_tables: vec![smw_objects()],
+        tiles: smw_blocks(),
+        tile_maps: vec![smw_level_map()],
         ..Recipe::default()
     };
     let (generated, ids) =
