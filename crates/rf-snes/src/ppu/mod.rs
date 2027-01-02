@@ -65,6 +65,13 @@ pub const WIDTH: usize = 256;
 /// see [`Ppu::render_scanline_at`].
 pub const MAX_WIDTH: usize = 512;
 
+/// A margin dot has no window state of its own: the registers only know the
+/// 256 dots of the picture. It takes the state this many dots in from the
+/// edge. The dot on the edge itself would not do: games hide the strip their
+/// scrolling draws into behind a narrow window there, and that says nothing
+/// about what lies beyond the picture.
+const MARGIN_WINDOW_INSET: usize = 16;
+
 /// Which layers may use the widened columns.
 ///
 /// Widening is not all-or-nothing: `rf_enhance::widescreen` decides per
@@ -487,10 +494,10 @@ pub struct Ppu {
     /// `Ppu::set_wide_convention`). Presentation only and off by default;
     /// not part of the saved machine.
     pub wide_convention: bool,
-    /// Dots of margin per side while a convention line is being composed,
-    /// `None` otherwise. Set by `render_scanline_live` so the window tests
-    /// can work in the picture's own coordinates.
-    convention_pad: Option<i32>,
+    /// Dots of margin per side of the line being composed (0 for a 256-dot
+    /// one). Set by `render_scanline_live` so the window tests can work in
+    /// the picture's own coordinates.
+    line_pad: usize,
     pub vram: Vec<u8>,
     pub cgram: [u16; CGRAM_ENTRIES],
     pub oam: [u8; OAM_LEN],
@@ -673,7 +680,7 @@ impl Ppu {
             widen_mask: WidenMask::ALL,
             sprite_overlay: false,
             wide_convention: false,
-            convention_pad: None,
+            line_pad: 0,
             vram: vec![0; 64 * 1024],
             cgram: [0; CGRAM_ENTRIES],
             oam: [0; OAM_LEN],
@@ -1504,8 +1511,8 @@ impl Ppu {
     /// keeps working across the whole widened line. Before this, the
     /// sub-screen was only sent for 256-dot lines, and every widescreen line
     /// silently lost colour math -- Super Mario World's sky gradient and
-    /// hills vanished, centre included. The colour window is a 256-space
-    /// test; margin dots use the nearest on-screen column's window state.
+    /// hills vanished, centre included. The windows are a 256-space test;
+    /// for margin dots see [`MARGIN_WINDOW_INSET`].
     /// At `width == WIDTH` this is exactly the 256-dot path.
     pub fn render_sub_scanline_width(
         &mut self,
@@ -1543,8 +1550,6 @@ impl Ppu {
     /// The sub screen of hardware line `line` from the live registers.
     fn sub_scanline_live(&mut self, line: u16, width: usize) -> Vec<rf_core_api::SubPixel> {
         use rf_core_api::{ColorMathOp, SubPixel};
-        let pad = (width - WIDTH) / 2;
-        let convention = self.wide_convention && width > WIDTH;
         let regs = PpuRegs::capture(self);
 
         // Which main-screen layer each dot is being blended INTO decides
@@ -1590,7 +1595,6 @@ impl Ppu {
         let composed = self.render_scanline_live(line, phase, width, false);
 
         let math = self.color_math;
-        let windows = self.windows;
         // TS stood in TM's place.
         regs.apply(self);
 
@@ -1599,11 +1603,7 @@ impl Ppu {
             .iter()
             .enumerate()
             .map(|(x, px)| {
-                let inside = if convention {
-                    windows.masks_wide(5, x as i32 - pad as i32)
-                } else {
-                    windows.masks(5, x.saturating_sub(pad).min(WIDTH - 1) as u8)
-                };
+                let inside = self.window_hit(5, x);
                 let (main_layer, main_index) = match main_pixels.get(x) {
                     Some((rf_core_api::PixelLayer::Background(n), i)) => (usize::from(*n), *i),
                     Some((rf_core_api::PixelLayer::Sprite, i)) => (4, *i),
@@ -1989,8 +1989,7 @@ impl Ppu {
             sprite_id: None,
             priority: 0,
         };
-        self.convention_pad =
-            (self.wide_convention && width > WIDTH).then(|| ((width - WIDTH) / 2) as i32);
+        self.line_pad = (width - WIDTH) / 2;
         let mut pixels = vec![backdrop; width];
         let mut overlay = vec![
             OverlayPixel {
@@ -2135,14 +2134,22 @@ impl Ppu {
         self.windows.main_mask & (1 << layer) != 0 && self.window_hit(layer, x)
     }
 
-    /// Does `layer`'s window cover output dot `x`? Under the bsnes-hd
-    /// convention (ticket W32-03) positions are read as `2v - 128` against
-    /// the picture's own coordinates; otherwise it is the 256-dot test.
+    /// Does `layer`'s window cover dot `x` of the line being composed? Under
+    /// the bsnes-hd convention (ticket W32-03) positions are read as
+    /// `2v - 128` against the picture's own coordinates; otherwise it is the
+    /// 256-dot test, and a margin dot takes the state of the picture
+    /// [`MARGIN_WINDOW_INSET`] dots in from the edge beside it.
     fn window_hit(&self, layer: usize, x: usize) -> bool {
-        match self.convention_pad {
-            Some(pad) => self.windows.masks_wide(layer, x as i32 - pad),
-            None => self.windows.masks(layer, x as u8),
+        let pad = self.line_pad;
+        if self.wide_convention && pad > 0 {
+            return self.windows.masks_wide(layer, x as i32 - pad as i32);
         }
+        let column = match x.checked_sub(pad) {
+            None => MARGIN_WINDOW_INSET,
+            Some(x) if x >= WIDTH => WIDTH - 1 - MARGIN_WINDOW_INSET,
+            Some(x) => x,
+        };
+        self.windows.masks(layer, column as u8)
     }
 
     /// The mode's layer priority, front to back.
