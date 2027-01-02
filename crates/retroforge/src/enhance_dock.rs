@@ -134,6 +134,7 @@ pub struct EnhanceActions {
     pub widescreen_aspect_changed: bool,
     /// Ticket W35-16: the "Objects past the edge" checkbox changed.
     pub margin_sprites_changed: bool,
+    pub hud_edges_changed: bool,
     /// Ticket W38-11: the learned-from-play margins checkbox (or the aspect beside it) changed.
     pub presentation_changed: bool,
     /// Ticket W11-02: the full-level view was toggled; the level probe
@@ -473,6 +474,17 @@ pub fn margin_sprites_toggle(ui: &mut egui::Ui, on: &mut bool) -> bool {
         .changed()
 }
 
+/// Ticket W44-09: the "Status bar at the edges" switch; `true` when it changed.
+pub fn hud_edges_toggle(ui: &mut egui::Ui, on: &mut bool) -> bool {
+    ui.checkbox(on, "Status bar at the edges")
+        .on_hover_text(
+            "For a wide picture. The left part of the game's status bar goes to the left edge and \
+             the right part to the right edge, so the middle is free. Its dots stay as they are. \
+             Works when the game draws the bar apart from the level.",
+        )
+        .changed()
+}
+
 /// Ticket W30-07: the run-ahead choice (1 or 2 frames) as a pair of
 /// selectable labels. `true` when the choice changed. Shared by the Enhance
 /// workspace and the Enhancements cards so the two cannot drift.
@@ -738,6 +750,12 @@ fn features_body(ui: &mut egui::Ui, ctx: &mut EnhanceCtx<'_>, actions: &mut Enha
             if toggled || aspect {
                 actions.settings_changed = true;
                 actions.presentation_changed = true;
+            }
+            if (row.enabled || ctx.settings.presentation_margins)
+                && hud_edges_toggle(ui, &mut ctx.settings.hud_edges)
+            {
+                actions.settings_changed = true;
+                actions.hud_edges_changed = true;
             }
         }
         // Ticket W30-08: each clock's ceiling, mode and live status, and the

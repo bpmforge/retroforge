@@ -218,6 +218,7 @@ impl RetroForgeApp {
             self.screen_map = Some(crate::screen_map::ScreenMap::open(file, field));
         }
         self.send_command(CoreCommand::SetPresentation(spec));
+        self.sync_hud_edges();
     }
 
     /// Ticket W30-07: keep the core's run-ahead matching the row's

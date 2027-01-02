@@ -193,6 +193,7 @@ const APP: &[&str] = &[
     include_str!("../src/app/scripts.rs"),
     include_str!("../src/app/session.rs"),
     include_str!("../src/app/settings_ui.rs"),
+    include_str!("../src/app/status_bar.rs"),
     include_str!("../src/app/sync.rs"),
     include_str!("../src/app/test_hooks.rs"),
     include_str!("../src/app/widescreen.rs"),

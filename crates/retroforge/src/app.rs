@@ -52,6 +52,7 @@ mod scene_view;
 mod scripts;
 mod session;
 mod settings_ui;
+mod status_bar;
 mod sync;
 mod test_hooks;
 mod widescreen;
@@ -1580,6 +1581,7 @@ pub struct RetroForgeApp {
     diorama_texture: Option<scene_card::ScenePicture>,
     /// Ticket W44-07: what shows it without a way through memory.
     scene_card: scene_card::SceneCard,
+    status_bar: status_bar::Bar,
     /// Settings, Online: what "Find models" found.
     local_models: ai_naming_ui::LocalModels,
     /// W34-06b: the lens's output over [`Self::diorama_render`], when it ran.
@@ -2293,6 +2295,7 @@ impl RetroForgeApp {
             diorama_layers: true,
             diorama_texture: None,
             scene_card: scene_card::SceneCard::new(cc.wgpu_render_state.as_ref()),
+            status_bar: status_bar::Bar::default(),
             local_models: ai_naming_ui::LocalModels::default(),
             diorama_lensed_rgba: None,
             diorama_wanted: false,

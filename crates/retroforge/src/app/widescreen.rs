@@ -29,10 +29,14 @@ impl RetroForgeApp {
                 sprite: &p.sprite,
                 index,
             };
-            let picture = map.frame(&look, out_w);
+            let mut picture = map.frame(&look, out_w);
             self.presentation_drew = true;
+            if let Some(bar) = self.status_bar(msg, &native.0, native.1) {
+                bar.spread(&mut picture, out_w, &|_, _| None);
+            }
             return Some((picture, (out_w, h)));
         }
+        let bar = self.status_bar(msg, &native.0, native.1);
         let hud = self.declared_hud;
         let skip =
             move |y: usize| hud.is_some_and(|r| u16::try_from(y).is_ok_and(|y| r.contains(y)));
@@ -44,11 +48,21 @@ impl RetroForgeApp {
             cam: p.facts.cam,
             objects: p.facts.objects.as_deref(),
             sprite: &p.sprite,
+            hud: if msg.hud_dots.len() == p.sprite.len() {
+                &msg.hud_dots
+            } else {
+                &[]
+            },
             frame: msg.frame_count,
             trail: p.facts.full_camera,
         };
         self.presentation.observe(&frame, &skip);
-        let picture = self.presentation.compose(&frame, out_w, &skip);
+        let mut picture = self.presentation.compose(&frame, out_w, &skip);
+        if let Some(bar) = bar {
+            let (x0, y0) = p.facts.cam;
+            let level = |x, y| self.presentation.world.sample(x0 + x as i64, y0 + y as i64);
+            bar.spread(&mut picture, out_w, &level);
+        }
         self.presentation_drew = true;
         Some((picture, (out_w, h)))
     }
@@ -63,6 +77,7 @@ impl RetroForgeApp {
         rgba: Vec<u8>,
         size: (usize, usize),
     ) -> (Vec<u8>, (usize, usize)) {
+        let bar = self.status_bar(msg, &rgba, size);
         let rows: MarginRows<'_> = (
             &msg.backdrop_rows,
             &msg.layer_order,
@@ -99,6 +114,7 @@ impl RetroForgeApp {
             rows,
             &msg.line_palettes,
             core_ids,
+            bar.as_ref(),
         );
         self.wide_cache = match (ids, u32::try_from(out_size.0), u32::try_from(out_size.1)) {
             (Some(ids), Ok(w), Ok(h)) => Some(WideCache {
@@ -213,6 +229,7 @@ impl RetroForgeApp {
     /// id where the picture keeps the core's dots, the canvas compose's layer
     /// where a margin dot is read from a layer's canvas, the backdrop id
     /// where nothing is known.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn widen_margins_layered(
         &mut self,
         rgba: Vec<u8>,
@@ -221,6 +238,7 @@ impl RetroForgeApp {
         (backdrops, order, line_regs, sub_fill, margin_sprites, margin_draw): MarginRows<'_>,
         palettes: &[Option<rf_renderer::LinePalette>],
         core_ids: Option<&[u8]>,
+        bar: Option<&super::status_bar::BarFrame>,
     ) -> (Vec<u8>, (usize, usize), Option<Vec<u8>>) {
         /// A dot whose layer no compose decided.
         const UNSET: u8 = 0xFD;
@@ -311,7 +329,13 @@ impl RetroForgeApp {
                     let i = (y * iw + x) * 4;
                     Some([img[i], img[i + 1], img[i + 2]])
                 };
-                fill_margins_keeping(&rgba, w, h, out_w, (cx, cy), &world, &keep, keep_w)
+                let mut filled =
+                    fill_margins_keeping(&rgba, w, h, out_w, (cx, cy), &world, &keep, keep_w);
+                if let Some(bar) = bar {
+                    let level = |x, y| world(cx + x as i64, cy + y as i64);
+                    bar.spread(&mut filled, out_w, &level);
+                }
+                filled
             }
             (MarginSource::StitchedCanvas, Some((_, origin))) => {
                 // Ticket W33-03: one compose for both consoles (the NES's
@@ -355,12 +379,23 @@ impl RetroForgeApp {
                     }
                     Some(rgb)
                 };
-                let filled =
+                let mut filled =
                     fill_margins_keeping(&rgba, w, h, out_w, origin, &world, &keep, keep_w);
+                if let Some(bar) = bar {
+                    let level = |x, y| world(origin.0 + x as i64, origin.1 + y as i64);
+                    bar.spread(&mut filled, out_w, &level);
+                }
                 canvas_layer_ids = canvas_ids.map(std::cell::RefCell::into_inner);
                 filled
             }
-            _ => fill_margins_keeping(&rgba, w, h, out_w, (0, 0), &|_, _| None, &keep, keep_w),
+            _ => {
+                let mut filled =
+                    fill_margins_keeping(&rgba, w, h, out_w, (0, 0), &|_, _| None, &keep, keep_w);
+                if let Some(bar) = bar {
+                    bar.spread(&mut filled, out_w, &|_, _| None);
+                }
+                filled
+            }
         };
         // Ticket W35-16: an object the game itself placed past the picture's edge keeps the
         // core's own dots in the margin (the fill above replaced them wherever a canvas knew it).
@@ -423,6 +458,7 @@ impl RetroForgeApp {
             self.send_command(CoreCommand::SetWidescreen(None));
             self.send_command(CoreCommand::SetScout(None));
             self.sync_margin_sprites();
+            self.sync_hud_edges();
             return;
         }
         let mut policies = self
@@ -504,6 +540,7 @@ impl RetroForgeApp {
                 }),
         ));
         self.sync_margin_sprites();
+        self.sync_hud_edges();
     }
 
     /// Ticket W35-16: tell the core whether to capture the margin-sprite mask: the toggle is on,

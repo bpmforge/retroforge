@@ -2117,6 +2117,7 @@ impl RetroForgeApp {
             bg_rgba: Vec::new(),
             sprite_rgba,
             margin_sprites: Vec::new(),
+            hud_dots: Vec::new(),
             presentation: None,
             scene: None,
             margin_draw: None,

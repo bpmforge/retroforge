@@ -98,6 +98,7 @@ fn empty_frame_msg() -> FrameMsg {
         bg_rgba: Vec::new(),
         sprite_rgba: Vec::new(),
         margin_sprites: Vec::new(),
+        hud_dots: Vec::new(),
         margin_draw: None,
         presentation: None,
         scene: None,

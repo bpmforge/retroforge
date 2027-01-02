@@ -756,6 +756,10 @@ pub struct Widescreen {
     pub bg3: Option<String>,
     pub bg4: Option<String>,
     pub obj: Option<String>,
+    /// Ticket W44-09: the columns of the status bar that stay in the middle of
+    /// a wide picture when its parts go to the edges: first, and one past the
+    /// last. Absent: the app cuts the bar where it draws nothing.
+    pub hud_middle: Option<[u16; 2]>,
 }
 
 /// default, never applied by this crate.

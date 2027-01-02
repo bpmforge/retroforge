@@ -903,6 +903,7 @@ fn core_thread_main(
     };
     // Ticket W35-16: see `CoreCommand::SetMarginSprites`.
     let mut margin_sprites = false;
+    let mut hud_dots: Option<crate::hud_watch::HudDots> = None;
     // Ticket W36-07: see `CoreCommand::SetInterpolation`. `interp_objects` is the recipe's object table
     // (recipe-optional); `interp_oam` the OAM at the end of the previous frame, which drew this picture.
     let mut interp_on = false;
@@ -1278,6 +1279,10 @@ fn core_thread_main(
                 CoreCommand::SetMarginSprites(on) => {
                     margin_sprites = on;
                     sink.set_sprite_id_capture(on || margin_capture);
+                }
+                CoreCommand::SetHudDots(on) => {
+                    // Sent again while on, it keeps what it has learned.
+                    hud_dots = on.then(|| hud_dots.take().unwrap_or_default());
                 }
                 CoreCommand::SetInterpolation(on) => {
                     interp_on = on;
@@ -2108,7 +2113,7 @@ fn core_thread_main(
             // predecessor was not the previous read is not placed at all.
             let placing = widescreen
                 .as_ref()
-                .or(scene_facts.as_ref().map(|_| &narrow_scene));
+                .or((scene_facts.is_some() || hud_dots.is_some()).then_some(&narrow_scene));
             let read_now = read_frame_scrolls(&stepper, placing);
             let drawn_with = scroll_lag.drawn_with(stepper.frame_count(), read_now);
             let layer_scrolls = read_now.layers;
@@ -2273,6 +2278,11 @@ fn core_thread_main(
             } else {
                 Vec::new()
             };
+            let hud_dots = hud_dots.as_mut().map_or_else(Vec::new, |judge| {
+                let hud = canvases.frames().map(|f| canvases.hud_layers(f.scene));
+                let ids = crate::live_learn::layer_ids(&bundle);
+                judge.of(&ids, usize::from(bundle.width), hud)
+            });
             // Ticket W34-01: the tile grids, read before `bundle` moves (its
             // per-line registers position the bands). The HUD verdict is
             // the canvas model's, when it is tracking the scene.
@@ -2408,6 +2418,7 @@ fn core_thread_main(
                     Vec::new()
                 },
                 margin_draw: None,
+                hud_dots,
                 scene: scene_now,
                 presentation: presentation.as_mut().map(|t| {
                     Box::new(PresentationFrame {

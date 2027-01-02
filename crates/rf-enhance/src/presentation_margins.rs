@@ -356,6 +356,9 @@ pub struct Frame<'a> {
     pub objects: Option<&'a [ObjectFact]>,
     /// Per-dot sprite flags (`w * h`), empty = none known.
     pub sprite: &'a [u8],
+    /// Dots of a status bar on a layer of its own (`w * h`), empty = none
+    /// known: no more part of the level than a sprite is.
+    pub hud: &'a [bool],
     /// Frame counter (ages the trail).
     pub frame: u64,
     /// Last-seen sprites may be placed: a full 2-D camera, or a horizontal one with an object table
@@ -415,6 +418,7 @@ impl Presentation {
     pub fn observe(&mut self, f: &Frame<'_>, skip_row: &dyn Fn(usize) -> bool) {
         let w = f.w;
         let is_sprite = |x: usize, y: usize| f.sprite.get(y * w + x).copied().unwrap_or(0) != 0;
+        let not_level = |x: usize, y: usize| is_sprite(x, y) || f.hud.get(y * w + x) == Some(&true);
         if f.scene != self.world.scene {
             self.objects.clear();
             self.trail.clear();
@@ -424,7 +428,7 @@ impl Presentation {
         }
         self.world.set_scene(f.scene);
         self.world
-            .observe(f.rgba, w, f.h, f.cam, &is_sprite, skip_row);
+            .observe(f.rgba, w, f.h, f.cam, &not_level, skip_row);
         if let Some(objs) = f.objects {
             self.live_frames += u32::from(objs.iter().any(|o| o.alive));
             // Judged every frame until a reading explains sprites, so a table whose objects
@@ -593,6 +597,7 @@ mod tests {
             cam,
             objects,
             sprite,
+            hud: &[],
             frame: 0,
             trail: true,
         }

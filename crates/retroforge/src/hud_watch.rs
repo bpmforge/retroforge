@@ -148,6 +148,35 @@ pub fn visible_rows(ids: &[u8], width: usize) -> [Option<(u16, u16)>; 4] {
     out
 }
 
+/// Which dots of a picture are a status bar on a layer of its own (ticket
+/// W44-09), for a caller that has the canvas model's verdict.
+///
+/// That verdict starts anew in every scene and waits for the level to scroll.
+/// A layer that was the bar in an earlier scene is taken for it at once while
+/// it draws no more than a bar's rows, so that a level does not begin with its
+/// bar in the middle.
+#[derive(Debug, Clone, Default)]
+pub struct HudDots {
+    was: [bool; 4],
+}
+
+impl HudDots {
+    /// A flag for each dot of `ids` (as [`visible_rows`] takes them).
+    pub fn of(&mut self, ids: &[u8], width: usize, now: Option<[bool; 4]>) -> Vec<bool> {
+        let now = now.unwrap_or_default();
+        let rows = ids.len() / width.max(1);
+        let seen = visible_rows(ids, width);
+        let hud: [bool; 4] = std::array::from_fn(|n| {
+            self.was[n] |= now[n];
+            let low = seen[n].is_some_and(|(a, b)| usize::from(b - a) * 3 < rows);
+            now[n] || (self.was[n] && low)
+        });
+        ids.iter()
+            .map(|id| hud.get(usize::from(*id)).copied().unwrap_or(false))
+            .collect()
+    }
+}
+
 /// The judge. One per session.
 #[derive(Debug, Clone, Default)]
 pub struct HudWatch {
@@ -310,6 +339,20 @@ mod tests {
         assert_eq!(v[2], Some((0, 7)));
         assert_eq!(v[0], Some((3, 6)));
         assert_eq!(v[1], None);
+    }
+
+    #[test]
+    fn a_layer_that_was_the_bar_is_it_from_the_first_frame_of_the_next_level() {
+        let mut dots = HudDots::default();
+        let level = ids(&[(2, 6), (0, 26)], 4);
+        let count = |flags: Vec<bool>| flags.iter().filter(|f| **f).count();
+        assert_eq!(count(dots.of(&level, 4, None)), 0, "not known yet");
+        let hud = Some([false, false, true, false]);
+        assert_eq!(count(dots.of(&level, 4, hud)), 6 * 4);
+        assert_eq!(count(dots.of(&level, 4, Some([false; 4]))), 6 * 4);
+        // The same layer over the whole picture is no bar.
+        let title = ids(&[(2, 32)], 4);
+        assert_eq!(count(dots.of(&title, 4, Some([false; 4]))), 0);
     }
 
     /// SMW: BG3 draws a status bar at the top and never scrolls; BG1 does.

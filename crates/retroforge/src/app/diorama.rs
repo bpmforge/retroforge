@@ -937,6 +937,7 @@ impl RetroForgeApp {
             ),
             &msg.line_palettes,
             core_ids,
+            None,
         );
         self.keep_core_frame = keep;
         Some(WideGround {
@@ -1018,6 +1019,7 @@ impl RetroForgeApp {
         frame_count: u64,
     ) {
         let hud = std::mem::take(&mut self.diorama_hud);
+        let hud = self.overlay_at_edges(hud, frame_count);
         match result {
             Ok(render) if render.rgba.is_empty() => {
                 self.diorama_hud_ms = 0.0;

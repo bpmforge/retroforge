@@ -102,6 +102,10 @@ region = "top"
 scanlines = [0, 64]
 detect = "static_rows"
 
+[widescreen]
+# The B and A boxes stay together.
+hud_middle = [120, 168]
+
 [[memory_map]]
 addr = 0x049E
 len = 1

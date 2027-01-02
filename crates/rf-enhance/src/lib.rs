@@ -23,6 +23,7 @@ pub mod hd_render;
 pub mod hdpack;
 pub mod heights;
 pub mod hud;
+pub mod hud_parts;
 pub mod interpolate;
 pub mod interpolate_snes;
 pub mod interpolation;

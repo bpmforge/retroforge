@@ -4120,7 +4120,8 @@ fn shot_diorama_layers_smw(readme: &mut Vec<String>) {
 /// at and stay in `target/screens-probe`. `RF_SCREENS_ONLY=scene-walk-smw`;
 /// `RF_WALK_SHOTS` (default 20), `RF_WALK_CAMERA` (`pitch,yaw`, as the sliders
 /// have them), `RF_WALK_HD2D` (the one-click look instead), `RF_WALK_SHARP`
-/// (`standard` or `upscaled`, W44-07), `RF_WALK_WINDOW` (default `1900x800`).
+/// (`standard` or `upscaled`, W44-07), `RF_WALK_EDGES` (the status bar at the
+/// edges, W44-09), `RF_WALK_WINDOW` (default `1900x800`).
 fn shot_scene_walk(readme: &mut Vec<String>) {
     let name = "scene-walk-smw";
     if !wanted(name) {
@@ -4170,6 +4171,9 @@ fn shot_scene_walk(readme: &mut Vec<String>) {
             Some("upscaled") => SceneSharpness::Upscaled,
             _ => SceneSharpness::Full,
         };
+    if var("RF_WALK_EDGES").is_some() {
+        h.state_mut().set_hud_edges_for_test(true);
+    }
     h.state_mut().resume_for_test();
     // Nothing hurts him; a pit still does.
     let code = "7E1497:7F".to_string();

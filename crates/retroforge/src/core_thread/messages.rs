@@ -281,6 +281,10 @@ pub struct FrameMsg {
     /// game placed past the picture's edge), only while "Sprites past the edge" is on and widescreen
     /// is; empty otherwise (the UI then paints nothing). `rf_enhance::margin_sprites`.
     pub margin_sprites: Vec<u8>,
+    /// Ticket W44-09: a flag for each of the console's own dots, 256 in a row
+    /// even when the picture is wider: it belongs to a background layer that
+    /// is the game's status bar. Empty unless the bar's parts go to the edges.
+    pub hud_dots: Vec<bool>,
     /// Ticket W38-11: this frame's camera, scene key and object slots plus the per-dot sprite mask, for
     /// the presentation margins (`crate::presentation`). `None` while the mode is off.
     pub presentation: Option<Box<PresentationFrame>>,
@@ -751,6 +755,9 @@ pub enum CoreCommand {
     /// ones the game placed past the picture's edge (`FrameMsg::margin_sprites`). SNES only; off (the
     /// default) allocates and computes nothing.
     SetMarginSprites(bool),
+    /// Ticket W44-09: send which dots are the status bar (`FrameMsg::hud_dots`). SNES only; off (the
+    /// default) computes nothing.
+    SetHudDots(bool),
     /// Ticket W38-11 (D-032): read the recipe's camera and object table each frame (a side-effect-free
     /// peek) and send them with the sprite mask on `FrameMsg::presentation`. `None` (the default) reads
     /// nothing.

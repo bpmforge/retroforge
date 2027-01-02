@@ -227,6 +227,13 @@ impl RetroForgeApp {
                         actions.settings_changed = true;
                         actions.presentation_changed = true;
                     }
+                    let settings = &mut self.current_game_settings;
+                    if (row.enabled || settings.presentation_margins)
+                        && crate::enhance_dock::hud_edges_toggle(ui, &mut settings.hud_edges)
+                    {
+                        actions.settings_changed = true;
+                        actions.hud_edges_changed = true;
+                    }
                 }
                 // Ticket W35-16: the game's own objects past the picture's edge.
                 if row.id == "widescreen_decoded"
@@ -939,6 +946,9 @@ impl RetroForgeApp {
         }
         if actions.presentation_changed {
             self.sync_presentation();
+        }
+        if actions.hud_edges_changed {
+            self.sync_hud_edges();
         }
         if actions.settings_changed {
             self.save_current_game_settings();

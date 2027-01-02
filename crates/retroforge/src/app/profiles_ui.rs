@@ -66,6 +66,7 @@ impl RetroForgeApp {
             _ => None,
         };
         self.hud_band = None;
+        self.status_bar = super::status_bar::Bar::of(matched.as_ref().map(|(p, _)| p));
         // Ticket W27-02: a game without a profile camera is looked at
         // while it plays; one with a camera is not.
         let has_camera = matched

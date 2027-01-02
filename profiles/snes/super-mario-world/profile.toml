@@ -80,6 +80,10 @@ mode = "side_scroller"
 x = { addr = 0x7E001A, type = "u16" }
 y = { addr = 0x7E001C, type = "u16" }
 
+[widescreen]
+# The item box. The star count ends two dots left of it.
+hud_middle = [112, 144]
+
 [[memory_map]]
 addr = 0x7E0DBE
 len = 1

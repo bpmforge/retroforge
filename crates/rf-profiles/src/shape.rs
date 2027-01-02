@@ -301,6 +301,7 @@ fn known_shape() -> Shape {
                 ("bg3", Shape::Leaf),
                 ("bg4", Shape::Leaf),
                 ("obj", Shape::Leaf),
+                ("hud_middle", Shape::Leaf),
             ]),
         ),
         // `[text]` (ticket W8-12). This list is a SECOND source of truth
