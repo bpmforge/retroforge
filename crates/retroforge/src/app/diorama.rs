@@ -203,6 +203,8 @@ impl RetroForgeApp {
             }
         }
 
+        self.sync_scene_view();
+
         // Ticket W16-14: "Mode 7 as 3D" — its own independent wanted/
         // armed transition, same shape as the walls tier above but
         // needing neither a collision-derived level probe nor
@@ -292,6 +294,18 @@ impl RetroForgeApp {
         self.diorama_ground_rgba.clone()
     }
 
+    /// Ticket W44-06: one more frame for the passes that were switched off for
+    /// taking too long. After a while each of them tries again.
+    pub(super) fn rest_paused_passes(&mut self) {
+        self.fog_budget.rest();
+        self.lens_budget.rest();
+        if self.diorama_wanted && self.diorama_budget.rest() {
+            self.status = "3D view paused: this computer is too busy to draw it at full speed. \
+                           It comes back by itself."
+                .to_string();
+        }
+    }
+
     /// Ticket W16-13 acceptance 1: recompute the Diorama pass's output for
     /// THIS frame and upload it as [`Self::diorama_texture`] — the
     /// per-live-frame counterpart to [`Self::refresh_ultrawide_render`]
@@ -333,7 +347,9 @@ impl RetroForgeApp {
         // Ticket W34-04: without a decoded level the heights are painted or
         // learned from play, on either console.
         if self.diorama_wanted && !self.decoded_diorama_available() {
-            self.refresh_learned_diorama(msg);
+            if !self.refresh_scene_view(msg) {
+                self.refresh_learned_diorama(msg);
+            }
             return;
         }
         if !self.diorama_wanted || msg.sprite_rgba.is_empty() {
@@ -799,6 +815,8 @@ impl RetroForgeApp {
                         ),
                         planes: planes.as_ref(),
                         window: (plane.0 as f32, rows as f32),
+                        bounds: None,
+                        stage: rf_renderer::diorama_side::Stage::default(),
                         centre,
                         out,
                         view,
@@ -836,10 +854,17 @@ impl RetroForgeApp {
         self.diorama_budget.record_sample_ms(
             start.elapsed().as_secs_f64() * 1000.0 + self.diorama_hud_ms + wide_ms,
         );
+        self.diorama_stage[1] += split_ms;
+        self.note_diorama_stages(wide_ms, t_pass.elapsed().as_secs_f64() * 1000.0);
+        self.store_diorama_result(result, msg.frame_count);
+    }
+
+    /// Add one frame to the cost rows: what preparing its picture took and
+    /// what drawing it took.
+    pub(super) fn note_diorama_stages(&mut self, prepare_ms: f64, pass_ms: f64) {
         let stage = &mut self.diorama_stage;
-        stage[0] += wide_ms;
-        stage[1] += split_ms;
-        stage[2] += t_pass.elapsed().as_secs_f64() * 1000.0;
+        stage[0] += prepare_ms;
+        stage[2] += pass_ms;
         stage[3] += 1.0;
         stage[4] += crate::diorama_learned::LAST_MESH_US.load(std::sync::atomic::Ordering::Relaxed)
             as f64
@@ -849,7 +874,6 @@ impl RetroForgeApp {
                 .load(std::sync::atomic::Ordering::Relaxed) as f64
                 / 1000.0;
         }
-        self.store_diorama_result(result, msg.frame_count);
     }
 
     /// Ticket W34-07: the ground of a widescreen Diorama -- this frame's

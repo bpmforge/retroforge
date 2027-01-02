@@ -63,6 +63,7 @@ mod hud;
 mod merge;
 mod palette_table;
 mod placement;
+mod plane;
 mod registration;
 
 pub use compose::{
@@ -80,6 +81,7 @@ pub use placement::{
     band_rows, place_rows, scrolls_for, FrameScrolls, LayerFrames, LayerScroll, Pick, RowPos,
     ScrollLag,
 };
+pub use plane::{plane_row, shows_the_same, PlaneRow};
 
 pub use registration::{
     gate_rows, guard_rows, guard_rows_scrolling, Check, Confidence, AGREE_PERCENT,

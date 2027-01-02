@@ -711,6 +711,7 @@ impl RetroForgeApp {
         self.heights_note = None;
         self.diorama_smoother.reset();
         self.diorama_zoom_ramp = 0.0;
+        self.scene_view = scene_view::SceneView::default();
         self.diorama_follow_dbg = (None, (0.0, 0.0), 0.0);
         self.diorama_wanted = false;
     }

@@ -712,6 +712,13 @@ impl RetroForgeApp {
         ))
     }
 
+    /// Ticket W44-06: where the heights of the latest 3D frame came from.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn heights_source_for_test(&self) -> Option<String> {
+        Some(format!("{:?}", self.heights_note.as_ref()?.source))
+    }
+
     /// Ticket W30-06: deliver one synthetic SNES frame — the picture, the
     /// sprite layer and the PPU snapshot — through the identical private
     /// path a real frame takes to the live-screen diorama.
@@ -817,6 +824,7 @@ impl RetroForgeApp {
             msg.tile_grids = tile_grids.clone();
             msg.sprites = sprites.clone();
             msg.heights = Some(Box::new(heights.clone()));
+            self.rest_paused_passes();
             self.refresh_diorama_render(&msg);
         }
     }
@@ -894,6 +902,21 @@ impl RetroForgeApp {
     #[must_use]
     pub fn diorama_gate_trips_for_test(&self) -> u32 {
         self.diorama_budget.disable_transitions()
+    }
+
+    /// Ticket W44-06: forget the 3D view's measured times, so that a picture
+    /// taken on a busy computer still shows it.
+    #[doc(hidden)]
+    pub fn clear_diorama_budget_for_test(&mut self) {
+        self.diorama_budget = rf_renderer::fog::BudgetGate::new();
+    }
+
+    /// Ticket W44-06: tell the 3D view that its last frames all took `ms`.
+    #[doc(hidden)]
+    pub fn fill_diorama_budget_for_test(&mut self, ms: f64) {
+        for _ in 0..rf_renderer::fog::GATE_WINDOW {
+            self.diorama_budget.record_sample_ms(ms);
+        }
     }
 
     /// Ticket W34-09: the median of the same window.

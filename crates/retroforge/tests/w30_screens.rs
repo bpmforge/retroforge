@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui_kittest::Harness;
 use retroforge::app::{RetroForgeApp, WINDOW_SIZE};
+use retroforge::cheats::{CheatSet, RamCheat};
 use retroforge::core_thread::CoreCommand;
 use retroforge::game_settings::Mode;
 use rf_enhance::widescreen::{Aspect, MarginSource};
@@ -220,7 +221,12 @@ fn new_harness() -> H {
         .with_size(egui::vec2(size[0], size[1]))
         .renderer(egui_kittest::wgpu::WgpuTestRenderer::default())
         .build_eframe(|cc| RetroForgeApp::new(cc));
-    h.run();
+    // The app repaints until its library is read, which takes its time on a
+    // busy computer.
+    let start = Instant::now();
+    while h.try_run().is_err() && start.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     h
 }
 
@@ -4107,6 +4113,91 @@ fn shot_diorama_layers_smw(readme: &mut Vec<String>) {
     layers_cost(&mut h, name, readme);
 }
 
+/// W44-06: the 3D view over a whole level instead of at one spot: Super Mario
+/// World's first level at 32:9 from its start, no scout and nothing learned
+/// before, a picture every two seconds of play. The pictures are for looking
+/// at and stay in `target/screens-probe`. `RF_SCREENS_ONLY=scene-walk-smw`;
+/// `RF_WALK_SHOTS` (default 20), `RF_WALK_CAMERA` (`pitch,yaw`, as the sliders
+/// have them).
+fn shot_scene_walk(readme: &mut Vec<String>) {
+    let name = "scene-walk-smw";
+    if !wanted(name) {
+        return;
+    }
+    // SAFETY: set before the harness of this shot is built.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::set_var("RF_SCREENS_WINDOW", "1900x800");
+        std::env::set_var("RF_SCREENS_KEEP", "1");
+    }
+    let Some(path) = rom("snes", "Super Mario World (USA).zip") else {
+        return skip(readme, name, "Super Mario World (USA).zip not found");
+    };
+    let Some(mut h) = smw_yi1_harness(&path) else {
+        return skip(
+            readme,
+            name,
+            "no wgpu adapter, or never reached the first level",
+        );
+    };
+    let var = |name: &str| std::env::var(name).ok();
+    let shots: usize = var("RF_WALK_SHOTS")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20);
+    let camera = var("RF_WALK_CAMERA").and_then(|v| {
+        let (pitch, yaw) = v.split_once(',')?;
+        Some((pitch.parse().ok()?, yaw.parse().ok()?))
+    });
+    let (pitch, yaw) = camera.unwrap_or((52, 0));
+    h.state_mut().set_mode_for_test(Mode::Enhanced);
+    h.state_mut()
+        .set_widescreen_aspect_for_test(Aspect::Wide32x9);
+    h.state_mut().set_widescreen(true);
+    h.state_mut()
+        .set_diorama_for_test(var("RF_WALK_FLAT").is_none());
+    h.state_mut()
+        .set_diorama_camera_for_test(pitch, yaw, 100, false);
+    set_time_of_day(&mut h, 40);
+    h.state_mut().resume_for_test();
+    // Nothing hurts him; a pit still does.
+    let code = "7E1497:7F".to_string();
+    let cheat = CheatSet {
+        ram: vec![RamCheat {
+            id_index: 0,
+            write: rf_core_api::RamWrite {
+                addr: 0x7E_1497,
+                value: 0x7F,
+                compare: None,
+            },
+        }],
+        ram_ids: vec![code.clone()],
+        ids: vec![code],
+        ..CheatSet::default()
+    };
+    if var("RF_WALK_MORTAL").is_none() {
+        h.state()
+            .send_core_command_for_test(CoreCommand::SetCheats(Box::new(cheat)));
+    }
+    for i in 0..shots {
+        let keys = var("RF_WALK_KEYS")
+            .unwrap_or_else(|| "R+Y20 R+Y20 B+R+Y15 B+R+Y15 R+Y15 R+Y15 w1".to_string());
+        for tok in keys.split_whitespace() {
+            h.state_mut().clear_diorama_budget_for_test();
+            play_script(&mut h, tok);
+        }
+        let source = h.state().heights_source_for_test();
+        println!("walk {i:02}: {source:?} {}", level_numbers(&h));
+        if let Some(p) = grab_play_area(&mut h) {
+            save(
+                &probe_dir().join(format!("walk-{yaw}-{i:02}.png")),
+                &p.opaque(),
+            );
+        }
+    }
+    release_all(&mut h);
+    note(readme, format!("SCENE-WALK: {}", level_numbers(&h)));
+}
+
 /// W34-09 acceptance: the Diorama at 16:9 and 32:9 (Super Mario World, planes
 /// standing in the canvas margins, the flat HUD in the middle) and at 16:9 on a
 /// top-down game (A Link to the Past). One 1700 x 760 window, so the play rect
@@ -5787,6 +5878,7 @@ fn w30_w31_screens() {
     shot_diorama_light_smw(&mut readme);
     shot_diorama_level_smw(&mut readme);
     shot_diorama_level_smb3(&mut readme);
+    shot_scene_walk(&mut readme);
     shot_diorama_wide(&mut readme);
     shot_hd2d_full(&mut readme);
     shot_w34_tour(&mut readme);

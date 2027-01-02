@@ -83,6 +83,7 @@ fn mesh(s: &Scene, camera: &DioramaCamera, overscan: f32) -> (Vec<Vertex>, camer
         back_planes: &s.back,
         ref_eye: [target.0, target.1, placement.distance],
         overscan_px: overscan,
+        stage: rf_renderer::diorama_side::Stage::default(),
     };
     let v = build_vertices_side(&scene, placement.eye);
     let vp = camera_matrices::view_proj_side(w, h, aspect, WINDOW_FOV_Y_DEG, camera, target);

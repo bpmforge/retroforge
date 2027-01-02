@@ -100,6 +100,7 @@ fn empty_frame_msg() -> FrameMsg {
         margin_sprites: Vec::new(),
         margin_draw: None,
         presentation: None,
+        scene: None,
         interp: None,
         copies_refused_by_hooks: false,
         oam: Box::new([0u8; 256]),

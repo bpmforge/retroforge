@@ -229,6 +229,7 @@ impl RetroForgeApp {
         // so a snapshot up to a second old is as good as a fresh one.
         let wanted = self.camera == CameraToggle::Ultrawide
             || self.show_enhance
+            || self.scene_view.wants_canvases()
             || (self.widescreen_on && !self.force_vram_margins && self.level_camera.is_none());
         if !wanted {
             return;

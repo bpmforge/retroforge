@@ -132,6 +132,30 @@ pub fn snes_layer_scrolls(
     }))
 }
 
+/// Ticket W44-06: each background layer's whole tilemap, laid where the layer
+/// is on its canvas, where it shows all that canvas remembers
+/// ([`rf_enhance::canvas::shows_the_same`]). A layer whose rows scroll by
+/// themselves has no one place and is left out.
+fn whole_layers(
+    stepper: &EmuStepper,
+    frames: &rf_enhance::canvas::LayerFrames,
+    drawn: &rf_enhance::canvas::FrameScrolls,
+    seen: &rf_enhance::canvas::LayerCanvases,
+) -> [Option<rf_enhance::stitcher::Canvas>; rf_enhance::canvas::LAYERS] {
+    std::array::from_fn(|n| {
+        let scroll = drawn.layers.as_ref()?[n].as_ref()?;
+        let (x, y) = frames.origins[n]?;
+        if !seen.usable(n) || frames.row_dx.iter().any(|row| row[n] != 0) {
+            return None;
+        }
+        // The console's first line is not shown: the picture starts one below.
+        let at = (x - i64::from(scroll.hofs), y - i64::from(scroll.vofs) - 1);
+        let whole = stepper.layer_picture(n, at)?;
+        let seen = seen.canvases[n].as_ref()?;
+        rf_enhance::canvas::shows_the_same(&whole, seen).then_some(whole)
+    })
+}
+
 /// Ticket W32-08: the scroll reads the canvas model needs, in one place (feed
 /// the result through one `rf_enhance::canvas::ScrollLag`).
 fn read_frame_scrolls(
@@ -864,6 +888,19 @@ fn core_thread_main(
     // Ticket W38-11: the layers are also captured while the presentation margins read the sprite mask.
     let mut layers_on = false;
     let mut presentation: Option<crate::presentation::Tracker> = None;
+    // Ticket W44-05: what the 3D view reads each frame.
+    let mut scene_facts: Option<crate::scene_facts::Reader> = None;
+    // The scrolls the last picture was drawn with.
+    let mut drawn_scrolls = rf_enhance::canvas::FrameScrolls::default();
+    // Ticket W44-06: a picture at its own width still has layers to place.
+    let narrow_scene = WidescreenRequest {
+        width: rf_snes::ppu::WIDTH,
+        policies: rf_enhance::widescreen::WidescreenPolicies {
+            enabled: true,
+            ..Default::default()
+        },
+        convention: false,
+    };
     // Ticket W35-16: see `CoreCommand::SetMarginSprites`.
     let mut margin_sprites = false;
     // Ticket W36-07: see `CoreCommand::SetInterpolation`. `interp_objects` is the recipe's object table
@@ -1235,6 +1272,9 @@ fn core_thread_main(
                     presentation = spec.map(|s| crate::presentation::Tracker::new(*s));
                     layers_on = layers_enabled || presentation.is_some();
                 }
+                CoreCommand::SetSceneFacts(spec) => {
+                    scene_facts = spec.map(|s| crate::scene_facts::Reader::new(*s));
+                }
                 CoreCommand::SetMarginSprites(on) => {
                     margin_sprites = on;
                     sink.set_sprite_id_capture(on || margin_capture);
@@ -1362,9 +1402,15 @@ fn core_thread_main(
                         canvases.flush();
                         last_canvas_flush = Some(std::time::Instant::now());
                     }
+                    let layers = Box::new(canvases.current_canvases());
+                    let whole = scene_facts
+                        .as_ref()
+                        .zip(canvases.frames())
+                        .map(|(_, f)| whole_layers(&stepper, &f, &drawn_scrolls, &layers));
                     let snapshot = SceneCanvas {
                         scene: canvases.current_scene().map(|id| id.0),
-                        layers: Box::new(canvases.current_canvases()),
+                        layers,
+                        whole: Box::new(whole.unwrap_or_default()),
                     };
                     if frame_tx.send(CoreEvent::CanvasSnapshot(snapshot)).is_err() {
                         return LoopControl::Stop; // UI thread hung up.
@@ -2060,9 +2106,13 @@ fn core_thread_main(
             // W32-07), so a SNES frame is placed at the scroll read after the
             // PREVIOUS frame, through one `ScrollLag`; a frame whose
             // predecessor was not the previous read is not placed at all.
-            let read_now = read_frame_scrolls(&stepper, widescreen.as_ref());
+            let placing = widescreen
+                .as_ref()
+                .or(scene_facts.as_ref().map(|_| &narrow_scene));
+            let read_now = read_frame_scrolls(&stepper, placing);
             let drawn_with = scroll_lag.drawn_with(stepper.frame_count(), read_now);
             let layer_scrolls = read_now.layers;
+            drawn_scrolls = drawn_with;
             let line_words: Vec<Option<&rf_enhance::canvas::Cgram>> = sink
                 .line_palettes()
                 .iter()
@@ -2194,7 +2244,7 @@ fn core_thread_main(
             // registers, for margins nothing is known about.
             // The NES's layer 0 has unknown cells too, so it gets the rows
             // whenever widescreen is on.
-            let backdrop_rows = if layer_scrolls.is_some() || widescreen.is_some() {
+            let backdrop_rows = if layer_scrolls.is_some() || placing.is_some() {
                 let rows = sink.line_palettes();
                 rf_enhance::canvas::backdrop_rows(&bundle, &|y, i| {
                     rf_renderer::resolve_index(i, rows.get(y).and_then(Option::as_ref))
@@ -2254,14 +2304,37 @@ fn core_thread_main(
                     l.set_hint(orientation_hint);
                     l
                 });
-                Box::new(learner.frame(
+                let mut heights = learner.frame(
                     &stepper,
                     &bundle,
                     input.load().ports[0],
                     &tile_grids,
                     &sprites,
                     &mut canvases,
-                ))
+                );
+                // Ticket W44-06: the camera the profile names is the one of
+                // its levels. A map or a menu stays flat.
+                if scene_key
+                    .as_ref()
+                    .is_some_and(|k| k.outside_a_level(level_bytes.as_deref()))
+                {
+                    heights.orientation = Default::default();
+                }
+                Box::new(heights)
+            });
+            // Ticket W44-05: the level around the picture, at the camera the
+            // playfield was drawn with.
+            let playfield = heights
+                .as_ref()
+                .and_then(|h| tile_grids.get(h.foreground?))
+                .map(|g| usize::from(g.layer));
+            let scene_now = scene_facts.as_mut().map(|reader| {
+                let drawn = drawn_with
+                    .layers
+                    .as_ref()
+                    .zip(playfield)
+                    .and_then(|(l, n)| l.get(n)?.as_ref());
+                Box::new(reader.read(drawn, &|a| stepper.peek_bus(a)))
             });
             bundle_writer.publish(bundle);
             let mut msg = FrameMsg {
@@ -2335,6 +2408,7 @@ fn core_thread_main(
                     Vec::new()
                 },
                 margin_draw: None,
+                scene: scene_now,
                 presentation: presentation.as_mut().map(|t| {
                     Box::new(PresentationFrame {
                         facts: t.read(&|a| stepper.peek_bus(a)),

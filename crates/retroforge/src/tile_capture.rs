@@ -224,6 +224,73 @@ fn runs_for(layer: usize, src: &SnesSource<'_>) -> (Vec<Run>, bool) {
     (runs, true)
 }
 
+/// Ticket W44-06: everything a background layer's tilemap holds, as a picture
+/// whose top-left dot is at `at`: its size follows the tilemap's. `None` for
+/// what has no tilemap of plain 8x8 or 16x16 tiles (the hires and Mode 7
+/// modes, a layer the mode does not have).
+#[must_use]
+pub fn snes_layer_picture(
+    src: &SnesSource<'_>,
+    layer: usize,
+    at: (i64, i64),
+) -> Option<rf_enhance::stitcher::Canvas> {
+    use rf_core_api::{PixelLayer, PpuPixel};
+    if src.mode > 4 || src.vram.len() < 0x10000 {
+        return None;
+    }
+    let depth = rf_snes::ppu::bg::bit_depths(src.mode)[layer];
+    if depth == 0 {
+        return None;
+    }
+    let regs = src.layers[layer];
+    let base = rf_snes::ppu::bg::palette_base(src.mode, layer);
+    let colours = match depth {
+        2 => 4,
+        4 => 16,
+        // 8 bpp ignores the tilemap's palette field.
+        _ => 0,
+    };
+    let (cols, rows) = rf_snes::debug::tilemap_dimensions(regs.tilemap_size);
+    let size = if regs.tile16 { 16u16 } else { 8 };
+    let (width, height) = (usize::from(cols * size), usize::from(rows * size));
+    let mut cells = vec![None; width * height];
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let e = tilemap_entry(src.vram, regs.tilemap_base, regs.tilemap_size, tx, ty);
+            for y in 0..size {
+                let line = (usize::from(ty * size + y)) * width + usize::from(tx * size);
+                let sy = if e.flip_y { size - 1 - y } else { y };
+                for x in 0..size {
+                    let sx = if e.flip_x { size - 1 - x } else { x };
+                    // A large tile is four: the next one over and the row below.
+                    let tile = (e.character + sx / 8 + sy / 8 * 16) & 0x3FF;
+                    let colour = rf_snes::debug::tile_pixel(
+                        src.vram,
+                        regs.char_base,
+                        tile,
+                        sx % 8,
+                        sy % 8,
+                        depth,
+                    );
+                    if colour != 0 {
+                        cells[line + usize::from(x)] = Some(PpuPixel {
+                            palette_index: base
+                                .wrapping_add(e.palette.wrapping_mul(colours))
+                                .wrapping_add(colour),
+                            layer: PixelLayer::Background(layer as u8),
+                            sprite_id: None,
+                            priority: u8::from(e.priority),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Some(rf_enhance::stitcher::Canvas::from_raw_parts(
+        at.0, at.1, width, height, cells,
+    ))
+}
+
 /// The tile grids of every background layer shown this frame. Empty in the
 /// hires and Mode 7 modes (no tilemap to read), and for a layer the mode does
 /// not have.
@@ -584,6 +651,43 @@ mod tests {
             | if prio { 0x2000 } else { 0 }
             | if fx { 0x4000 } else { 0 }
             | if fy { 0x8000 } else { 0 }
+    }
+
+    #[test]
+    fn a_layers_picture_is_its_whole_tilemap() {
+        let mut v = vram();
+        // Top-left dot colour 1, bottom-right dot colour 2.
+        put_tile(&mut v, 3, [0x0080, 0, 0, 0, 0, 0, 0, 0x0100]);
+        put_word(&mut v, 0x4000 + 1, entry(3, 2, true, true, false));
+        put_word(&mut v, 0x4000 + 32, entry(3, 0, false, false, true));
+        let mut src = source(&v, &[], layer1(), &[]);
+        let picture = snes_layer_picture(&src, 0, (-5, 100)).expect("a picture");
+        assert_eq!((picture.width(), picture.height()), (256, 256));
+        let dots = |p: &rf_enhance::stitcher::Canvas| {
+            let all = (0..256i64).flat_map(|y| (0..256i64).map(move |x| (x, y)));
+            all.filter_map(|(x, y)| {
+                let dot = p.get(x - 5, y + 100)?;
+                Some((x, y, dot.palette_index, dot.priority))
+            })
+            .collect::<Vec<_>>()
+        };
+        let small = [(15, 0, 9, 1), (8, 7, 10, 1), (7, 8, 2, 0), (0, 15, 1, 0)];
+        assert_eq!(dots(&picture), small);
+
+        // The same tile as the top-left quarter of a large one, mirrored.
+        src.layers[0].tile16 = true;
+        let mut v = v.clone();
+        put_word(&mut v, 0x4000 + 32, 0);
+        src.vram = &v;
+        let large = snes_layer_picture(&src, 0, (-5, 100)).expect("a picture");
+        assert_eq!((large.width(), large.height()), (512, 512));
+        assert_eq!(dots(&large), [(31, 0, 9, 1), (24, 7, 10, 1)]);
+
+        // Mode 0 has four layers, Mode 1 three; Mode 7 has no tilemap.
+        src.mode = 1;
+        assert!(snes_layer_picture(&src, 3, (0, 0)).is_none());
+        src.mode = 7;
+        assert!(snes_layer_picture(&src, 0, (0, 0)).is_none());
     }
 
     #[test]

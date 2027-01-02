@@ -46,6 +46,7 @@ mod profiles_ui;
 mod recording;
 mod rewind;
 mod saves;
+mod scene_view;
 mod scripts;
 mod session;
 mod settings_ui;
@@ -1609,6 +1610,8 @@ pub struct RetroForgeApp {
     /// W35-01: how far the follow camera has closed in from the whole
     /// window to its zoom (0 until it knows the player).
     diorama_zoom_ramp: f32,
+    /// Ticket W44-06: what the side-view scene keeps from frame to frame.
+    scene_view: scene_view::SceneView,
     /// Ticket W16-14: whether this session has ever seen a live
     /// `CoreEvent::Mode7` (BG mode 7 actually running) — the fact
     /// `enhance_ui::feature_rows`'s "mode7_ground" row is gated on
@@ -2284,6 +2287,7 @@ impl RetroForgeApp {
             diorama_stage: [0.0; 11],
             diorama_smoother: rf_renderer::diorama::CameraSmoother::default(),
             diorama_zoom_ramp: 0.0,
+            scene_view: scene_view::SceneView::default(),
             mode7_seen: false,
             mode7_ground_wanted: false,
             live_heights: None,
@@ -3153,6 +3157,8 @@ pub(crate) enum HeightsSource {
     Painted,
     /// The profile's decoded level with its collision table.
     Decoded,
+    /// Ticket W44-10: the map the running game keeps, as its recipe reads it.
+    Map,
 }
 
 impl HeightsNote {
@@ -3173,6 +3179,11 @@ impl HeightsNote {
             }
             HeightsSource::Decoded => {
                 return format!("Heights: decoded from this game's profile \u{b7} {facing}");
+            }
+            HeightsSource::Map => {
+                return format!(
+                    "Heights: exact, read from the running game's own map \u{b7} {facing}"
+                );
             }
             HeightsSource::Learned => {}
         }

@@ -161,6 +161,7 @@ impl RetroForgeApp {
             self.awaiting_canvas_snapshot = false;
             self.ultrawide_canvas_scene = snapshot.scene;
             self.ultrawide_layers = *snapshot.layers;
+            self.scene_view.whole = snapshot.whole;
             // Ticket W30-03: a snapshot the widescreen margins asked for
             // must not pay for a GPU compose nobody will look at.
             if self.camera == CameraToggle::Ultrawide || self.show_enhance {
@@ -415,6 +416,7 @@ impl RetroForgeApp {
             // Diorama needs that same buffer even when the Layers debug
             // window itself is closed (`Self::sync_diorama_subscription`
             // arms extraction for Diorama's own sake).
+            self.rest_paused_passes();
             self.refresh_diorama_render(&msg);
             self.note_frame();
             // Ticket W2-15: position travels with the frame.

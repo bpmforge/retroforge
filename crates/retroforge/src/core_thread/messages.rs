@@ -284,6 +284,9 @@ pub struct FrameMsg {
     /// Ticket W38-11: this frame's camera, scene key and object slots plus the per-dot sprite mask, for
     /// the presentation margins (`crate::presentation`). `None` while the mode is off.
     pub presentation: Option<Box<PresentationFrame>>,
+    /// Ticket W44-05: what the 3D view reads from the running game, while it
+    /// is on (`CoreCommand::SetSceneFacts`).
+    pub scene: Option<Box<crate::scene_facts::Facts>>,
     /// Ticket W36-06b: the objects a recipe mod keeps alive past the picture's edge, drawn for this
     /// frame from the game's own sprite data (`crate::margin_draw`): the strips for the pad and the
     /// dots of the real picture that were a wrapped copy of one. `None` when nothing needs drawing,
@@ -445,6 +448,10 @@ pub struct SceneCanvas {
     /// The scene's per-layer canvases (NES: layer 0 holds the whole picture;
     /// `LayerCanvases::map_canvas` is the one adapter the map view reads).
     pub layers: Box<rf_enhance::canvas::LayerCanvases>,
+    /// Ticket W44-06: per layer, its whole tilemap laid on the layer's canvas,
+    /// where it shows all that was seen of the layer. Only for the 3D view
+    /// (`CoreCommand::SetSceneFacts`).
+    pub whole: Box<[Option<rf_enhance::stitcher::Canvas>; rf_enhance::canvas::LAYERS]>,
 }
 
 /// Ticket W27-02: a camera the finder is sure of, in profile terms.
@@ -748,6 +755,11 @@ pub enum CoreCommand {
     /// peek) and send them with the sprite mask on `FrameMsg::presentation`. `None` (the default) reads
     /// nothing.
     SetPresentation(Option<Box<crate::presentation::Spec>>),
+    /// Ticket W44-06: the 3D view is on: read `Spec` each frame (a
+    /// side-effect-free peek) and place every background layer on its canvas
+    /// at 4:3 too, which otherwise only widescreen asks for. `None` (the
+    /// default) does neither.
+    SetSceneFacts(Option<Box<crate::scene_facts::Spec>>),
     /// Ticket W36-07 (D-028): capture the layers of each real frame for interpolated presentation and
     /// send them on `FrameMsg::interp`. NES only for now; a no-op while run-ahead, de-flicker, the
     /// sprite overlay or an HD capture is on (their pictures are not the plain one the layers describe).

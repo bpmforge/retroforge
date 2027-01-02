@@ -2118,6 +2118,7 @@ impl RetroForgeApp {
             sprite_rgba,
             margin_sprites: Vec::new(),
             presentation: None,
+            scene: None,
             margin_draw: None,
             interp: None,
             copies_refused_by_hooks: false,

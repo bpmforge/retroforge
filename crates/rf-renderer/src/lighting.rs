@@ -32,7 +32,10 @@
 //!
 //! The camera looks along -Z at an upright picture, so the sun must sit on
 //! the camera's side (+Z) or every front face is in the dark. The mirror
-//! ([`LightView::Side`]) flips the horizontal component's Z.
+//! ([`LightView::Side`]) flips the horizontal component's Z. What the game
+//! drew are the fronts here, not the floor, so the sun climbs to
+//! [`NOON_ELEVATION_SIDE_DEG`] only and its colour is scaled until a front
+//! face in full daylight is as bright as the unlit picture (W44-06).
 
 use crate::lens::{grade_for, Weather};
 
@@ -42,6 +45,8 @@ pub const SUNRISE: f32 = 0.23;
 pub const SUNSET: f32 = 0.82;
 /// The sun's peak elevation, degrees.
 pub const NOON_ELEVATION_DEG: f32 = 70.0;
+/// The same for a picture that stands upright.
+pub const NOON_ELEVATION_SIDE_DEG: f32 = 50.0;
 /// Shadows never get longer than this elevation allows, degrees.
 pub const MIN_ELEVATION_DEG: f32 = 10.0;
 /// The moon's elevation, degrees.
@@ -77,7 +82,8 @@ pub enum LightView {
 pub struct Sun {
     /// Unit vector from the scene toward the light.
     pub to_sun: [f32; 3],
-    /// Light colour (the grade tint, halfway to white).
+    /// Light colour (the grade tint, halfway to white; for a side view times
+    /// what makes a front face in daylight as bright as the picture).
     pub color: [f32; 3],
     /// Direct-light strength, `0..=1` (sun fades at the horizon, moon is dim,
     /// weather dims both).
@@ -107,9 +113,13 @@ impl Sun {
         } else {
             0.5
         };
+        let noon = match view {
+            LightView::TopDown => NOON_ELEVATION_DEG,
+            LightView::Side => NOON_ELEVATION_SIDE_DEG,
+        };
         let (raw_elevation, azimuth, intensity, night) = if (SUNRISE..=SUNSET).contains(&t) {
             let u = (t - SUNRISE) / (SUNSET - SUNRISE);
-            let raw = NOON_ELEVATION_DEG * (std::f32::consts::PI * u).sin();
+            let raw = noon * (std::f32::consts::PI * u).sin();
             (
                 raw,
                 AZIMUTH_SWEEP_DEG * (1.0 - 2.0 * u),
@@ -144,18 +154,18 @@ impl Sun {
             smoothstep(0.0, 25.0, raw_elevation)
         };
         let tint = grade_for(t).tint;
-        let color = [
-            0.5 * (tint[0].min(1.2) + 1.0),
-            0.5 * (tint[1].min(1.2) + 1.0),
-            0.5 * (tint[2].min(1.2) + 1.0),
-        ];
         let (el, az) = (elevation.to_radians(), azimuth.to_radians());
-        let z_sign = match view {
-            LightView::TopDown => -1.0,
-            LightView::Side => 1.0,
+        let z = az.cos() * el.cos();
+        let (z_sign, gain) = match view {
+            LightView::TopDown => (-1.0, 1.0),
+            LightView::Side => {
+                let front = AMBIENT_DAY + (1.0 - AMBIENT_DAY) * z.powf(LAMBERT_EXPONENT);
+                (1.0, 1.0 / front)
+            }
         };
+        let color = tint.map(|t| 0.5 * (t.min(1.2) + 1.0) * gain);
         Sun {
-            to_sun: [az.sin() * el.cos(), el.sin(), z_sign * az.cos() * el.cos()],
+            to_sun: [az.sin() * el.cos(), el.sin(), z_sign * z],
             color,
             intensity: intensity * dim,
             ambient: AMBIENT_NIGHT + (AMBIENT_DAY - AMBIENT_NIGHT) * day_strength,
@@ -686,6 +696,21 @@ mod tests {
     fn noon_on_level_ground_is_as_bright_as_the_unlit_picture() {
         let b = sun(0.5).brightness([0.0, 1.0, 0.0]);
         assert!(b > 0.97 && b <= 1.0 + 1e-4, "{b}");
+    }
+
+    /// Ticket W44-06: an upright picture is its front faces.
+    #[test]
+    fn by_day_the_front_faces_are_as_bright_as_the_unlit_picture() {
+        for t in [0.35, 0.4, 0.5, 0.6, 0.7] {
+            let s = Sun::for_time(t, Weather::None, LightView::Side);
+            let tint = 0.5 * (grade_for(t).tint[1].min(1.2) + 1.0);
+            let b = |n| s.brightness(n) * s.color[1] / tint;
+            let (front, top) = (b([0.0, 0.0, 1.0]), b([0.0, 1.0, 0.0]));
+            assert!((front - 1.0).abs() < 0.03, "t={t}: {front}");
+            assert!((0.7..1.12).contains(&top), "t={t}: {top}");
+        }
+        let night = Sun::for_time(0.05, Weather::None, LightView::Side);
+        assert!(night.brightness([0.0, 0.0, 1.0]) * night.color[1] < 0.7);
     }
 
     #[test]

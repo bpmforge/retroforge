@@ -190,6 +190,7 @@ fn layered_side_pass_cost_at_the_4x_window() {
                     back_planes: &back,
                     ref_eye: [target.0, window.1 - target.1, placement.distance],
                     overscan_px: row.overscan,
+                    stage: rf_renderer::diorama_side::Stage::default(),
                 };
                 let mut v = build_vertices_side(&scene, placement.eye);
                 if row.legacy {
