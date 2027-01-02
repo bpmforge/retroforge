@@ -9,8 +9,7 @@
 #
 # WHAT IT PRODUCES, and which criterion each part answers:
 #
-#   1. Host-platform artifacts, and an honest list of the platforms it
-#      cannot produce (criterion 1, as amended 2026-08-23).
+#   1. Host-platform artifacts (criterion 1, as amended 2026-08-23).
 #   2. The release's golden .rfstate/.rfreplay fixtures, archived into
 #      fixtures/releases/<version>/ (criterion 2, FR-STATE-005).
 #   3. Release notes carrying rf-harness's accuracy table (criterion 3).
@@ -18,13 +17,9 @@
 #      release, with its result recorded (criterion 4, R-F3).
 #
 # ON CRITERION 1, stated rather than hidden: this builds for the host
-# platform only. The macOS/Windows/Linux matrix needs machines this
-# project does not have — GitHub Actions is out of budget permanently
-# (ruling 2026-08-22) and cross-building Windows and Linux from darwin is
-# not a substitute, because wgpu makes it awkward and an artifact nobody
-# has RUN on the target OS is not evidence of a release. A self-hosted
-# runner or Gitea Actions on `origin` would restore the matrix; both are
-# free and neither is set up.
+# platform only. The macOS, Windows and Linux archives of the release are
+# built by .github/workflows/release.yml when the tag is pushed; an archive
+# nobody has RUN on its OS is a build, not evidence that it works there.
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

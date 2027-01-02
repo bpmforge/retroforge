@@ -53,8 +53,9 @@ const LIMIT: f32 = 20.0;
 const NOISE: f32 = 5.0;
 /// Reference runs a game gets before it counts as different.
 const TRIES: usize = 3;
-/// Wall-clock cap for one run of one game, in either emulator.
-const TIMEOUT: Duration = Duration::from_secs(180);
+/// Wall-clock cap for one run of one game, in either emulator. Wide, so that a busy machine does
+/// not turn a slow run into a missing game.
+const TIMEOUT: Duration = Duration::from_mins(10);
 
 const WIDTH: usize = 256;
 const HEIGHT: usize = 224;

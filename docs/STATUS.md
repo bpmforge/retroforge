@@ -5078,7 +5078,8 @@ stories, 10 decisions).
   and graded candidate. Names stay labels: the atlas bytes and recipe
   resolution are identical with naming off, cloud or local. A real run
   against LM Studio named three synthetic functions offline in 2.45 s. The
-  `[ai_naming] backend` setting and its UI are not wired into the shell yet.
+  `[ai_naming] backend` setting and its UI are not wired into the shell yet
+  (they are since W44-08).
   Workspace: **3800 passing** before main's W39-02/W39-06 merge; after it,
   the rf-ai lib conflict (module list) was resolved and rf-ai rerun 99/99.
 - **W40-03 — SA-1 lifting** (2026-10-28). The SA-1's 65816 is recorded and
@@ -5426,3 +5427,36 @@ stories, 10 decisions).
   the reference, and the sound filter rounds and overflows like the console's,
   measured with a cartridge made for it. Workspace: **4188 passing**, gate
   green.
+- **W44-01** (2027-01-01): `app.rs` and `core_thread.rs` are split into
+  modules, text moved by script. 20,915 lines become 3,258 and 5,430 become
+  2,670.
+- **W44-02** (2027-01-01): the Cheats page finds a cheat. Type the number the
+  game shows, play, type it again, switch on the place that is left. Numbers
+  kept one lower or as decimal digits count too. Proven on the lives of Super
+  Mario World.
+- **W44-03** (2027-01-01): "Margins: learned from play" works for games that
+  flip from screen to screen. In The Legend of Zelda the screens that were
+  visited stand beside the picture, also after a restart.
+- **W44-04** (2027-01-01): Super Mario World's recipe names its object list,
+  found by watching the work RAM and the sprites.
+- **W44-10** (2027-01-01): the same recipe names the running level's blocks
+  and which of the 512 kinds hold Mario, found by dropping him on each one. A
+  real-game test does it again and compares.
+- **W44-05, W44-06** (2027-01-02): the side-view 3D scene is drawn from the
+  remembered level and not from one finished picture, so the ground fills a
+  32:9 picture wherever the level is known, and objects stand and cast
+  shadows where the recipe says. Three widescreen faults that were in v0.11.0
+  are fixed on the way: a level played again lay 512 dots too far right,
+  windows stood one margin off, and the world map had streaks at its sides.
+- **W44-07** (2027-01-02): the HD-2D look keeps the player sharp and the
+  distance soft, gives blocks and pipes real sides, and draws up to 5K
+  (Settings, Video, 3D view sharpness).
+- **W44-08** (2027-01-02): Settings, Online offers a naming model on this
+  computer beside the online service. Any address that is not this computer's
+  is refused before anything is sent. Tested with a stand-in server.
+- **W44-09** (2027-01-02): a switch moves the parts of a flat status bar to
+  the edges of a wide picture, in Super Mario World, A Link to the Past,
+  Super Metroid and The Legend of Zelda. Off by default.
+- **W43-08** (2027-01-02): the scout finder names Super Metroid's `$0998 = 8`
+  first again, and the other seven games keep their gates. A 14-frame fade
+  had written off 3,394 frames of play (docs/TESTING.md).

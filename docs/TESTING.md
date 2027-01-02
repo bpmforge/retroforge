@@ -11946,17 +11946,8 @@ would not be listed.
   behave as in blanking. None of the listed games was traced to it.
 - `spc_mem_access_times`, `spc_smp` and `spc_dsp6` still report a failure.
 - Brightness follows fullsnes, which the reference does not (see above).
-- **Two ignored tests that passed on 0.10.0 fail now**:
-  `w35_05_mode_gate::rank_sm` and `sm_gate_is_shut_in_the_door`. Over their
-  recorded session the scout finder ranks `$0085 = $84` first for Super
-  Metroid, where it ranked `$0998 = 8`. Play is the same to the byte. What
-  changed is the intro: "1994" stands on black, as in the reference, where
-  the laboratory used to show through 155 frames early, and the scores leaned
-  on that extra scene. The settings the app's search writes are the same as
-  before, start gate included (`w35_02_super_metroid::sm_acceptance`).
-  Tried without success: handing frames with no background to the finder as
-  "no scene" (Super Mario World then loses its gate), and keeping 8 or 12
-  scenes apart instead of 6 (W43-08).
+- `w35_05_mode_gate::rank_sm` and `sm_gate_is_shut_in_the_door`, which
+  passed on 0.10.0, failed on 0.11.0 and pass again: see W43-08 below.
 - `w38_06_sm_lockstep` finds its recipe out of date: 62 rows without a match,
   55 on 0.10.0. On the new timing the same pad script reaches 1,365 functions
   instead of 1,400. The plain image runs its 27,182 frames without a
@@ -11971,3 +11962,36 @@ program), and Rendering Ranger R2 goes black there. Toy Story takes Start one
 screen earlier or later, because the check changes the pad at another moment
 of the frame than the reference; with the pad changed at the same moment both
 run the same instructions.
+
+### The start gate of Super Metroid (W43-08)
+
+The scout finder names the byte that tells play from everything else. On
+0.11.0 it named `$0085 = $84` for Super Metroid where the byte is
+`$0998 = 8`, over a session whose play is the same to the byte. Two causes,
+both in `crates/rf-enhance/src/scout_finder.rs`:
+
+- **A fade spoke for a whole room.** A value that a byte reads while the pad
+  is held on a frozen picture is not held against it in play (a text box). In
+  this session that frozen picture was a door's fade, 14 frames, and `$0085`
+  reads `$0C` there as it does in all of the second room. So 3,394 frames of
+  play in that room were left out, and only the first room counted. One frame
+  of a pause or a speech now excuses 50 frames of play at most.
+- **Halves of a pointer.** With that, `$0000` and `$0001` stood first: one
+  scratch number of two bytes, whose value happens to differ between the
+  states. Two neighbours that changed together at least 8 times, and on half
+  of either's changes or more, now keep 0.8 of their score. A mode byte
+  changes alone, or over a byte that stays 0, or beside a submode that also
+  changes by itself.
+
+Nothing in it is about one game, and the gate it names first for the other
+seven games of `w35_05_mode_gate` is the one it named before, with the same
+score. The two numbers, 50 and 0.8, were set on these eight games, so another
+game can still be ranked wrong; the trial the app runs after the search is
+what decides there.
+
+Tried and dropped: at most a fifth of play excused, and nothing excused that
+was also read while walking (Mega Man X loses `$0BCF` to a byte that is
+always 0, and Castlevania loses `$0018` with the second); a heavier weight on
+changes inside a scene (Super Mario World loses `$0100` before Super Metroid
+gets `$0998`); frames with no background as "no scene", and 8 or 12 scenes
+apart instead of 6.

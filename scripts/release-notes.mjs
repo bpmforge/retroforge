@@ -110,13 +110,9 @@ lines.push("");
 lines.push(`Built and runnable here: \`${host}\`.`);
 lines.push("");
 lines.push(
-  "**Not produced, and why.** The macOS/Windows/Linux matrix needs machines " +
-    "this project does not have. GitHub Actions is out of budget permanently " +
-    "(ruling 2026-08-22) and cross-building Windows and Linux from the darwin " +
-    "dev machine is not a substitute: wgpu makes it awkward, and an artifact " +
-    "nobody has RUN on the target OS is not evidence of a release. A " +
-    "self-hosted runner or Gitea Actions would restore it; both are free and " +
-    "neither is set up.",
+  "The macOS, Windows and Linux archives are built on GitHub when the tag is " +
+    "pushed (`.github/workflows/release.yml`) and are attached to the release. " +
+    "Nobody has run the archives for the other systems here.",
 );
 lines.push("");
 
