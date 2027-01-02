@@ -14,7 +14,7 @@ level maps, 3D dioramas, shaders, rewind, Lua scripting, and live game info.
 - **Three modes per game.** *Original* (exactly what the console drew, the
   default), *Enhanced* (fixes that work on any game), *Game-Aware* (uses the
   game's profile for widescreen, level maps, skipping loads and 3D).
-- **About 65 game profiles included** — the Mario, Zelda, Metroid, Contra,
+- **About 70 game profiles included** — the Mario, Zelda, Metroid, Contra,
   Castlevania and Mega Man series and more — with cameras verified by
   playing each dump and items (lives, health, coins…) cited from community
   RAM maps.
@@ -28,9 +28,11 @@ level maps, 3D dioramas, shaders, rewind, Lua scripting, and live game info.
 User guide and screenshot tour: [`docs/site`](docs/site/src/SUMMARY.md)
 (build it with `mdbook serve docs/site`).
 
-**Status** (2026-10-09, v0.9.1): **332 of 340 tickets done, 7 blocked, 1 todo.**
-The boot census on a local No-Intro library renders **1233 of 1265 SNES**
-archives and **1234 of 1281 NES**. Releases are built for **macOS, Windows and
+**Status** (2027-01-01, v0.11.0): **491 of 508 tickets done, 8 todo, 8 blocked,
+1 parked.** The US SNES releases of a local No-Intro library were played side
+by side with a reference emulator: **803 of 805** play. Of the other two, one
+needs the DSP-4 and one a complete ST010. On NES, **1234 of 1281** archives
+render in the boot census. Releases are built for **macOS, Windows and
 Linux** by `.github/workflows/release.yml`; the Windows and Linux builds are
 compiled by CI and have not yet been run on hardware by the project.
 Graphics run on Vulkan, DirectX 12, Metal or OpenGL (Settings › Video). **Every green

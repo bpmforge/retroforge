@@ -2576,6 +2576,11 @@ fn camera_matches(
 mod tests {
     use super::*;
 
+    /// How long a test waits for the scout's own thread, in ticks of 10 ms:
+    /// five minutes. The wait ends when the scout does, in under a second on a
+    /// quiet machine; 30 seconds were too few on a busy one.
+    const WAIT_TICKS: u32 = 30_000;
+
     fn plan(strategy: ScoutStrategy) -> ScoutPlan {
         ScoutPlan {
             strategy,
@@ -3045,8 +3050,8 @@ mod tests {
         }
         // The worker runs beside the live loop: keep ticking (the machine
         // stands still, the scene is the same) until its deltas are merged.
-        // Bounded: 3000 x 10 ms.
-        for _ in 0..3_000u32 {
+        // Bounded: WAIT_TICKS x 10 ms.
+        for _ in 0..WAIT_TICKS {
             if ScoutTelemetry::get(&telemetry.finished) >= 1 {
                 break;
             }
@@ -3113,7 +3118,7 @@ mod tests {
                 (live.scene_scout_memo(scene.0), tagged),
             )
         };
-        let (first, scene, scouted, restored, (memo, tagged)) = session(3_000);
+        let (first, scene, scouted, restored, (memo, tagged)) = session(WAIT_TICKS);
         assert_eq!(ScoutTelemetry::get(&first.started), 1);
         assert_eq!(ScoutTelemetry::get(&first.finished), 1);
         assert!(scouted && !restored, "the first visit is cold");
@@ -3695,8 +3700,8 @@ mod tests {
             plan: plan_of(2, 600, 40, 0),
             telemetry: telemetry.clone(),
         }));
-        // Bounded: 3000 x 10 ms.
-        for _ in 0..3_000u32 {
+        // Bounded: WAIT_TICKS x 10 ms.
+        for _ in 0..WAIT_TICKS {
             driver.tick(live_view(&st, &rom, &mut live, scene));
             if ScoutTelemetry::get(&telemetry.finished) >= 1 {
                 break;

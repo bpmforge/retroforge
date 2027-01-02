@@ -6,8 +6,8 @@ to 32:9, whole-level maps, an HD-2D look, sharper Mode 7 and Super FX 3D,
 cheats, RetroAchievements, and live game info such as lives and health.
 Everything added is off until you switch it on.
 
-This guide matches **RetroForge 0.10.0**. What changed in that release is in
-its [release notes](https://github.com/bpmforge/retroforge/releases/tag/v0.10.0).
+This guide matches **RetroForge 0.11.0**. What changed in that release is in
+its [release notes](https://github.com/bpmforge/retroforge/releases/tag/v0.11.0).
 
 **Playing?** Start with [Getting started](getting-started.md), or look
 around first in the [screenshot tour](tour.md).
