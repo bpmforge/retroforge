@@ -587,7 +587,9 @@ mod tests {
         }
         let with = t.elapsed() / n;
         println!("run-ahead cost, SNES synthetic ROM: plain {plain:?}/frame, +2 {with:?}/frame");
-        assert!(with < std::time::Duration::from_millis(500));
+        // Against the plain frame of the same run, not against the clock: a
+        // busy machine slows both.
+        assert!(with < plain * 10, "plain {plain:?}, with {with:?}");
     }
 
     /// The wiring, end to end: a real core thread with `SetRunAhead(1)`
