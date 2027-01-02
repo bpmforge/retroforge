@@ -2003,11 +2003,13 @@ fn core_thread_main(
             // Ticket W34-01: the per-line registers are kept for the tile
             // grids even with widescreen off. Everything else (the canvas
             // model above all) must see exactly what it saw before, so set
-            // them aside here; with widescreen on they stay in the bundle.
-            let grid_lines = if widescreen.is_none() {
-                std::mem::take(&mut bundle.lines)
-            } else {
+            // them aside here; with widescreen or the 3D scene on, which draw
+            // the level's rows in their own colours, they stay in the bundle.
+            let lines_stay = widescreen.is_some() || scene_facts.is_some();
+            let grid_lines = if lines_stay {
                 Vec::new()
+            } else {
+                std::mem::take(&mut bundle.lines)
             };
             // Ticket W30-08: feed the speed governors this REAL frame (a
             // single-stepped or rewound frame is not a running one).
@@ -2291,10 +2293,10 @@ fn core_thread_main(
                     let h = canvases.hud_layers(f.scene);
                     std::array::from_fn(|i| h.get(i).copied().unwrap_or(false))
                 });
-                let lines = if widescreen.is_none() {
-                    &grid_lines
-                } else {
+                let lines = if lines_stay {
                     &bundle.lines
+                } else {
+                    &grid_lines
                 };
                 stepper.tile_grids(lines, hud, sink.height())
             } else {

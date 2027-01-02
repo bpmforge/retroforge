@@ -1811,3 +1811,37 @@ fn snes_interpolation_changes_no_frame_the_core_sends_and_only_adds_layers() {
         .filter_map(|f| f.2.as_deref())
         .all(|c| matches!(c, crate::frame_interp::Captured::Snes(_))));
 }
+
+/// Ticket W44-06: the 3D scene fills the sky behind the hills in the colour the picture shows there,
+/// at 4:3 too. A game may paint it with the fixed colour over a black backdrop, so only the lines'
+/// registers say which it is, and those used to come with widescreen alone.
+#[test]
+fn the_scene_hears_the_skys_colour_without_widescreen() {
+    let mut rom = synthetic_lorom();
+    let program = [
+        0xA9, 0x20, 0x8D, 0x31, 0x21, // colour math on the backdrop
+        0xA9, 0x9F, 0x8D, 0x32, 0x21, // adds the fixed colour: blue
+        0xA9, 0x0F, 0x8D, 0x00, 0x21, // screen on
+        0x80, 0xFE, // and stay
+    ];
+    rom[..program.len()].copy_from_slice(&program);
+    let core = spawn(rom).unwrap();
+    for command in [
+        CoreCommand::SetTileGridCapture(true),
+        CoreCommand::SetSceneFacts(Some(Box::default())),
+    ] {
+        core.cmd_tx.send(command).unwrap();
+    }
+    let mut last = None;
+    for _ in 0..4 {
+        core.cmd_tx.send(CoreCommand::StepFrame).unwrap();
+        last = next_frame(&core, Duration::from_secs(30));
+    }
+    let _ = core.cmd_tx.send(CoreCommand::Shutdown);
+    let _ = core.join_handle.join();
+    let last = last.expect("a frame");
+    assert_eq!(last.width, 256);
+    let shown = [0, 1, 2].map(|c| last.rgba[(100 * 256 + 128) * 4 + c]);
+    assert_eq!(shown, [0, 0, 255], "the picture is blue");
+    assert_eq!(last.backdrop_rows[100], Some(shown));
+}

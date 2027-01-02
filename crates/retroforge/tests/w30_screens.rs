@@ -4121,7 +4121,8 @@ fn shot_diorama_layers_smw(readme: &mut Vec<String>) {
 /// `RF_WALK_SHOTS` (default 20), `RF_WALK_CAMERA` (`pitch,yaw`, as the sliders
 /// have them), `RF_WALK_HD2D` (the one-click look instead), `RF_WALK_SHARP`
 /// (`standard` or `upscaled`, W44-07), `RF_WALK_EDGES` (the status bar at the
-/// edges, W44-09), `RF_WALK_WINDOW` (default `1900x800`).
+/// edges, W44-09), `RF_WALK_ASPECT` (`4x3` or `16x9` instead of 32:9),
+/// `RF_WALK_WINDOW` (default `1900x800`).
 fn shot_scene_walk(readme: &mut Vec<String>) {
     let name = "scene-walk-smw";
     if !wanted(name) {
@@ -4154,9 +4155,14 @@ fn shot_scene_walk(readme: &mut Vec<String>) {
     });
     let (pitch, yaw) = camera.unwrap_or((52, 0));
     h.state_mut().set_mode_for_test(Mode::Enhanced);
+    let aspect = var("RF_WALK_ASPECT").unwrap_or_default();
     h.state_mut()
-        .set_widescreen_aspect_for_test(Aspect::Wide32x9);
-    h.state_mut().set_widescreen(true);
+        .set_widescreen_aspect_for_test(if aspect == "16x9" {
+            Aspect::Wide16x9
+        } else {
+            Aspect::Wide32x9
+        });
+    h.state_mut().set_widescreen(aspect != "4x3");
     h.state_mut()
         .set_diorama_for_test(var("RF_WALK_FLAT").is_none());
     h.state_mut()
