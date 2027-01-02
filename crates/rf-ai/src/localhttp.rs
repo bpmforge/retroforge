@@ -107,6 +107,26 @@ impl Transport for LoopbackTransport {
         headers: &[(&'static str, String)],
         body: &str,
     ) -> Result<HttpReply, String> {
+        self.send("POST", url, headers, body)
+    }
+}
+
+impl LoopbackTransport {
+    /// One HTTP `GET`.
+    ///
+    /// # Errors
+    /// As [`Transport::post`].
+    pub fn get(&self, url: &str, headers: &[(&'static str, String)]) -> Result<HttpReply, String> {
+        self.send("GET", url, headers, "")
+    }
+
+    fn send(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&'static str, String)],
+        body: &str,
+    ) -> Result<HttpReply, String> {
         let u = parse_http_url(url)?;
         let addrs: Vec<SocketAddr> = (u.host.as_str(), u.port)
             .to_socket_addrs()
@@ -122,7 +142,7 @@ impl Transport for LoopbackTransport {
                     s.set_read_timeout(Some(self.read_timeout))
                         .and_then(|()| s.set_write_timeout(Some(Duration::from_secs(30))))
                         .map_err(|e| e.to_string())?;
-                    return exchange(&mut s, &u, headers, body);
+                    return exchange(&mut s, method, &u, headers, body);
                 }
                 Err(e) => last = format!("cannot connect to {addr}: {e}"),
             }
@@ -133,12 +153,13 @@ impl Transport for LoopbackTransport {
 
 fn exchange(
     s: &mut TcpStream,
+    method: &str,
     u: &HttpUrl,
     headers: &[(&'static str, String)],
     body: &str,
 ) -> Result<HttpReply, String> {
     let mut req = format!(
-        "POST {} HTTP/1.1\r\nHost: {}:{}\r\n",
+        "{method} {} HTTP/1.1\r\nHost: {}:{}\r\n",
         u.path, u.host, u.port
     );
     for (k, v) in headers {

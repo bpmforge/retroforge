@@ -1543,8 +1543,11 @@ pub enum AiPanelState {
     Off,
     /// Opted in but no key anywhere.
     NoKey,
-    /// Opted in with a key; the model that would be asked.
-    Ready(String),
+    /// Opted in to a model on this computer that cannot be asked, and why.
+    Unusable(String),
+    /// Opted in: the model that would be asked, and whether it runs on this
+    /// computer.
+    Ready { model: String, local: bool },
 }
 
 /// The Name functions section of the Coverage tab (ticket W36-09).
@@ -1685,17 +1688,22 @@ fn naming_section(ui: &mut egui::Ui, data: &mut CoveragePanelData) {
         {
             n.request = Some(false);
         }
-        if let AiPanelState::Ready(model) = &n.ai {
+        if let AiPanelState::Ready { model, local } = &n.ai {
+            let to = if *local {
+                "the model on this computer"
+            } else {
+                "Anthropic"
+            };
             if ui
                 .add_enabled(
                     can,
                     egui::Button::new(format!("Name functions + ask {model}")),
                 )
-                .on_hover_text(
+                .on_hover_text(format!(
                     "Also sends behaviour facts (call counts, hardware registers touched, RAM \
-                     ranges and names, call-graph shape) to Anthropic for the functions the \
-                     rules could not name. Never game code.",
-                )
+                     ranges and names, call-graph shape) to {to} for the functions the rules \
+                     could not name. Never game code.",
+                ))
                 .clicked()
             {
                 n.request = Some(true);
@@ -1710,7 +1718,15 @@ fn naming_section(ui: &mut egui::Ui, data: &mut CoveragePanelData) {
         AiPanelState::NoKey => {
             ui.small("AI naming is on in Settings but there is no API key (Settings, or ANTHROPIC_API_KEY).");
         }
-        AiPanelState::Ready(_) => {
+        AiPanelState::Unusable(why) => {
+            ui.small(format!(
+                "AI naming is on in Settings but cannot run: {why}."
+            ));
+        }
+        AiPanelState::Ready { local: true, .. } => {
+            ui.small("AI naming is on, with the model on this computer: nothing leaves it.");
+        }
+        AiPanelState::Ready { local: false, .. } => {
             ui.small(
                 "AI naming is on: only behaviour facts are sent to Anthropic, never game code.",
             );

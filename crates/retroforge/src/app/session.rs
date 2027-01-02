@@ -97,7 +97,6 @@ impl RetroForgeApp {
     pub(super) fn pump_naming(&mut self) {
         let env_key = std::env::var("ANTHROPIC_API_KEY").ok();
         let gate = crate::ai_naming::ai_gate(&self.settings.ai_naming, env_key.as_deref());
-        let model = self.settings.ai_naming.model.clone();
         let ram = self
             .mod_recipe
             .as_ref()
@@ -114,17 +113,21 @@ impl RetroForgeApp {
         n.ai = match &gate {
             crate::ai_naming::AiGate::Off => crate::debug_dock::AiPanelState::Off,
             crate::ai_naming::AiGate::NoKey => crate::debug_dock::AiPanelState::NoKey,
-            crate::ai_naming::AiGate::Ready(_) => {
-                crate::debug_dock::AiPanelState::Ready(model.clone())
+            crate::ai_naming::AiGate::Unusable(why) => {
+                crate::debug_dock::AiPanelState::Unusable(why.clone())
             }
+            crate::ai_naming::AiGate::Ready(service) => crate::debug_dock::AiPanelState::Ready {
+                model: service.model().to_string(),
+                local: matches!(service, crate::ai_naming::AiService::Local(_)),
+            },
         };
         let request = n.request.take();
         let export = std::mem::take(&mut n.export_request);
         if let Some(with_ai) = request {
             n.status = crate::ai_naming::NamingStatus::Running;
             n.export_note.clear();
-            let ai = match (&gate, with_ai) {
-                (crate::ai_naming::AiGate::Ready(key), true) => Some((key.clone(), model)),
+            let ai = match (gate, with_ai) {
+                (crate::ai_naming::AiGate::Ready(service), true) => Some(service),
                 _ => None,
             };
             let job = crate::ai_naming::NameJob {

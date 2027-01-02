@@ -169,6 +169,7 @@ fn function_bodies(src: &str) -> Vec<(String, String)> {
 /// `app.rs` and its modules, where the app's own windows are.
 const APP: &[&str] = &[
     include_str!("../src/app.rs"),
+    include_str!("../src/app/ai_naming_ui.rs"),
     include_str!("../src/app/achievements.rs"),
     include_str!("../src/app/authoring.rs"),
     include_str!("../src/app/cheats_mods.rs"),

@@ -493,10 +493,11 @@ pub struct PlaySettings {
     pub rewind: bool,
 }
 
-/// Ticket W36-09, ruling D-026: the opt-in cloud pass that proposes names for
-/// the functions the rules could not name. **Off by default** and the only
-/// setting that can make the app contact an AI service; nothing else needs
-/// an account. What is sent is behaviour facts only (call counts, hardware
+/// Ticket W36-09, ruling D-026: the opt-in pass that proposes names for the
+/// functions the rules could not name, online or from a model on this
+/// computer (ticket W44-08). **Off by default** and the only setting that can
+/// make the app contact an AI service; nothing else needs an account. What is
+/// sent is behaviour facts only (call counts, hardware
 /// registers touched, RAM ranges and the recipe's RAM names, call-graph
 /// shape): never ROM bytes, code or hashes (D-024).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -509,6 +510,10 @@ pub struct AiNamingSettings {
     /// environment variable is used when this is empty. Never logged (the
     /// `Debug` impl hides it), never written into a recipe or a savestate.
     pub api_key: Option<String>,
+    /// Who is asked. With `local` nothing leaves this computer, and neither
+    /// the key nor the model above is used.
+    pub backend: rf_ai::local::NamingBackend,
+    pub local: rf_ai::local::LocalConfig,
 }
 
 impl Default for AiNamingSettings {
@@ -517,6 +522,8 @@ impl Default for AiNamingSettings {
             enabled: false,
             model: rf_ai::anthropic::DEFAULT_MODEL.to_string(),
             api_key: None,
+            backend: rf_ai::local::NamingBackend::default(),
+            local: rf_ai::local::LocalConfig::default(),
         }
     }
 }
@@ -527,6 +534,8 @@ impl std::fmt::Debug for AiNamingSettings {
             .field("enabled", &self.enabled)
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .field("backend", &self.backend)
+            .field("local", &self.local)
             .finish()
     }
 }

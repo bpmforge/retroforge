@@ -539,59 +539,8 @@ SettingsTab::Online => {
                                 }
 
                                 ui.separator();
-                                // Ticket W36-09, ruling D-026: the only
-                                // setting that can send anything to an AI
-                                // service. Off by default; read by
-                                // `ai_naming::ai_gate` and nowhere else.
-                                if ui
-                                    .checkbox(
-                                        &mut self.settings.ai_naming.enabled,
-                                        "Allow AI naming of functions",
-                                    )
-                                    .changed()
-                                {
+                                if self.ai_naming_controls(ui) {
                                     changed = true;
-                                }
-                                ui.small(
-                                    "Off by default. The Rebuild lab can name a game's functions \
-                                     from how they behave. With this on, the \"Name functions\" \
-                                     action can also send those behaviour facts (how often a \
-                                     function runs, which hardware registers it touches, RAM \
-                                     ranges and names, call-graph shape) to Anthropic to propose \
-                                     names for the ones the rules could not. Never game code or \
-                                     ROM bytes. Needs your own API key.",
-                                );
-                                if self.settings.ai_naming.enabled {
-                                    ui.horizontal(|ui| {
-                                        ui.label("Model");
-                                        if ui
-                                            .text_edit_singleline(&mut self.settings.ai_naming.model)
-                                            .changed()
-                                        {
-                                            changed = true;
-                                        }
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label("API key");
-                                        let mut key = self
-                                            .settings
-                                            .ai_naming
-                                            .api_key
-                                            .clone()
-                                            .unwrap_or_default();
-                                        if ui
-                                            .add(egui::TextEdit::singleline(&mut key).password(true))
-                                            .changed()
-                                        {
-                                            self.settings.ai_naming.api_key = (!key.trim().is_empty())
-                                                .then(|| key.trim().to_string());
-                                            changed = true;
-                                        }
-                                    });
-                                    ui.small(
-                                        "Stored in your settings file. Empty = the \
-                                         ANTHROPIC_API_KEY environment variable.",
-                                    );
                                 }
 
 ui.separator();

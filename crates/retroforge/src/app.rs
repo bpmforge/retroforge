@@ -29,6 +29,7 @@
 //! loop). This module never talks to `rf_nes` directly — the core thread
 //! is the only thing that latches input into a running machine.
 mod achievements;
+mod ai_naming_ui;
 mod authoring;
 mod cheats_mods;
 mod chrome;
@@ -453,7 +454,7 @@ const SETTINGS_INDEX: &[(&str, SettingsTab, &str)] = &[
     (
         "Allow AI naming of functions",
         SettingsTab::Online,
-        "claude anthropic rebuild names api key model cloud",
+        "claude anthropic rebuild names api key model cloud local offline lm studio ollama llama",
     ),
     (
         "RetroAchievements (needs an account)",
@@ -1579,6 +1580,8 @@ pub struct RetroForgeApp {
     diorama_texture: Option<scene_card::ScenePicture>,
     /// Ticket W44-07: what shows it without a way through memory.
     scene_card: scene_card::SceneCard,
+    /// Settings, Online: what "Find models" found.
+    local_models: ai_naming_ui::LocalModels,
     /// W34-06b: the lens's output over [`Self::diorama_render`], when it ran.
     diorama_lensed_rgba: Option<Vec<u8>>,
     /// Whether Diorama is currently EFFECTIVE (ticket W16-13:
@@ -2290,6 +2293,7 @@ impl RetroForgeApp {
             diorama_layers: true,
             diorama_texture: None,
             scene_card: scene_card::SceneCard::new(cc.wgpu_render_state.as_ref()),
+            local_models: ai_naming_ui::LocalModels::default(),
             diorama_lensed_rgba: None,
             diorama_wanted: false,
             diorama_ground_rgba: None,
