@@ -60,6 +60,10 @@ source = "https://datacrystal.tcrf.net/..."
 mode = "side_scroller"               # side_scroller | top_down_rooms | static
 x = { addr = 0x071C, type = "u8", scale = 1, page = { addr = 0x071A } }
 hud = { region = "top", scanlines = [0, 31], detect = "sprite0_split" }
+# What stays in the middle when the player sends the status bar's parts to the
+# edges of a wide picture (W44-09): first column, and one past the last. Two
+# equal numbers only say where the bar is cut. Goes under [widescreen]:
+#   hud_middle = [112, 144]
 
 [entities]
 table = { addr = 0x0400, stride = 16, count = 8 }
