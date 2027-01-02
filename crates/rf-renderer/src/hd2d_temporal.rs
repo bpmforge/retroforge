@@ -19,7 +19,7 @@ use crate::diorama_mesh::Vertex;
 use crate::gpu::GpuContext;
 use crate::hd2d::Hd2dStage;
 use crate::hd2d::{dof_params, fill_holes, lighting_for, plan, Hd2dLook, Hd2dMarker, Hd2dPlan};
-use crate::lens::LensPass;
+use crate::lens::{LensParams, LensPass};
 use crate::temporal::{
     jitter_for_frame, jitter_vp, TemporalBackend, TemporalInputs, TemporalUpscaler,
 };
@@ -34,14 +34,31 @@ pub struct Hd2dTemporalFrame {
     pub reset: bool,
 }
 
+/// One frame of any Diorama mesh (W44-07).
+pub struct MeshFrame<'a> {
+    pub vertices: &'a [Vertex],
+    /// The same vertices where last frame had them; without them only the
+    /// camera moved.
+    pub before: Option<&'a [Vertex]>,
+    pub ground_rgba: &'a [u8],
+    pub ground_size: (u32, u32),
+    pub sprite_rgba: &'a [u8],
+    pub sprite_size: (u32, u32),
+    /// The unjittered matrix.
+    pub vp: Mat4,
+}
+
 /// The renderer: owns the G-buffer pass, the upscaler and the history.
 pub struct Hd2dTemporal {
     gbuf: GBufferPass,
     upscaler: TemporalUpscaler,
     color: wgpu::Texture,
     internal: (u32, u32),
+    output: (u32, u32),
     frame: u32,
-    prev: Option<(Mat4, Vec<Vertex>)>,
+    /// Last frame's unjittered matrix, and the HD-2D plan's own vertices.
+    prev_vp: Option<Mat4>,
+    prev_plan: Option<Vec<Vertex>>,
     reset_next: bool,
 }
 
@@ -77,10 +94,18 @@ impl Hd2dTemporal {
             upscaler: TemporalUpscaler::new(gpu, internal, output, prefer_metalfx),
             color,
             internal,
+            output,
             frame: 0,
-            prev: None,
+            prev_vp: None,
+            prev_plan: None,
             reset_next: true,
         }
+    }
+
+    /// The size frames are drawn at, and the size they come out.
+    #[must_use]
+    pub fn sizes(&self) -> ((u32, u32), (u32, u32)) {
+        (self.internal, self.output)
     }
 
     /// The upscaler (back end, output texture, readback).
@@ -126,32 +151,68 @@ impl Hd2dTemporal {
         markers: &[Hd2dMarker],
         look: &Hd2dLook,
     ) -> Result<Hd2dTemporalFrame, String> {
-        let (iw, ih) = self.internal;
         let internal_look = Hd2dLook {
             out: self.internal,
             ..*look
         };
         let plan = plan(stage, markers, &internal_look);
-        let jitter = jitter_for_frame(self.frame);
-        let vp_jit = jitter_vp(plan.vp, jitter, self.internal);
         let ground = fill_holes(stage.picture_rgba, stage.size.0, stage.size.1);
+        pass.set_lighting(lighting_for(look));
+        let params = dof_params(look, plan.focus_frac);
+        let before = self.prev_plan.take();
+        let (jitter, reset) = self.render_mesh(
+            gpu,
+            pass,
+            params.any_active().then_some((lens, &params)),
+            &MeshFrame {
+                vertices: &plan.vertices,
+                before: before.as_deref(),
+                ground_rgba: &ground,
+                ground_size: stage.size,
+                sprite_rgba: stage.sprite_rgba,
+                sprite_size: stage.size,
+                vp: plan.vp,
+            },
+        )?;
+        self.prev_plan = Some(plan.vertices.clone());
+        Ok(Hd2dTemporalFrame {
+            plan,
+            jitter,
+            reset,
+        })
+    }
+
+    /// [`Self::render`] for a mesh made elsewhere, lit as `pass` is set.
+    /// `lens` runs at the internal size, before the upscale. Returns the
+    /// jitter and whether the history was discarded.
+    ///
+    /// # Errors
+    /// A GPU readback failure, or a back end failure.
+    pub fn render_mesh(
+        &mut self,
+        gpu: &GpuContext,
+        pass: &DioramaPass,
+        lens: Option<(&LensPass, &LensParams)>,
+        mesh: &MeshFrame<'_>,
+    ) -> Result<((f32, f32), bool), String> {
+        let (iw, ih) = self.internal;
+        let jitter = jitter_for_frame(self.frame);
+        let vp_jit = jitter_vp(mesh.vp, jitter, self.internal);
 
         // Colour: the ordinary Diorama pass, jittered, shadow map fitted over
         // the unjittered matrix.
-        pass.set_lighting(lighting_for(look));
-        pass.set_shadow_fit_vp(Some(plan.vp));
-        let params = dof_params(look, plan.focus_frac);
-        let on_gpu = !params.any_active();
+        pass.set_shadow_fit_vp(Some(mesh.vp));
+        let on_gpu = lens.is_none();
         pass.set_texture_only(on_gpu);
         let drawn = pass.render_with_vp(
             gpu,
-            &plan.vertices,
-            &ground,
-            stage.size.0,
-            stage.size.1,
-            stage.sprite_rgba,
-            stage.size.0,
-            stage.size.1,
+            mesh.vertices,
+            mesh.ground_rgba,
+            mesh.ground_size.0,
+            mesh.ground_size.1,
+            mesh.sprite_rgba,
+            mesh.sprite_size.0,
+            mesh.sprite_size.1,
             vp_jit,
             iw,
             ih,
@@ -185,11 +246,11 @@ impl Hd2dTemporal {
                 extent,
             );
             gpu.queue.submit(std::iter::once(encoder.finish()));
-        } else {
+        } else if let Some((lens, params)) = lens {
             // The lens works on CPU pixels; it returns straight alpha, the
             // upscaler wants colour premultiplied by coverage (which is what
             // the GPU path hands over), so premultiply.
-            let mut out = lens.render(gpu, &rgba, iw, ih, None, &params)?;
+            let mut out = lens.render(gpu, &rgba, iw, ih, None, params)?;
             for px in out.chunks_exact_mut(4) {
                 let a = u32::from(px[3]);
                 for c in &mut px[..3] {
@@ -209,27 +270,23 @@ impl Hd2dTemporal {
         }
 
         // Depth and motion.
-        let (vp_prev, prev_vertices) = match &self.prev {
-            Some((m, v)) => (*m, Some(v.as_slice())),
-            None => (plan.vp, None),
-        };
         let gb = self.gbuf.render(
             gpu,
             &GBufferInput {
-                vertices: &plan.vertices,
-                prev_vertices,
-                ground_rgba: &ground,
-                ground_size: stage.size,
-                sprite_rgba: stage.sprite_rgba,
-                sprite_size: stage.size,
+                vertices: mesh.vertices,
+                prev_vertices: mesh.before,
+                ground_rgba: mesh.ground_rgba,
+                ground_size: mesh.ground_size,
+                sprite_rgba: mesh.sprite_rgba,
+                sprite_size: mesh.sprite_size,
                 vp_jittered: vp_jit,
-                vp_current: plan.vp,
-                vp_previous: vp_prev,
+                vp_current: mesh.vp,
+                vp_previous: self.prev_vp.unwrap_or(mesh.vp),
                 size: self.internal,
             },
         )?;
 
-        let reset = self.reset_next || self.prev.is_none();
+        let reset = self.reset_next || self.prev_vp.is_none();
         self.upscaler.upscale(
             gpu,
             &TemporalInputs {
@@ -242,12 +299,8 @@ impl Hd2dTemporal {
         )?;
         self.reset_next = false;
         self.frame = self.frame.wrapping_add(1);
-        self.prev = Some((plan.vp, plan.vertices.clone()));
-        Ok(Hd2dTemporalFrame {
-            plan,
-            jitter,
-            reset,
-        })
+        self.prev_vp = Some(mesh.vp);
+        Ok((jitter, reset))
     }
 
     /// The depth and motion images of the last frame (tests read the motion

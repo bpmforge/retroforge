@@ -134,6 +134,7 @@ pub struct EnhanceActions {
     pub widescreen_aspect_changed: bool,
     /// Ticket W35-16: the "Objects past the edge" checkbox changed.
     pub margin_sprites_changed: bool,
+    pub hud_edges_changed: bool,
     /// Ticket W38-11: the learned-from-play margins checkbox (or the aspect beside it) changed.
     pub presentation_changed: bool,
     /// Ticket W11-02: the full-level view was toggled; the level probe
@@ -440,9 +441,10 @@ pub fn presentation_controls(
             ),
         )
         .on_hover_text(
-            "Scrolling games. The level you have already seen is drawn beyond the picture's edge, \
-             and the objects the game's tables place there as they were last seen. Nothing in the \
-             game changes: the middle of the picture is exactly the original.",
+            "The part of the level you have already seen is drawn beyond the picture's edge, and \
+             the objects the game's tables place there as they were last seen. In a game that \
+             flips from screen to screen, the screens you have been to are beside the picture. \
+             Nothing in the game changes: the middle of the picture is exactly the original.",
         )
         .changed();
     let mut aspect_changed = false;
@@ -468,6 +470,17 @@ pub fn margin_sprites_toggle(ui: &mut egui::Ui, on: &mut bool) -> bool {
             "SNES. Shows the part of an object (an enemy, an item) the game itself drew past the \
              picture's edge, in the margin. Nothing is guessed: objects the game has not drawn yet \
              stay out of the margins.",
+        )
+        .changed()
+}
+
+/// Ticket W44-09: the "Status bar at the edges" switch; `true` when it changed.
+pub fn hud_edges_toggle(ui: &mut egui::Ui, on: &mut bool) -> bool {
+    ui.checkbox(on, "Status bar at the edges")
+        .on_hover_text(
+            "For a wide picture. The left part of the game's status bar goes to the left edge and \
+             the right part to the right edge, so the middle is free. Its dots stay as they are. \
+             Works when the game draws the bar apart from the level.",
         )
         .changed()
 }
@@ -737,6 +750,12 @@ fn features_body(ui: &mut egui::Ui, ctx: &mut EnhanceCtx<'_>, actions: &mut Enha
             if toggled || aspect {
                 actions.settings_changed = true;
                 actions.presentation_changed = true;
+            }
+            if (row.enabled || ctx.settings.presentation_margins)
+                && hud_edges_toggle(ui, &mut ctx.settings.hud_edges)
+            {
+                actions.settings_changed = true;
+                actions.hud_edges_changed = true;
             }
         }
         // Ticket W30-08: each clock's ceiling, mode and live status, and the

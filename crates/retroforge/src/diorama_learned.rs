@@ -26,6 +26,7 @@
 //! SNES-only and a different cell size from the learned keys, so the two are
 //! not merged cell by cell.
 
+use crate::scene_motion::Motion;
 use rf_enhance::heights::{Class, HeightCanvas, HeightGrid, Orientation, SpriteBox, TileGrid};
 use rf_renderer::diorama::camera_matrices;
 use rf_renderer::diorama_mesh::{Billboard, DioramaScene, SideBillboard, SideScene};
@@ -398,8 +399,79 @@ pub struct SideFrame<'a> {
     /// to look at (picture pixels, y down).
     pub window: (f32, f32),
     pub centre: (f32, f32),
+    /// The part of the plane the window stays in (left, top, right, bottom);
+    /// `None`: the whole plane.
+    pub bounds: Option<[f32; 4]>,
+    /// Ticket W44-06: surfaces, top faces and figures worked out beforehand.
+    pub stage: rf_renderer::diorama_side::Stage<'a>,
     pub out: (u32, u32),
     pub view: DioramaView,
+}
+
+/// How far a camera can be asked to see to one side, in dots.
+const SIGHT_LIMIT: f32 = 1200.0;
+/// And how far below the picture: the earth there is made up.
+const SIGHT_BELOW: usize = 320;
+/// How far back the furthest plane stands.
+const SIGHT_DEPTH: f32 = crate::diorama_layers::SET_BACK_PX + crate::diorama_layers::SKY_EXTRA_PX;
+
+/// How many dots past the window a camera sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sight {
+    pub left: usize,
+    pub right: usize,
+    pub below: usize,
+}
+
+/// How far past the edges of the window this camera sees of a plane, the
+/// furthest included, wherever in the window it looks (ticket W44-06). Rounded
+/// up, so that turning it makes few new sizes.
+#[must_use]
+pub fn sight(view: &DioramaView, out: (u32, u32), window: (f32, f32)) -> Sight {
+    const STEP: f32 = 64.0;
+    let camera = view.camera_at((0.0, 0.0)).clamped();
+    let (aspect, fovy) = (
+        view.projection_aspect(out),
+        rf_renderer::diorama::WINDOW_FOV_Y_DEG,
+    );
+    let p = camera_matrices::side_placement(window.0, window.1, aspect, fovy, &camera, (0.0, 0.0));
+    let eye = p.eye;
+    let ahead = eye.map(|v| -v / p.distance.max(1e-3));
+    // Level, to the camera's right; and up.
+    let flat = ahead[0].hypot(ahead[2]).max(1e-3);
+    let right = [-ahead[2] / flat, 0.0, ahead[0] / flat];
+    let up = [
+        -right[2] * ahead[1],
+        right[2] * ahead[0] - right[0] * ahead[2],
+        right[0] * ahead[1],
+    ];
+    let tan = (fovy.to_radians() / 2.0).tan();
+    let (mut least, mut most, mut low) = (0.0f32, 0.0f32, 0.0f32);
+    for (sx, sy) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+        let ray: [f32; 3] =
+            std::array::from_fn(|i| ahead[i] + tan * (right[i] * sx * aspect + up[i] * sy));
+        for depth in [0.0, SIGHT_DEPTH] {
+            let hit = |i: usize| {
+                if ray[2] < -1e-3 {
+                    let at = eye[i] + ray[i] * (eye[2] + depth) / -ray[2];
+                    // A plane further back is drawn larger by as much.
+                    at * p.distance / (p.distance + depth)
+                } else {
+                    f32::INFINITY.copysign(ray[i])
+                }
+            };
+            (least, most, low) = (least.min(hit(0)), most.max(hit(0)), low.min(hit(1)));
+        }
+    }
+    let past = |reach: f32, size: f32, step: f32| {
+        let past = (reach - size / 2.0 / camera.zoom).clamp(0.0, SIGHT_LIMIT);
+        ((past / step).ceil() * step) as usize
+    };
+    Sight {
+        left: past(-least, window.0, STEP),
+        right: past(most, window.0, STEP),
+        below: past(-low, window.1, STEP / 2.0).min(SIGHT_BELOW),
+    }
 }
 
 /// The largest yaw, degrees, at which a camera `distance` from its target
@@ -415,24 +487,45 @@ pub fn yaw_cap_deg(distance: f32, fovy_deg: f32, aspect: f32, reach: f32) -> f32
         .clamp(0.0, rf_renderer::diorama::DioramaCamera::YAW_LIMIT)
 }
 
-/// Render one side-view frame.
-///
-/// # Errors
-/// Propagates the pass's `Err` (GPU readback timeout).
-pub fn render_side(
-    gpu: &GpuContext,
-    pass: &rf_renderer::diorama::DioramaPass,
-    f: &SideFrame<'_>,
-) -> Result<DioramaRender, String> {
+/// The mesh of one side-view frame and the camera over it.
+pub struct SideMesh {
+    pub vertices: Vec<rf_renderer::diorama_mesh::Vertex>,
+    /// The same where the frame before had them (ticket W44-07).
+    pub before: Option<Vec<rf_renderer::diorama_mesh::Vertex>>,
+    pub vp: camera_matrices::Mat4,
+    /// The point the far planes are scaled about.
+    pub ref_eye: [f32; 3],
+}
+
+impl SideFrame<'_> {
+    /// The ground texture and its size.
+    #[must_use]
+    pub fn ground_picture(&self) -> (&[u8], (u32, u32)) {
+        match self.planes {
+            Some(p) => (&p.atlas_rgba, p.atlas_size),
+            None => (self.ground_rgba, self.ground),
+        }
+    }
+}
+
+/// Build one side-view frame. `moved`: what moved since the frame before, and
+/// that frame's [`SideMesh::ref_eye`].
+#[must_use]
+pub fn side_mesh(f: &SideFrame<'_>, moved: Option<(&Motion, [f32; 3])>) -> SideMesh {
     let (gw, gh) = (f.ground.0 as f32, f.ground.1 as f32);
     let camera = f.view.camera_at((f.centre.0, f.centre.1)).clamped();
     let aspect = f.view.projection_aspect(f.out);
     // Following with a zoom: the window narrows around the centre and may
     // not leave the picture; otherwise the whole window is framed.
     let zoom = camera.zoom;
-    let (hw, hh) = (f.window.0 / 2.0 / zoom, f.window.1 / 2.0 / zoom);
-    let cx = f.centre.0.clamp(hw.min(gw / 2.0), (gw - hw).max(gw / 2.0));
-    let cy = f.centre.1.clamp(hh.min(gh / 2.0), (gh - hh).max(gh / 2.0));
+    let [x0, y0, x1, y1] = f.bounds.unwrap_or([0.0, 0.0, gw, gh]);
+    let (cx, cy) = clamp_window_centre(
+        (f.centre.0 - x0, f.centre.1 - y0),
+        f.window,
+        zoom,
+        (x1 - x0, y1 - y0),
+    );
+    let (cx, cy) = (cx + x0, cy + y0);
     let target = (cx, gh - cy);
     let place = |camera: &rf_renderer::diorama::DioramaCamera| {
         camera_matrices::side_placement(
@@ -449,33 +542,38 @@ pub fn render_side(
     // W35-01: the planes go on a picture's width past each side (mirrored),
     // which a view swung far enough still looks past on a very wide picture
     // (32:9): hold the yaw to what the extension covers.
-    let overscan = gh.max(gw);
+    let overscan = if f.stage.plain_edges {
+        4.0 * (gh.max(gw) + placement.distance)
+    } else {
+        gh.max(gw)
+    };
     let cap = yaw_cap_deg(
         placement.distance,
         rf_renderer::diorama::WINDOW_FOV_Y_DEG,
         aspect,
         cx.min(gw - cx) + overscan.min(gw),
     );
-    if camera.yaw_deg.abs() > cap {
+    if camera.yaw_deg.abs() > cap && !f.stage.plain_edges {
         camera.yaw_deg = cap.copysign(camera.yaw_deg);
         placement = place(&camera);
     }
-    let (atlas, back_planes, back_px, ground_rgba, ground_size) = match f.planes {
-        Some(p) => (
-            p.atlas,
-            p.back.as_slice(),
-            0.0,
-            p.atlas_rgba.as_slice(),
-            p.atlas_size,
-        ),
+    let (ground_rgba, ground_size) = f.ground_picture();
+    let (atlas, back_planes, back_px) = match f.planes {
+        Some(p) => (p.atlas, p.back.as_slice(), 0.0),
         None => (
             rf_renderer::diorama_side::Atlas::single(gh),
             &[][..],
             f.back_px,
-            f.ground_rgba,
-            f.ground,
         ),
     };
+    let mut stage = f.stage;
+    let (bands, edges);
+    if stage.bands.is_empty() {
+        let size = (ground_size.0, atlas.pitch_px as u32);
+        bands = crate::diorama_ground::top_bands(f.lattice, ground_rgba, size);
+        edges = crate::diorama_ground::side_edges(f.lattice, ground_rgba, size);
+        (stage.bands, stage.edges) = (&bands, &edges);
+    }
     let scene = SideScene {
         plane_w: gw,
         plane_h: gh,
@@ -498,6 +596,7 @@ pub fn render_side(
         // (W34-08's void) nor at streaks; the yaw is capped where the
         // extension stops covering the view (`yaw_cap_deg`).
         overscan_px: overscan,
+        stage,
     };
     let t_mesh = std::time::Instant::now();
     let vertices = rf_renderer::diorama_mesh::build_vertices_side(&scene, placement.eye);
@@ -505,24 +604,50 @@ pub fn render_side(
         u64::try_from(t_mesh.elapsed().as_micros()).unwrap_or(u64::MAX),
         std::sync::atomic::Ordering::Relaxed,
     );
-    let vp = camera_matrices::view_proj_side(
-        f.window.0,
-        f.window.1,
-        aspect,
-        rf_renderer::diorama::WINDOW_FOV_Y_DEG,
-        &camera,
-        target,
-    );
+    let before = moved.map(|(m, ref_eye)| {
+        let moved = rf_renderer::diorama_side::Moved {
+            slots: &m.planes,
+            billboards: &m.figures,
+            ref_eye,
+        };
+        rf_renderer::diorama_side::before(&scene, &vertices, &moved)
+    });
+    SideMesh {
+        before,
+        ref_eye: scene.ref_eye,
+        vp: camera_matrices::view_proj_side(
+            f.window.0,
+            f.window.1,
+            aspect,
+            rf_renderer::diorama::WINDOW_FOV_Y_DEG,
+            &camera,
+            target,
+        ),
+        vertices,
+    }
+}
+
+/// Draw a side-view frame.
+///
+/// # Errors
+/// Whatever the pass reports.
+pub fn render_side(
+    gpu: &GpuContext,
+    pass: &rf_renderer::diorama::DioramaPass,
+    f: &SideFrame<'_>,
+) -> Result<DioramaRender, String> {
+    let mesh = side_mesh(f, None);
+    let (ground_rgba, ground_size) = f.ground_picture();
     let rgba = pass.render_with_vp(
         gpu,
-        &vertices,
+        &mesh.vertices,
         ground_rgba,
         ground_size.0,
         ground_size.1,
         f.sprite_rgba,
         f.sprite_size.0,
         f.sprite_size.1,
-        vp,
+        mesh.vp,
         f.out.0,
         f.out.1,
     )?;
@@ -734,6 +859,55 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_camera_sees_no_further_than_its_sight() {
+        use rf_renderer::diorama::DioramaCamera;
+        let (window, out) = ((910.0f32, 224.0f32), (1829, 448));
+        for (pitch_deg, yaw_deg, zoom) in [(52.0, 0.0, 1.0), (70.0, 20.0, 1.0), (40.0, -30.0, 1.6)]
+        {
+            let camera = DioramaCamera {
+                pitch_deg,
+                yaw_deg,
+                zoom,
+                ..DioramaCamera::default()
+            };
+            let view = DioramaView {
+                camera,
+                follow: false,
+                pixel_aspect: 1.0,
+            };
+            let sight = sight(&view, out, window);
+            let vp = camera_matrices::view_proj_side(
+                window.0,
+                window.1,
+                view.projection_aspect(out),
+                rf_renderer::diorama::WINDOW_FOV_Y_DEG,
+                &camera,
+                (0.0, 0.0),
+            );
+            // Where a dot of the playfield is drawn, from -1 to 1 on screen.
+            let seen = |x: f32, y: f32| {
+                let at = |r: usize| vp[r] * x + vp[4 + r] * y + vp[12 + r];
+                (at(0) / at(3), at(1) / at(3))
+            };
+            let half = (window.0 / 2.0 / zoom, window.1 / 2.0 / zoom);
+            let (left, right) = (half.0 + sight.left as f32, half.0 + sight.right as f32);
+            // Or as far as the limit lets it.
+            let covers = |x: f32, past: usize| {
+                let drawn = |y: f32| seen(x, y).0.abs() >= 1.0;
+                past as f32 >= SIGHT_LIMIT || (drawn(-half.1) && drawn(half.1))
+            };
+            assert!(covers(-left, sight.left), "{camera:?} {sight:?}");
+            assert!(covers(right, sight.right), "{camera:?} {sight:?}");
+            if yaw_deg == 0.0 {
+                assert_eq!(sight.left, sight.right);
+            } else {
+                // Turned, it sees further to one side.
+                assert_eq!(sight.left > sight.right, yaw_deg > 0.0);
+            }
+        }
+    }
 
     #[test]
     fn the_window_centre_is_held_so_the_window_stays_on_the_picture() {

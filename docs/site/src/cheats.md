@@ -29,6 +29,24 @@ raw code may only write the console's own work RAM (and an NES cartridge's
 RAM). A Game Genie code that is switched on pauses the Rebuild lab for that
 game, because it changes the game's code.
 
+### Find a cheat
+
+No code for what you want? **Find a cheat**, further down on the same page,
+looks for it in the running game:
+
+1. Type a number you can see in the game, such as your lives, and press
+   **Search**.
+2. Play until it changes, type the new number and search again. Two or three
+   rounds usually leave a few places in the console's memory.
+3. Type the number it should stay at and press **Keep it** beside a place. That
+   adds a cheat like any other, with its own switch.
+
+For a bar or anything else without a number, press **Start without a number**
+and then say what happened: **It went up**, **It went down**, **It changed** or
+**It stayed the same**. Numbers that a game keeps one lower than it shows, or
+digit by digit, are found too. A game can hold a number in several places: if
+one does nothing, try the next.
+
 ## Mods
 
 Below the cheats, **Mods** lists the edits a game's recipe offers, such as

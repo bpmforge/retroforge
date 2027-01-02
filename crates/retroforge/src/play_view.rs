@@ -123,7 +123,7 @@ pub fn play_rect(
 /// must be positioned).
 pub fn show_frame(
     ui: &mut egui::Ui,
-    texture: &egui::TextureHandle,
+    texture: impl Into<egui::load::SizedTexture>,
     grid: DisplayGrid,
     par: f32,
     mode: ScaleMode,
@@ -144,10 +144,11 @@ pub fn show_frame(
     // photo, W20-12). The response reports the rect the image actually
     // fills (`calc_size`), so a test of the response measures what is
     // painted, not merely what was allocated.
+    let texture = texture.into();
     let image = egui::Image::from_texture(texture)
         .fit_to_exact_size(rect.size())
         .maintain_aspect_ratio(false);
-    let drawn = image.calc_size(rect.size(), Some(texture.size_vec2()));
+    let drawn = image.calc_size(rect.size(), Some(texture.size));
     let response = ui.put(rect, image);
     response.with_new_rect(egui::Rect::from_center_size(rect.center(), drawn))
 }

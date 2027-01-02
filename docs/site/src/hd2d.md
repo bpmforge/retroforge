@@ -71,10 +71,34 @@ margins the level scout filled.
 
 ![Super Mario World at 32:9 in HD-2D](tour/66-hd2d-smw-32x9-noon.png)
 
+## A scene with real ground
+
+Where a game's recipe says what each block of a level does, nothing has to be
+learned. Super Mario World is the first: its ground, cliffs, pits, pipes and
+blocks have a top, a front and sides wherever the level is known, every object
+is one figure that stands in front of the scenery at its own depth, and the
+far hills are soft and hazy while you and the ground stay sharp. Turn on
+widescreen and the HD-2D look, and the first level has all of it from the
+first step.
+
+## How sharp it is drawn
+
+**Settings › Video › 3D view sharpness** has three steps:
+
+| | |
+|---|---|
+| **Standard** | At most 2048 dots across, stretched to the window |
+| **Full** | Every dot of the window, up to 5120 across. The normal setting |
+| **Upscaled** | Drawn at half of that and rebuilt from the frames before it. Easier on the graphics card. On a Mac the system's own upscaler does it where there is one |
+
+If the computer cannot keep up, RetroForge draws the scene smaller by itself
+before the game would slow down, and the setting says so.
+
 ## What it cannot do yet
 
-- **It learns as you play.** Only places you have visited (or the scout has
-  drawn, in a side-on SNES level) have heights; everything else is flat.
+- **It learns as you play**, except in a game whose recipe knows its blocks.
+  Only places you have visited (or the scout has drawn, in a side-on SNES
+  level) have heights; everything else is flat.
 - **NES games** keep what they learned, but the scout's whole-level heights are
   not available for the NES yet.
 - **Top-down games** have flat floors in the widescreen margins; walls come

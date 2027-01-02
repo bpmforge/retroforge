@@ -63,6 +63,7 @@ mod hud;
 mod merge;
 mod palette_table;
 mod placement;
+mod plane;
 mod registration;
 
 pub use compose::{
@@ -80,6 +81,7 @@ pub use placement::{
     band_rows, place_rows, scrolls_for, FrameScrolls, LayerFrames, LayerScroll, Pick, RowPos,
     ScrollLag,
 };
+pub use plane::{plane_row, shows_the_same, PlaneRow};
 
 pub use registration::{
     gate_rows, guard_rows, guard_rows_scrolling, Check, Confidence, AGREE_PERCENT,
@@ -134,10 +136,7 @@ impl<'a> FrameFeed<'a> {
             source: Source::Bands,
             palettes: &[],
             mapper_state: &[],
-            scene: SceneHints {
-                level: None,
-                axis_sections: None,
-            },
+            scene: SceneHints::default(),
         }
     }
 
@@ -151,10 +150,7 @@ impl<'a> FrameFeed<'a> {
             },
             palettes: &[],
             mapper_state: &[],
-            scene: SceneHints {
-                level: None,
-                axis_sections: None,
-            },
+            scene: SceneHints::default(),
         }
     }
 
@@ -423,6 +419,7 @@ impl CanvasModel {
         // visit and every session (the raw scroll it starts at), not offset
         // by what the scene before it scrolled. A continuous edge keeps
         // them: its neighbour is placed by the world carrying on.
+        let mut entered = None;
         if scene != SETTLING {
             let prev = self.last_settled.replace(scene);
             let cut = prev.filter(|p| *p != scene).is_some_and(|p| {
@@ -435,6 +432,13 @@ impl CanvasModel {
             });
             if cut {
                 self.scroll.rebase_world();
+                self.axes = Default::default();
+            }
+            // W44-06: after a cut, and after a pause in which the level may
+            // have started over, the game's own camera says where the picture
+            // is. The scroll registers only say so within one tilemap.
+            if cut || self.last_scene != Some(scene) {
+                entered = Some(feed.scene.camera);
             }
         }
         let bands = if feed.is_bands() {
@@ -442,7 +446,7 @@ impl CanvasModel {
         } else {
             Vec::new()
         };
-        self.stitch(bundle, scene, feed, &bands);
+        self.stitch(bundle, scene, feed, &bands, entered);
         scene
     }
 
@@ -469,7 +473,7 @@ impl CanvasModel {
         } else {
             Vec::new()
         };
-        self.stitch(bundle, scene, feed, &bands);
+        self.stitch(bundle, scene, feed, &bands, None);
     }
 
     fn stitch(
@@ -478,6 +482,7 @@ impl CanvasModel {
         scene: SceneId,
         feed: &FrameFeed<'_>,
         bands: &[(ScanlineBand, BandWorldPos)],
+        entered: Option<[Option<i64>; 2]>,
     ) {
         self.last = None;
         self.last_scene = Some(scene);
@@ -608,6 +613,7 @@ impl CanvasModel {
                     scrolls,
                     feed.palettes,
                     *guard,
+                    entered,
                 ));
             }
             Source::Registers { scrolls: None, .. } => {}
@@ -1032,8 +1038,9 @@ impl Drop for CanvasModel {
 
 /// The SNES half of placement: each layer's rows from its own registers (one
 /// world-x axis per picture row once line registers have been seen, so a
-/// band keeps its world x across frames), written by [`place_rows`]. Returns
-/// where each layer's picture sits.
+/// band keeps its world x across frames), written by [`place_rows`]. On the
+/// first frame of a visit `entered` is the game's camera, as far as it is known
+/// ([`LayerAxes::enter`]). Returns where each layer's picture sits.
 #[allow(clippy::too_many_arguments)] // the model's disjoint fields, borrowed apart
 fn stitch_registers(
     set: &mut SceneCanvases,
@@ -1044,6 +1051,7 @@ fn stitch_registers(
     scrolls: &[Option<LayerScroll>; LAYERS],
     line_words: &[Option<&Cgram>],
     guard: bool,
+    entered: Option<[Option<i64>; 2]>,
 ) -> LayerFrames {
     let width = usize::from(bundle.width);
     let height = usize::from(bundle.height).min(bundle.video.len() / width);
@@ -1083,10 +1091,13 @@ fn stitch_registers(
         let Some(scroll) = scroll else { continue };
         let (tw, th) = (scroll.tilemap_width.max(1), scroll.tilemap_height.max(1));
         let axes = &mut axes[n];
+        let vofs = line0.map_or(scroll.vofs, |l| l.vofs[n] % th);
+        if let Some(camera) = entered {
+            axes.enter([(scroll.hofs, tw), (vofs, th)], camera);
+        }
         // The per-frame read keeps its axis current: it is the fallback for
         // rows with no line registers.
         let wx_frame = axes.frame.0.advance(scroll.hofs, i64::from(tw));
-        let vofs = line0.map_or(scroll.vofs, |l| l.vofs[n] % th);
         let wy = axes.frame.1.advance(vofs, i64::from(th));
         if axes.is_wild(wx_frame, wy) {
             continue;
@@ -1095,6 +1106,7 @@ fn stitch_registers(
             axes.rows.resize(height, WorldAxis::new());
         }
         let mut base_x = wx_frame;
+        let mut shown_dx = 0;
         rows.clear();
         // Bounded `for` over the frame's rows (law 8). Every row's own axis
         // advances every frame, drawn or not, so its deltas stay one frame
@@ -1102,14 +1114,21 @@ fn stitch_registers(
         for sy in 0..height {
             let line = bundle.lines.get(sy).copied().flatten();
             let wx = match (line, axes.rows.get_mut(sy)) {
-                (Some(l), Some(axis)) => axis.advance(l.hofs[n] % tw, i64::from(tw)),
+                (Some(l), Some(axis)) => {
+                    axis.advance_beside(l.hofs[n] % tw, i64::from(tw), wx_frame)
+                }
                 _ => wx_frame,
             };
             if sy == 0 {
                 base_x = wx;
             }
+            // A row below the picture has no registers: it goes with the last
+            // one shown, not with the per-frame read, which is a step ahead.
+            if line.is_some() {
+                shown_dx = i32::try_from(wx - base_x).unwrap_or(0);
+            }
             if let Some(dx) = row_dx.get_mut(sy) {
-                dx[n] = i32::try_from(wx - base_x).unwrap_or(0);
+                dx[n] = shown_dx;
             }
             // A mosaic row repeats one dot over a whole block. The guard
             // samples every fourth dot and row, so blocks of 2 and 4 pass

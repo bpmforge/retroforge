@@ -97,6 +97,46 @@ impl PixelAspect {
     }
 }
 
+/// How many dots the 3D view is drawn with (ticket W44-07). It is the one
+/// picture that gains detail from more of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneSharpness {
+    /// At most 2048 across, stretched to the window.
+    Standard,
+    /// Every dot of the window, up to 5120 across.
+    #[default]
+    Full,
+    /// As sharp as `Full`, from half the dots each way and the frames before:
+    /// less work for the graphics card.
+    Upscaled,
+}
+
+impl SceneSharpness {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Full, Self::Upscaled];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Full => "Full",
+            Self::Upscaled => "Upscaled",
+        }
+    }
+
+    /// What it does, for the line below the switch.
+    #[must_use]
+    pub const fn note(self) -> &'static str {
+        match self {
+            Self::Standard => "At most 2048 dots across, stretched to the window.",
+            Self::Full => "Every dot of the window, up to 5120 across.",
+            Self::Upscaled => {
+                "Nearly as sharp as Full with a quarter of the dots: each picture is rebuilt with                  the help of the ones before it. Less work for the graphics card. Games seen from                  above are drawn as with Full."
+            }
+        }
+    }
+}
+
 /// Which MetalFX mode (if any) Settings > Video should use (ticket W16-08;
 /// `docs/design/ENHANCEMENT_WAVE_16.md` §7 Path B). A **scaler** choice,
 /// not an enhancement-ladder toggle (CLAUDE.md law 6: it upscales the
@@ -225,6 +265,8 @@ pub struct VideoSettings {
     /// MetalFX scaler choice (ticket W16-08). `Off` by default; see
     /// [`MetalFxSetting`].
     pub metalfx: MetalFxSetting,
+    /// How sharp the 3D view is drawn (ticket W44-07).
+    pub scene_sharpness: SceneSharpness,
     /// Graphics backend (ticket W29-01). App-wide: it is read once at
     /// startup from the "everything" layer, never per game. `Auto` by
     /// default, so an older settings file loads unchanged.
@@ -247,6 +289,7 @@ impl Default for VideoSettings {
             bezel: false,
             fit_window: true,
             metalfx: MetalFxSetting::default(),
+            scene_sharpness: SceneSharpness::default(),
             graphics_backend: GraphicsBackend::default(),
         }
     }
@@ -450,10 +493,11 @@ pub struct PlaySettings {
     pub rewind: bool,
 }
 
-/// Ticket W36-09, ruling D-026: the opt-in cloud pass that proposes names for
-/// the functions the rules could not name. **Off by default** and the only
-/// setting that can make the app contact an AI service; nothing else needs
-/// an account. What is sent is behaviour facts only (call counts, hardware
+/// Ticket W36-09, ruling D-026: the opt-in pass that proposes names for the
+/// functions the rules could not name, online or from a model on this
+/// computer (ticket W44-08). **Off by default** and the only setting that can
+/// make the app contact an AI service; nothing else needs an account. What is
+/// sent is behaviour facts only (call counts, hardware
 /// registers touched, RAM ranges and the recipe's RAM names, call-graph
 /// shape): never ROM bytes, code or hashes (D-024).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -466,6 +510,10 @@ pub struct AiNamingSettings {
     /// environment variable is used when this is empty. Never logged (the
     /// `Debug` impl hides it), never written into a recipe or a savestate.
     pub api_key: Option<String>,
+    /// Who is asked. With `local` nothing leaves this computer, and neither
+    /// the key nor the model above is used.
+    pub backend: rf_ai::local::NamingBackend,
+    pub local: rf_ai::local::LocalConfig,
 }
 
 impl Default for AiNamingSettings {
@@ -474,6 +522,8 @@ impl Default for AiNamingSettings {
             enabled: false,
             model: rf_ai::anthropic::DEFAULT_MODEL.to_string(),
             api_key: None,
+            backend: rf_ai::local::NamingBackend::default(),
+            local: rf_ai::local::LocalConfig::default(),
         }
     }
 }
@@ -484,6 +534,8 @@ impl std::fmt::Debug for AiNamingSettings {
             .field("enabled", &self.enabled)
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .field("backend", &self.backend)
+            .field("local", &self.local)
             .finish()
     }
 }

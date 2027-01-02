@@ -117,12 +117,19 @@ differences.
   Names can be saved into the game's recipe. Names never change how the game
   runs.
 
-## Optional: naming with Claude
+## Optional: naming with an AI model
 
-You can let a cloud model (Claude) suggest names for the functions the rules
-could not name. It is off until you tick **Allow AI naming of functions** in
-Settings and add your own API key; the Coverage tab then shows **Name
-functions + ask** with the model's name. Only behaviour facts are sent: how often a function runs, which
+You can let an AI model suggest names for the functions the rules could not
+name. It is off until you tick **Allow AI naming of functions** under
+**Settings › Online**. There you also choose where the names come from:
+
+* **A model on this computer.** A program such as LM Studio runs the model.
+  Type its address, press **Find models** and pick one. Nothing leaves the
+  computer: an address anywhere else is refused before anything is sent.
+* **Anthropic (online).** A cloud model (Claude), with your own API key.
+
+The Coverage tab then shows **Name functions + ask** with the model's name.
+Only behaviour facts are sent: how often a function runs, which
 hardware registers and RAM it touches, and which functions it calls. Game
 code, ROM bytes and the code map never leave your machine, and RetroForge
 checks every request for them before it is sent. Every suggested name goes

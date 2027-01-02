@@ -126,6 +126,9 @@ pub struct SceneHints<'a> {
     /// Whether a switch of the scroll axis starts a new section. `None`: yes
     /// when there is no level key (an unprofiled game), no when there is one.
     pub axis_sections: Option<bool>,
+    /// Ticket W44-06: where the game says its camera is, across and down, when
+    /// the profile knows the words (read after the frame).
+    pub camera: [Option<i64>; 2],
 }
 
 /// A change of scene, recorded where it happened. Plain data (module doc).
@@ -769,7 +772,7 @@ mod tests {
             &[],
             SceneHints {
                 level,
-                axis_sections: None,
+                ..SceneHints::default()
             },
         )
     }
@@ -1070,7 +1073,7 @@ mod tests {
                 &[],
                 SceneHints {
                     level: Some(&[3]),
-                    axis_sections: None,
+                    ..SceneHints::default()
                 },
             );
         }
@@ -1116,7 +1119,7 @@ mod tests {
                 &[],
                 SceneHints {
                     level: Some(&[2]),
-                    axis_sections: None,
+                    ..SceneHints::default()
                 },
             );
         }

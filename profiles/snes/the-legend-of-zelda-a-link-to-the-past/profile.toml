@@ -25,6 +25,10 @@ full_level = false
 hud_separation = false
 entity_overlay = false
 
+[widescreen]
+# The counters go left with the magic; only the hearts go right.
+hud_middle = [144, 144]
+
 [[memory_map]]
 label = "frame_counter"
 addr = 0x7E001A

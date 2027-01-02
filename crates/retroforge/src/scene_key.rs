@@ -6,7 +6,7 @@
 //! level at all, hand both to the scene tracker
 //! ([`rf_enhance::scene_tracker::SceneHints`]).
 
-use rf_profiles::schema::Scene;
+use rf_profiles::schema::{Scene, Scout};
 
 /// One row: where, how wide, and what it reads when no level is running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,9 @@ pub struct SceneKeySpec {
     /// `sections = "axis"` (see `SceneHints::axis_sections`); `None` leaves
     /// the tracker's default (on without rows, off with them).
     pub axis_sections: Option<bool>,
+    /// Ticket W44-06: the 16-bit words that hold the camera's place in the
+    /// level, across and down (the `[scout]` table's).
+    pub camera: [Option<u32>; 2],
 }
 
 impl SceneKeySpec {
@@ -43,7 +46,24 @@ impl SceneKeySpec {
                 })
                 .collect(),
             axis_sections: scene.sections.as_deref().map(|s| s == "axis"),
+            camera: [None; 2],
         }
+    }
+
+    /// The same with the camera words a `[scout]` table names.
+    #[must_use]
+    pub fn with_camera(mut self, scout: &Scout) -> Self {
+        let word = |role: &str| scout.addr.iter().find(|r| r.role == role).map(|r| r.addr);
+        self.camera = [word("camera_x"), word("camera_y")];
+        self
+    }
+
+    /// Where the game says its camera is, left of or above the level's corner
+    /// being below zero.
+    #[must_use]
+    pub fn camera(&self, peek: impl Fn(u32) -> u8) -> [Option<i64>; 2] {
+        self.camera
+            .map(|a| a.map(|a| i64::from(i16::from_le_bytes([peek(a), peek(a + 1)]))))
     }
 
     /// The key's bytes (every row, little-endian), or `None` when there are no
@@ -63,6 +83,13 @@ impl SceneKeySpec {
             in_level |= row.decides && value != row.idle;
         }
         in_level.then_some(bytes)
+    }
+
+    /// Whether the profile can tell a level from the rest and, with the key
+    /// [`Self::read`] gave, says that none is running: a map or a menu.
+    #[must_use]
+    pub fn outside_a_level(&self, key: Option<&[u8]>) -> bool {
+        key.is_none() && self.rows.iter().any(|r| r.decides)
     }
 }
 
@@ -86,14 +113,29 @@ mod tests {
                     decides: true,
                 },
             ],
-            axis_sections: None,
+            ..SceneKeySpec::default()
         }
+    }
+
+    #[test]
+    fn the_camera_is_a_word_that_may_be_below_zero() {
+        let spec = SceneKeySpec {
+            camera: [Some(0x1A), None],
+            ..spec()
+        };
+        let ram = |hi: u8| move |a: u32| if a == 0x1B { hi } else { 0xEF };
+        assert_eq!(spec.camera(ram(0x02)), [Some(0x2EF), None]);
+        assert_eq!(spec.camera(ram(0xFF)), [Some(-17), None]);
     }
 
     #[test]
     fn every_row_at_its_idle_value_is_no_level() {
         let ram = |a: u32| if a == 0x70 { 0xFF } else { 0 };
         assert_eq!(spec().read(ram), None);
+        assert!(spec().outside_a_level(None));
+        assert!(!spec().outside_a_level(Some(&[1])));
+        // Without a row that decides nobody knows.
+        assert!(!SceneKeySpec::default().outside_a_level(None));
     }
 
     #[test]
@@ -162,6 +204,7 @@ mod tests {
                     decides: true
                 }],
                 axis_sections: Some(true),
+                camera: [None; 2],
             }
         );
     }

@@ -72,7 +72,7 @@ fn fs_main(in: VsOut) -> @location(0) vec2<f32> {
             discard;
         }
     } else if (in.kind != KIND_SIDE) {
-        // GROUND, PLANE and BACK sample the ground texture.
+        // GROUND and the planes sample the ground texture.
         if (g.a * in.color_a < MIN_ALPHA) {
             discard;
         }

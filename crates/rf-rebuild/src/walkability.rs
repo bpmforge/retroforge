@@ -133,6 +133,7 @@ impl WalkTally {
                     last: id,
                     layer: None,
                     tileset: None,
+                    surface: None,
                     source: format!("walk probe W39-03b: {experiment}"),
                     grade,
                 }),

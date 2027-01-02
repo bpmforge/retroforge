@@ -31,7 +31,49 @@ pub enum Filter {
     Decreased,
     /// Equal to this number now (the previous snapshot is ignored).
     EqualTo(u32),
+    /// The number on screen now: stored in one of the [`Form`]s, the same one
+    /// at every `Shown` round of a search.
+    Shown(u32),
 }
+
+/// How a game stores a number it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// As it is.
+    Plain,
+    /// One lower: "x 5" on screen is a 4 (common for lives).
+    OneLess,
+    /// As decimal digits, two to a byte: 25 is `$25`.
+    Decimal,
+}
+
+impl Form {
+    /// In the order a candidate that fits several is read.
+    pub const ALL: [Form; 3] = [Form::Plain, Form::OneLess, Form::Decimal];
+
+    /// What is stored when `shown` is on screen; `None` if this form cannot
+    /// hold it in `width` bytes.
+    #[must_use]
+    pub fn stored(self, shown: u32, width: u8) -> Option<u32> {
+        let limit = 1u64 << (8 * u32::from(width.clamp(1, MAX_WIDTH)));
+        let value = match self {
+            Form::Plain => u64::from(shown),
+            Form::OneLess => u64::from(shown.checked_sub(1)?),
+            Form::Decimal => shown
+                .to_string()
+                .bytes()
+                .fold(0, |acc, digit| (acc << 4) | u64::from(digit - b'0')),
+        };
+        (value < limit).then_some(value as u32)
+    }
+
+    fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// Every [`Form`] still possible.
+const ALL_FORMS: u8 = 0b111;
 
 /// Why a search could not start or continue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +113,8 @@ pub struct Hit {
     pub previous: u32,
     /// Value at the latest snapshot.
     pub current: u32,
+    /// How the number is stored, as far as the `Shown` rounds tell.
+    pub form: Form,
 }
 
 /// A search in progress: the latest snapshot and the offsets still alive.
@@ -81,7 +125,8 @@ pub struct CheatSearch {
     /// Snapshot before the last refinement (equals `now` until one happens).
     before: Vec<u8>,
     now: Vec<u8>,
-    alive: Vec<u32>,
+    /// Each with the [`Form`]s it has fitted so far, as bits.
+    alive: Vec<(u32, u8)>,
     rounds: u32,
 }
 
@@ -111,7 +156,7 @@ impl CheatSearch {
             width,
             before: ram.to_vec(),
             now: ram.to_vec(),
-            alive: (0..=last).collect(),
+            alive: (0..=last).map(|o| (o, ALL_FORMS)).collect(),
             rounds: 0,
         })
     }
@@ -131,8 +176,8 @@ impl CheatSearch {
             });
         }
         let (old, w) = (&self.now, self.width);
-        self.alive.retain(|&o| {
-            let off = o as usize;
+        self.alive.retain_mut(|(o, forms)| {
+            let off = *o as usize;
             let (p, c) = (read_le(old, off, w), read_le(ram, off, w));
             match filter {
                 Filter::Equal => c == p,
@@ -140,6 +185,14 @@ impl CheatSearch {
                 Filter::Increased => c > p,
                 Filter::Decreased => c < p,
                 Filter::EqualTo(v) => c == v,
+                Filter::Shown(v) => {
+                    for form in Form::ALL {
+                        if form.stored(v, w) != Some(c) {
+                            *forms &= !form.bit();
+                        }
+                    }
+                    *forms != 0
+                }
             }
         });
         self.before = std::mem::replace(&mut self.now, ram.to_vec());
@@ -170,11 +223,15 @@ impl CheatSearch {
         self.alive
             .iter()
             .take(limit)
-            .map(|&o| Hit {
+            .map(|&(o, forms)| Hit {
                 addr: self.base.wrapping_add(o),
                 width: self.width,
                 previous: read_le(&self.before, o as usize, self.width),
                 current: read_le(&self.now, o as usize, self.width),
+                form: Form::ALL
+                    .into_iter()
+                    .find(|form| forms & form.bit() != 0)
+                    .unwrap_or(Form::Plain),
             })
             .collect()
     }
@@ -226,7 +283,8 @@ mod tests {
                 addr: 0x7E_0005,
                 width: 1,
                 previous: 5,
-                current: 8
+                current: 8,
+                form: Form::Plain,
             }
         );
         assert_eq!(hits[1].addr, 0x7E_0009);
@@ -274,6 +332,47 @@ mod tests {
         assert_eq!(h[1].addr, 0x10B);
     }
 
+    /// The number on screen is found however the game stores it, and a place
+    /// that fitted one form in one round and another in the next is dropped.
+    #[test]
+    fn a_shown_number_is_found_in_the_form_the_game_stores_it() {
+        // Shown: 25, then 24.
+        let first = ram(|i| match i {
+            3 => 25,
+            7 => 24,
+            11 => 0x25,
+            15 => 24, // one less now, as it is later
+            _ => 0xFF,
+        });
+        let second = ram(|i| match i {
+            3 => 24,
+            7 => 23,
+            11 => 0x24,
+            15 => 24,
+            _ => 0xFF,
+        });
+        let mut s = CheatSearch::new(0, 1, &first).unwrap();
+        assert_eq!(s.refine(&first, Filter::Shown(25)).unwrap(), 4);
+        assert_eq!(s.refine(&second, Filter::Shown(24)).unwrap(), 3);
+        let found: Vec<_> = s.hits(9).iter().map(|h| (h.addr, h.form)).collect();
+        assert_eq!(
+            found,
+            [(3, Form::Plain), (7, Form::OneLess), (11, Form::Decimal)]
+        );
+    }
+
+    #[test]
+    fn a_form_that_cannot_hold_the_number_says_so() {
+        assert_eq!(Form::OneLess.stored(0, 1), None);
+        assert_eq!(Form::Plain.stored(256, 1), None);
+        assert_eq!(Form::OneLess.stored(256, 1), Some(255));
+        assert_eq!(Form::Decimal.stored(99, 1), Some(0x99));
+        assert_eq!(Form::Decimal.stored(100, 1), None);
+        assert_eq!(Form::Decimal.stored(100, 2), Some(0x100));
+        assert_eq!(Form::Decimal.stored(u32::MAX, 4), None);
+        assert_eq!(Form::Plain.stored(u32::MAX, 4), Some(u32::MAX));
+    }
+
     #[test]
     fn errors_leave_the_search_unchanged() {
         assert_eq!(
@@ -307,6 +406,7 @@ mod tests {
             width: 2,
             previous: 1,
             current: 300,
+            form: Form::Plain,
         };
         let row = hit_row(&hit, "");
         assert_eq!(row.meaning.name, "found_7E1234");

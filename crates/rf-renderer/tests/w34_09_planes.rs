@@ -83,6 +83,7 @@ fn mesh(s: &Scene, camera: &DioramaCamera, overscan: f32) -> (Vec<Vertex>, camer
         back_planes: &s.back,
         ref_eye: [target.0, target.1, placement.distance],
         overscan_px: overscan,
+        stage: rf_renderer::diorama_side::Stage::default(),
     };
     let v = build_vertices_side(&scene, placement.eye);
     let vp = camera_matrices::view_proj_side(w, h, aspect, WINDOW_FOV_Y_DEG, camera, target);
@@ -140,10 +141,12 @@ fn back_planes_are_their_own_kind_and_the_playfield_plane_is_not() {
         BackPlane {
             slot: 1,
             back_px: 20.0,
+            ..Default::default()
         },
         BackPlane {
             slot: 2,
             back_px: 44.0,
+            ..Default::default()
         },
     ];
     let (v, _) = mesh(&s, &cam(0.0, 0.0), 0.0);
@@ -162,6 +165,7 @@ fn an_overscan_plane_is_nine_quads_whose_outer_ones_mirror_the_picture() {
     s.back = vec![BackPlane {
         slot: 1,
         back_px: 20.0,
+        ..Default::default()
     }];
     let (v, _) = mesh(&s, &cam(0.0, 0.0), 32.0);
     assert_eq!(v.len(), 2 * 9 * 6);
@@ -231,6 +235,7 @@ fn a_billboards_shadow_does_not_land_on_a_plane_behind_the_playfield() {
     s.back = vec![BackPlane {
         slot: 1,
         back_px: 40.0,
+        ..Default::default()
     }];
     s.billboards = vec![SideBillboard {
         center_x_px: 32.0,
@@ -282,4 +287,60 @@ fn a_billboards_shadow_does_not_land_on_a_plane_behind_the_playfield() {
         legacy_seen > 0,
         "the test sees the shadow when the hills do receive it (else it proves nothing)"
     );
+}
+
+/// W44-07: hills (grey over open sky) out of focus: their edge is a slope of
+/// colours instead of a step, and the sky's colour lies over them.
+#[test]
+fn a_plane_out_of_focus_has_a_soft_edge_and_haze_over_it() {
+    let Some(gpu) = gpu_or_skip("a_plane_out_of_focus") else {
+        return;
+    };
+    let pass = DioramaPass::new(&gpu);
+    let middle_column = |blur_px: f32, haze: f32| {
+        let mut s = scene(3);
+        rect(&mut s.atlas, 1, 0, PIC / 2, PIC, PIC, GREY);
+        rect(&mut s.atlas, 2, 0, 0, PIC, PIC, RED);
+        let plane = |slot, back_px| BackPlane {
+            slot,
+            back_px,
+            ..Default::default()
+        };
+        s.back = vec![
+            BackPlane {
+                blur_px,
+                haze,
+                ..plane(1, 20.0)
+            },
+            plane(2, 44.0),
+        ];
+        let (v, vp) = mesh(&s, &cam(0.0, 0.0), 0.0);
+        let img = draw(&gpu, &pass, &s, &v, vp);
+        let at = |y: u32| ((y * OUT.0 + OUT.0 / 2) * 4) as usize;
+        (0..OUT.1)
+            .map(|y| [img[at(y)], img[at(y) + 1], img[at(y) + 2]])
+            .collect::<Vec<_>>()
+    };
+    // Rows that are neither sky nor hill, above where the picture ends.
+    let between = |col: &[[u8; 3]], hill: [u8; 3]| {
+        let other = |p: &&[u8; 3]| !near(*p, RED, 3) && !near(*p, hill, 3);
+        col[..OUT.1 as usize * 7 / 8].iter().filter(other).count()
+    };
+    let low = OUT.1 as usize * 3 / 4;
+    let sharp = middle_column(0.0, 0.0);
+    let (sky, hill) = (sharp[OUT.1 as usize / 4], sharp[low]);
+    assert!(
+        near(&sky, RED, 3) && near(&hill, GREY, 3),
+        "{sky:?} {hill:?}"
+    );
+    assert!(between(&sharp, hill) <= 1, "a step");
+
+    let soft = middle_column(3.0, 0.0);
+    assert!(near(&soft[low], GREY, 3), "{:?}", soft[low]);
+    let rows = between(&soft, hill);
+    assert!((8..=32).contains(&rows), "{rows} rows of slope");
+
+    let hazy = middle_column(0.0, 0.5)[low];
+    let half: [u8; 3] = std::array::from_fn(|i| GREY[i].midpoint(RED[i]));
+    assert!(near(&hazy, half, 3), "{hazy:?} is not half way: {half:?}");
 }

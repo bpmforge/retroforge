@@ -246,6 +246,33 @@ impl WorldAxis {
         world
     }
 
+    /// Ticket W44-06: put the axis at the position nearest to `near` that the
+    /// register's value allows. A register only says where the layer is within
+    /// one tilemap.
+    pub fn place(&mut self, raw: u16, modulus: i64, near: i64) -> i64 {
+        let raw = i64::from(raw).rem_euclid(modulus);
+        let world = near + shortest(raw - near, modulus);
+        self.world = Some(world);
+        self.last_raw = Some(raw);
+        world
+    }
+
+    /// The step [`Self::advance`] would take to `raw`; 0 before the first.
+    #[must_use]
+    pub fn step_to(&self, raw: u16, modulus: i64) -> i64 {
+        self.last_raw
+            .map_or(0, |last| shortest(i64::from(raw) - last, modulus))
+    }
+
+    /// [`Self::advance`], starting next to `near`.
+    pub fn advance_beside(&mut self, raw: u16, modulus: i64, near: i64) -> i64 {
+        if self.world.is_none() {
+            self.place(raw, modulus, near)
+        } else {
+            self.advance(raw, modulus)
+        }
+    }
+
     /// Ticket W32-09: [`Self::advance`] for the NES's horizontal register
     /// (`modulus` 512), for games whose `ScrollWrite` x never carries the
     /// nametable bit: Super Mario Bros. 3's x runs 0..255 and starts over

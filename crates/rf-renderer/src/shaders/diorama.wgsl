@@ -15,6 +15,8 @@
 //   2 SHADOW -- a contact-shadow quad: no texture, radial falloff from
 //     the quad's own UV centre times color.a.
 //   3 SIDE   -- a box side face: flat-shaded, no texture.
+//   4 PLANE, 5 BACK -- a whole picture standing upright; 6 SOFT -- a BACK
+//     out of focus and behind haze (W44-07).
 //
 // Depth (W34-05): the pass has a depth buffer and 4x MSAA. The vertices
 // still arrive back-to-front, which fixes blending order; depth fixes what
@@ -100,6 +102,11 @@ const KIND_SIDE: u32 = 3u;
 const KIND_PLANE: u32 = 4u;
 // A plane behind the playfield's (W34-09): a PLANE that receives no shadow.
 const KIND_BACK: u32 = 5u;
+// A BACK out of focus (W44-07): `color` is (haze, blur reach in texels, the
+// distance in v to the slot of the furthest plane, alpha).
+const KIND_SOFT: u32 = 6u;
+// The blur looks this many texels to each side, so it reaches half one more.
+const SOFT_TAPS: i32 = 3;
 
 // Below this a fragment is invisible: it is dropped so it cannot write depth.
 const MIN_ALPHA: f32 = 0.02;
@@ -138,6 +145,43 @@ fn lit(direct: f32, shadow: f32) -> vec3<f32> {
     return light.color.rgb * (ambient + (1.0 - ambient) * direct * shadow);
 }
 
+// The ground texture around `uv` under a round weight that ends at `reach`
+// texels. An open texel has no colour to give, only its openness.
+fn softened(uv: vec2<f32>, reach: f32) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(ground_tex));
+    let at = uv * vec2<f32>(size) - vec2<f32>(0.5);
+    let middle = vec2<i32>(round(at));
+    let r = clamp(reach, 1.0, f32(SOFT_TAPS) + 0.5);
+    var sum = vec4<f32>(0.0);
+    var all = 0.0;
+    for (var j = -SOFT_TAPS; j <= SOFT_TAPS; j = j + 1) {
+        for (var i = -SOFT_TAPS; i <= SOFT_TAPS; i = i + 1) {
+            let p = middle + vec2<i32>(i, j);
+            let d = (vec2<f32>(p) - at) / r;
+            let k = max(1.0 - dot(d, d), 0.0);
+            let tex = textureLoad(ground_tex, clamp(p, vec2<i32>(0), size - 1), 0);
+            sum = sum + vec4<f32>(tex.rgb * tex.a, tex.a) * (k * k);
+            all = all + k * k;
+        }
+    }
+    return vec4<f32>(sum.rgb / max(sum.a, 0.0001), sum.a / max(all, 0.0001));
+}
+
+// A texel of a plane or of the ground, its tint or its distance applied.
+fn plane_texel(in: VsOut) -> vec4<f32> {
+    if (in.kind == KIND_SOFT) {
+        let tex = softened(in.uv, in.color.g);
+        let far = textureSampleLevel(ground_tex, samp, in.uv + vec2<f32>(0.0, in.color.b), 0.0);
+        return vec4<f32>(mix(tex.rgb, far.rgb, in.color.r * far.a), tex.a * in.color.a);
+    }
+    let tex = textureSampleLevel(ground_tex, samp, in.uv, 0.0);
+    return vec4<f32>(tex.rgb, tex.a * in.color.a);
+}
+
+fn is_plane(kind: u32) -> bool {
+    return kind == KIND_GROUND || kind == KIND_PLANE || kind == KIND_BACK || kind == KIND_SOFT;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Derivatives need uniform control flow: take them before any discard.
@@ -145,12 +189,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dy = dpdy(in.world);
     if (light.params.x < 0.5) {
         // Lighting off: the original shader.
-        if (in.kind == KIND_GROUND || in.kind == KIND_PLANE || in.kind == KIND_BACK) {
-            let tex = textureSample(ground_tex, samp, in.uv);
-            if (tex.a * in.color.a < MIN_ALPHA) {
+        if (is_plane(in.kind)) {
+            let tex = plane_texel(in);
+            if (tex.a < MIN_ALPHA) {
                 discard;
             }
-            return vec4<f32>(tex.rgb * in.color.rgb, tex.a * in.color.a);
+            let tint = select(in.color.rgb, vec3<f32>(1.0), in.kind == KIND_SOFT);
+            return vec4<f32>(tex.rgb * tint, tex.a);
         }
         if (in.kind == KIND_SPRITE) {
             let tex = textureSample(sprite_tex, samp, in.uv);
@@ -183,16 +228,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Slope-scaled bias: a surface at a grazing angle to the light needs more.
     let bias = light.params.z * (1.0 + 4.0 * (1.0 - clamp(nl, 0.0, 1.0)));
     var shadow = 1.0;
-    if (light.params.y > 0.5 && direct > 0.0 && in.kind != KIND_BACK) {
+    if (light.params.y > 0.5 && direct > 0.0 && in.kind != KIND_BACK && in.kind != KIND_SOFT) {
         shadow = shadow_lookup(in.lpos, bias);
     }
 
-    if (in.kind == KIND_GROUND || in.kind == KIND_PLANE || in.kind == KIND_BACK) {
-        let tex = textureSample(ground_tex, samp, in.uv);
-        if (tex.a * in.color.a < MIN_ALPHA) {
+    if (is_plane(in.kind)) {
+        let tex = plane_texel(in);
+        if (tex.a < MIN_ALPHA) {
             discard;
         }
-        return vec4<f32>(tex.rgb * lit(direct, shadow), tex.a * in.color.a);
+        return vec4<f32>(tex.rgb * lit(direct, shadow), tex.a);
     }
     if (in.kind == KIND_SPRITE) {
         let tex = textureSample(sprite_tex, samp, in.uv);

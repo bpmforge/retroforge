@@ -167,7 +167,40 @@ const WILD_MAX: u16 = 96;
 /// ...and keeps the layer out of the canvases from here up (four jumps within a few frames).
 const WILD_LIMIT: u16 = 48;
 
+/// How far a layer may be from the game's camera word and still be the one
+/// the camera moves: the word is read up to two frames after the one drawn.
+const CAMERA_TOLERANCE: i64 = 16;
+
+/// A scroll that moved further than this while nothing was shown did not
+/// scroll there: the level started over.
+const RESTART_STEP: i64 = 24;
+
 impl LayerAxes {
+    /// Ticket W44-06: the first frame of a visit; `regs` are (register,
+    /// tilemap size) across and down. A layer that stands where the game's
+    /// camera is, as far as its registers can say, is placed at the camera.
+    /// With no camera known, a scroll that jumped starts over from its
+    /// register, as on a first visit. Any other layer keeps its axes.
+    pub(crate) fn enter(&mut self, regs: [(u16, u16); 2], camera: [Option<i64>; 2]) {
+        let [(hofs, tw), (vofs, th)] = regs.map(|(raw, size)| (raw, i64::from(size)));
+        if let [Some(cx), Some(cy)] = camera {
+            let mut frame = (WorldAxis::new(), WorldAxis::new());
+            let off = (frame.0.place(hofs, tw, cx) - cx)
+                .abs()
+                .max((frame.1.place(vofs, th, cy) - cy).abs());
+            if off <= CAMERA_TOLERANCE {
+                *self = Self {
+                    frame,
+                    ..Self::default()
+                };
+            }
+        } else if self.frame.0.step_to(hofs, tw).abs() > RESTART_STEP
+            || self.frame.1.step_to(vofs, th).abs() > RESTART_STEP
+        {
+            *self = Self::default();
+        }
+    }
+
     /// W35-04: feed the layer's world position for the frame; whether it is a wild layer that
     /// must not be stitched. A layer that is only on the sub screen as a colour-math overlay (A
     /// Link to the Past's rain) scrolls on its own at a pace the camera has nothing to do with: its

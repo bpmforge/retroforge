@@ -87,7 +87,40 @@ impl std::fmt::Display for GpuUnavailable {
     }
 }
 
+/// Work handed to the graphics card, to ask later whether it is done (ticket
+/// W44-07): a picture that is never read back says nothing of its cost.
+pub struct Submitted {
+    at: std::time::Instant,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Submitted {
+    /// How long the card has been at it, or `None` when it has finished. Never
+    /// waits.
+    #[must_use]
+    pub fn running(&self, gpu: &GpuContext) -> Option<Duration> {
+        let _ = gpu.device.poll(wgpu::PollType::Poll);
+        let done = self.done.load(std::sync::atomic::Ordering::Relaxed);
+        (!done).then(|| self.at.elapsed())
+    }
+}
+
 impl GpuContext {
+    /// Note everything submitted so far, by wgpu or beside it on its queue.
+    #[must_use]
+    pub fn submitted(&self) -> Submitted {
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tell = done.clone();
+        self.queue.submit(std::iter::empty());
+        self.queue.on_submitted_work_done(move || {
+            tell.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        Submitted {
+            at: std::time::Instant::now(),
+            done,
+        }
+    }
+
     /// Acquire a headless adapter+device, honoring `WGPU_BACKEND` (and the
     /// rest of wgpu's standard env knobs) via
     /// `InstanceDescriptor::new_without_display_handle_from_env` -- this is

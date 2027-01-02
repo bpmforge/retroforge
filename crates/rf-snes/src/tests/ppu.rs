@@ -2201,6 +2201,48 @@ fn widening_does_not_disturb_the_centre() {
     }
 }
 
+/// **A window stays where the game put it when the line is widened**
+/// (ticket W44-06). The layer masks used to be tested against the dot's place
+/// in the wide line, so Super Mario World's text box hid the level half a
+/// picture away from the box and left it standing in front of the text.
+#[test]
+fn widening_does_not_move_a_window() {
+    for (left, right, in_margin) in [(80u8, 175u8, false), (0, 7, false), (0, 90, true)] {
+        let mut narrow = ppu_full_line();
+        narrow.write_register(0x2123, 0x02); // W12SEL: BG1 hidden inside W1
+        narrow.write_register(0x2126, left);
+        narrow.write_register(0x2127, right);
+        narrow.write_register(0x212E, 0x01); // TMW: on the main screen
+        let reference = narrow.render_scanline(0);
+        assert_eq!(
+            reference.pixels[usize::from(left)].layer,
+            PixelLayer::Backdrop
+        );
+        let width = 512;
+        let wide = narrow.render_scanline_at(0, width);
+        let pad = (width - WIDTH) / 2;
+        for x in 0..WIDTH {
+            assert_eq!(
+                wide.pixels[x + pad].layer,
+                reference.pixels[x].layer,
+                "dot {x} of the picture, window {left}..={right}"
+            );
+        }
+        // A strip on the edge ends there; a window that reaches well into the
+        // picture goes on beside it.
+        assert_eq!(
+            wide.pixels[..pad]
+                .iter()
+                .all(|p| p.layer == PixelLayer::Backdrop),
+            in_margin,
+            "left margin, window {left}..={right}"
+        );
+        assert!(wide.pixels[pad + WIDTH..]
+            .iter()
+            .all(|p| p.layer == PixelLayer::Background(0)));
+    }
+}
+
 /// Asking for the hardware width is the hardware path, exactly.
 #[test]
 fn render_scanline_at_256_is_render_scanline() {
@@ -2607,8 +2649,8 @@ fn convention_window_positions_map_two_v_minus_128() {
     assert!(w.masks(0, 0) && w.masks(0, 255));
 }
 
-/// Through the renderer: a window on BG1 from 80 to FF hides BG1 from
-/// +128 on, margin included, and only under the convention.
+/// Through the renderer: a window on BG1 from C0 to FF hides BG1 from
+/// +256 on, the right margin, under the convention, and from +192 on without.
 #[test]
 fn convention_window_masks_the_background_in_picture_coordinates() {
     let width = 352;
@@ -2617,26 +2659,23 @@ fn convention_window_masks_the_background_in_picture_coordinates() {
         let mut p = ppu_full_line();
         p.write_register(0x212E, 0x01); // window applies to BG1 on the main screen
         p.write_register(0x2123, 0x02); // BG1: window 1 enabled
-        p.write_register(0x2126, 0x80);
+        p.write_register(0x2126, 0xC0);
         p.write_register(0x2127, 0xFF);
         p.wide_convention = convention;
         p.render_scanline_at(0, width)
     };
     let line = build(true);
-    assert_eq!(line.pixels[pad + 127].layer, PixelLayer::Background(0));
-    assert_eq!(line.pixels[pad + 128].layer, PixelLayer::Backdrop);
+    assert_eq!(line.pixels[pad + 255].layer, PixelLayer::Background(0));
+    assert_eq!(line.pixels[pad + 256].layer, PixelLayer::Backdrop);
     assert_eq!(
         line.pixels[width - 1].layer,
         PixelLayer::Backdrop,
         "the right margin is inside a window that runs to FF"
     );
-    // Ordinary widescreen reads 80 as dot 128 of the 256 picture's index.
+    // Ordinary widescreen reads C0 as dot 192 of the 256-dot picture.
     let line = build(false);
-    assert_ne!(
-        line.pixels[pad + 127].layer,
-        PixelLayer::Background(0),
-        "ordinary widescreen compares the output index, so it differs"
-    );
+    assert_eq!(line.pixels[pad + 191].layer, PixelLayer::Background(0));
+    assert_eq!(line.pixels[pad + 192].layer, PixelLayer::Backdrop);
 }
 
 /// The convention ignores the per-layer widen policy: the game drew its

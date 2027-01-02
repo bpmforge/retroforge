@@ -58,6 +58,13 @@ pub const SLOT_GAP: u32 = 2;
 /// leaving does not change the texture's size every few frames.
 pub const MIN_SLOTS: u32 = 4;
 
+/// How far behind the playfield a layer stands that scrolls at `ratio` of its
+/// speed. Lower layers are nearer (BG2 over BG3 at the same speed).
+#[must_use]
+pub fn set_back(ratio: f32, layer: u8) -> f32 {
+    (1.0 - ratio.clamp(0.0, 1.0)) * SET_BACK_PX + 0.5 * f32::from(layer)
+}
+
 /// What [`split`] reads.
 pub struct LayerSplit<'a> {
     /// The picture as displayed, `width * height * 4` (at least `rows` rows).
@@ -92,6 +99,9 @@ pub struct Planes {
     pub atlas: Atlas,
     pub back: Vec<BackPlane>,
     pub hud: HudOverlay,
+    /// The layers on each plane, one bit each; the last plane is the sky.
+    /// Empty where nobody asks ([`split`]).
+    pub layers: Vec<u8>,
 }
 
 /// The HUD pixels of a frame, kept apart from the picture.
@@ -208,7 +218,7 @@ fn fill_covered(rgba: &mut [u8], ids: &mut [u8], covered: &[bool], w: usize, h: 
 
 /// The HUD pixels of a `w x rows` picture: the overlay that keeps them and
 /// the mask of the pixels to take out of the scene.
-fn take_hud(
+pub(crate) fn take_hud(
     rgba: &[u8],
     ids: &[u8],
     info: &HudInfo,
@@ -342,9 +352,7 @@ pub fn split(s: &LayerSplit<'_>) -> Option<Planes> {
             && !s.hud.layers[li]
             && ratio.is_some_and(|r| r < MERGE_RATIO);
         if separate {
-            let r = ratio.unwrap_or(1.0).clamp(0.0, 1.0);
-            // Lower layers are nearer (BG2 over BG3 at the same speed).
-            map.back.push((1.0 - r) * SET_BACK_PX + 0.5 * f32::from(l));
+            map.back.push(set_back(ratio.unwrap_or(1.0), l));
             map.of[li] = (map.back.len() - 1) as u8;
         }
     }
@@ -464,6 +472,7 @@ pub fn split(s: &LayerSplit<'_>) -> Option<Planes> {
         .map(|slot| BackPlane {
             slot: slot as u32,
             back_px: map.back[slot],
+            ..Default::default()
         })
         .collect();
     Some(Planes {
@@ -476,6 +485,7 @@ pub fn split(s: &LayerSplit<'_>) -> Option<Planes> {
         },
         back,
         hud,
+        layers: Vec::new(),
     })
 }
 
@@ -511,10 +521,16 @@ pub fn entities_of(sprites: &[SpriteBox]) -> Vec<(Entity, bool)> {
 /// picture, feet at the entity's bottom edge; those wholly off it are dropped.
 #[must_use]
 pub fn entity_billboards(sprites: &[SpriteBox], screen: (u32, u32)) -> Vec<SideBillboard> {
+    billboards_of(&entities_of(sprites), screen)
+}
+
+/// [`entity_billboards`] for entities already worked out.
+#[must_use]
+pub fn billboards_of(entities: &[(Entity, bool)], screen: (u32, u32)) -> Vec<SideBillboard> {
     let (sw, sh) = (screen.0.max(1) as f32, screen.1.max(1) as f32);
-    entities_of(sprites)
-        .into_iter()
-        .filter_map(|(e, behind_bg)| {
+    entities
+        .iter()
+        .filter_map(|&(e, behind_bg)| {
             let (x, y) = (e.x0 as f32, e.y0 as f32);
             let (w, h) = (e.width() as f32, e.height() as f32);
             if w <= 0.0 || h <= 0.0 || y >= sh || y + h <= 0.0 || x >= sw || x + w <= 0.0 {

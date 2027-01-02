@@ -21,9 +21,13 @@
 //!   into rectangles; a rectangle of cells is a contiguous rectangle of the
 //!   picture, so the merge changes nothing visible.
 //! - **Top**: one pixel row of the front's top edge, stretched back across
-//!   the depth (a grass lip stays grass-coloured), lit full.
+//!   the depth (a grass lip stays grass-coloured), lit full. A caller that
+//!   knows which rows are the surface gives them as [`Stage::bands`]: the top
+//!   face then shows those rows at their own size, back and forth.
 //! - **Left / right**: the cell's edge pixel column, darkened
-//!   ([`SIDE_TINT`]).
+//!   ([`SIDE_TINT`]). With [`Stage::bands`] the art that runs away from the
+//!   edge inside the block, mirrored around it: the edge column is in the same
+//!   games the outline.
 //! - A face is emitted only where nothing equally deep touches it, and only
 //!   if the eye can see it. All blocks share the plane they grow from, so
 //!   no two exposed faces overlap except through perspective; shallower
@@ -37,7 +41,7 @@
 //! in eighths of a tile across the cell (positive rises to the right). A
 //! shallow ramp spread over several cells is drawn as one wedge per cell
 //! starting from the floor; the learner does not say where in the run a cell
-//! sits.
+//! sits. A caller that does know gives each cell's surface as [`Stage::tops`].
 //!
 //! ## Billboards
 //!
@@ -70,6 +74,9 @@ use crate::diorama_objects::{class_at, ClassStyle, ObjectClass};
 pub const SIDE_TINT: f32 = 0.62;
 /// Tint of the front faces: a hair under full so the top reads as lit.
 pub const FRONT_TINT: f32 = 0.94;
+/// How many pixels of the art inside a block a side face shows at most: one
+/// block of most games, so that a block on its own shows only itself.
+const SIDE_ART: f32 = 16.0;
 /// How far behind its plane the overscan cells stand, picture pixels (the
 /// picture's own quad wins the depth test over them).
 const OVERSCAN_Z: f32 = 0.02;
@@ -122,12 +129,76 @@ impl Atlas {
 }
 
 /// A whole picture standing further back than the main plane.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct BackPlane {
     /// Its slot in the [`Atlas`].
     pub slot: u32,
     /// How far behind the main plane it stands, picture pixels.
     pub back_px: f32,
+    /// Ticket W44-07: how far the blur of a plane out of focus reaches,
+    /// picture pixels (the shader goes to 3.5); 0 is sharp. The atlas's gap
+    /// between two slots must then repeat their edge rows.
+    pub blur_px: f32,
+    /// How much of the furthest plane's colour lies over it, `0..=1`.
+    pub haze: f32,
+}
+
+/// Where a caller that follows the figures stands one (ticket W44-05).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stand {
+    /// How far toward the camera it stands, picture pixels.
+    pub z: f32,
+    /// Its contact shadow: the picture row it lies on and how much of its
+    /// opacity is left. `None`: nothing below to cast one on.
+    pub shadow: Option<(f32, f32)>,
+}
+
+/// A strip of the picture one cell wide, laid on a cell's top face (ticket
+/// W44-06): its first dot in the picture and how many rows it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Band {
+    pub x: i16,
+    pub y: i16,
+    /// 0: no strip.
+    pub rows: u8,
+}
+
+/// How far inside a cell its left and its right face stand, picture pixels: as
+/// far as its art is drawn. `None`: it has no face there.
+pub type Edges = [Option<u8>; 2];
+
+/// How far what a scene shows has moved since the last frame, picture pixels
+/// right and down (ticket W44-07).
+#[derive(Debug, Clone, Copy)]
+pub struct Moved<'a> {
+    /// Per slot of the [`Atlas`], its picture; the blocks move with the
+    /// playfield's.
+    pub slots: &'a [[f32; 2]],
+    /// Per billboard.
+    pub billboards: &'a [[f32; 2]],
+    /// Last frame's [`SideScene::ref_eye`].
+    pub ref_eye: [f32; 3],
+}
+
+/// What a caller that knows more than heights per tile adds to a scene
+/// (ticket W44-06). Each part may be empty: the scene is then drawn as
+/// before.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stage<'a> {
+    /// Per cell, how far below its top edge the surface lies at its left and
+    /// at its right edge, picture pixels.
+    pub tops: &'a [[u8; 2]],
+    /// Per cell, the strip of the picture its top face shows, from the front
+    /// edge backwards and back again. Without one the top face is the art's
+    /// first row stretched, which in many games is the outline.
+    pub bands: &'a [Band],
+    /// Per cell, where its left and its right face stand.
+    pub edges: &'a [Edges],
+    /// Per billboard, where it stands.
+    pub stands: &'a [Stand],
+    /// Past the picture's left and right edge the edge column goes on instead
+    /// of the picture mirrored. For a picture whose edge columns are its sky.
+    pub plain_edges: bool,
 }
 
 /// What [`build_vertices_side`] needs.
@@ -169,6 +240,8 @@ pub struct SideScene<'a> {
     /// swung camera looks past the picture's edge; without this it saw the
     /// clear colour there. `0.0` is the picture exactly.
     pub overscan_px: f32,
+    /// Ticket W44-06: surfaces, top faces and figures the caller worked out.
+    pub stage: Stage<'a>,
 }
 
 impl SideScene<'_> {
@@ -187,6 +260,64 @@ impl SideScene<'_> {
             && r < self.rows
             && self.depth_px(c, r) > 0.0
             && self.slope[(r * self.cols + c) as usize] == 0
+            && self.top(c, r) == [0, 0]
+    }
+
+    /// How far below cell `(c, r)`'s top edge its surface lies, left and right.
+    fn top(&self, c: u32, r: u32) -> [u8; 2] {
+        let at = (r * self.cols + c) as usize;
+        self.stage.tops.get(at).copied().unwrap_or([0, 0])
+    }
+
+    /// How far inside cell `(c, r)` its left (`side` < 0) or right face stands.
+    fn edge(&self, c: u32, r: u32, side: i64) -> Option<u8> {
+        let at = (r * self.cols + c) as usize;
+        let edges = self.stage.edges.get(at);
+        edges.map_or(Some(0), |e| e[usize::from(side > 0)])
+    }
+
+    /// The strip on the top face of cell `(c, r)`, its place counted from the
+    /// cell's own left edge: cells side by side that show one long strip have
+    /// the same.
+    fn band(&self, c: u32, r: u32) -> (f32, Band) {
+        let at = (r * self.cols + c) as usize;
+        let band = self.stage.bands.get(at).copied().unwrap_or_default();
+        if band.rows == 0 {
+            return (0.0, band);
+        }
+        let shift = f32::from(band.x) - self.cell_rect(c, r)[0];
+        (shift, Band { x: 0, ..band })
+    }
+
+    /// The surface of a cell that is not a plain block: the heights of its
+    /// solid part above its bottom edge, left and right. `None`: a plain
+    /// block, or nothing.
+    fn wedge(&self, c: u32, r: u32) -> Option<(f32, f32)> {
+        if self.depth_px(c, r) <= 0.0 {
+            return None;
+        }
+        let s = self.slope[(r * self.cols + c) as usize];
+        if s != 0 {
+            let rise = (f32::from(s.unsigned_abs()).min(8.0) / 8.0) * self.tile_px;
+            return Some(if s > 0 { (0.0, rise) } else { (rise, 0.0) });
+        }
+        let [l, r] = self.top(c, r).map(f32::from);
+        (l != 0.0 || r != 0.0).then(|| ((self.tile_px - l).max(0.0), (self.tile_px - r).max(0.0)))
+    }
+
+    /// The pieces of a top face between `-back` and `depth`, front first:
+    /// the two depths and the two texture rows of each. One piece in the
+    /// art's row `legacy` when the cell has no band.
+    fn top_strips(&self, band: Band, legacy: f32, back: f32, depth: f32) -> Strips {
+        if band.rows == 0 {
+            let v = self.v(legacy);
+            return vec![(depth, -back, v, v)];
+        }
+        let mut strips = zigzag(f32::from(band.y), f32::from(band.rows), back, depth);
+        for s in &mut strips {
+            (s.2, s.3) = (self.v(s.2), self.v(s.3));
+        }
+        strips
     }
 
     /// Picture-space rectangle of cell `(c, r)`.
@@ -218,6 +349,31 @@ impl SideScene<'_> {
         ];
         (c[2] > c[0] && c[3] > c[1]).then_some(c)
     }
+}
+
+/// The strips of a face that runs back: front depth, back depth, and the place
+/// in the art of each.
+type Strips = Vec<(f32, f32, f32, f32)>;
+
+/// `count` pixels of art from `first` on, laid from `depth` back to `-back`:
+/// there and back again until the face is full. Without any, `first`'s own
+/// pixel stretched.
+fn zigzag(first: f32, count: f32, back: f32, depth: f32) -> Strips {
+    if count < 1.0 {
+        return vec![(depth, -back, first + 0.5, first + 0.5)];
+    }
+    // Half a texel in at both ends, so filtering never reads past the art.
+    let (near, far) = (first + 0.5, first + count - 0.5);
+    let n = ((depth + back) / count).ceil().max(1.0) as u32;
+    (0..n)
+        .map(|i| {
+            let z0 = depth - i as f32 * count;
+            let z1 = (z0 - count).max(-back);
+            let part = (z0 - z1) / count;
+            let (a, b) = if i % 2 == 0 { (near, far) } else { (far, near) };
+            (z0, z1, a, a + (b - a) * part)
+        })
+        .collect()
 }
 
 /// A group of triangles drawn together, ordered by the depth they stand at.
@@ -263,6 +419,13 @@ pub fn build_vertices_side_classed(
     let n = scene.cols as usize * scene.rows as usize;
     assert_eq!(scene.depth.len(), n, "build_vertices_side: depth length");
     assert_eq!(scene.slope.len(), n, "build_vertices_side: slope length");
+    for (what, len) in [
+        ("tops", scene.stage.tops.len()),
+        ("bands", scene.stage.bands.len()),
+        ("edges", scene.stage.edges.len()),
+    ] {
+        assert!(len == 0 || len == n, "build_vertices_side: {what} length");
+    }
     if scene.plane_w <= 0.0 || scene.plane_h <= 0.0 {
         return Vec::new();
     }
@@ -271,8 +434,9 @@ pub fn build_vertices_side_classed(
     // The planes standing further back, furthest first.
     let mut planes: Vec<BackPlane> = scene.back_planes.to_vec();
     planes.sort_by(|a, b| b.back_px.total_cmp(&a.back_px));
+    let furthest = planes.first().map_or(0, |bp| bp.slot);
     for bp in &planes {
-        push_back_plane(scene, bp, &mut verts);
+        push_back_plane(scene, bp, furthest, &mut verts);
     }
     // The plane: the whole picture, upright.
     push_plane(
@@ -288,9 +452,8 @@ pub fn build_vertices_side_classed(
     tops_and_sides(scene, eye, back, &mut pieces);
     for r in 0..scene.rows {
         for c in 0..scene.cols {
-            let i = (r * scene.cols + c) as usize;
-            if scene.slope[i] != 0 && scene.depth_px(c, r) > 0.0 {
-                push_wedge(scene, c, r, eye, back, &mut pieces);
+            if let Some(surface) = scene.wedge(c, r) {
+                push_wedge(scene, (c, r), surface, eye, back, &mut pieces);
             }
         }
     }
@@ -300,15 +463,63 @@ pub fn build_vertices_side_classed(
         verts.extend(p.verts);
     }
     for (i, b) in scene.billboards.iter().enumerate() {
-        push_billboard(scene, b, &class_at(classes, i).style(), back, &mut verts);
+        let stand = scene.stage.stands.get(i).copied();
+        push_billboard(
+            scene,
+            b,
+            &class_at(classes, i).style(),
+            stand,
+            back,
+            &mut verts,
+        );
     }
     verts
 }
 
+/// The mesh `verts` of `scene` where last frame had what it shows: a level
+/// scrolls inside the textures, so the mesh itself says nothing of it.
+#[must_use]
+pub fn before(scene: &SideScene<'_>, verts: &[Vertex], moved: &Moved<'_>) -> Vec<Vertex> {
+    let by = |all: &[[f32; 2]], n: usize| all.get(n).copied().unwrap_or([0.0; 2]);
+    let slot_h = 1.0 / scene.atlas.slots.max(1) as f32;
+    let (eye, was) = (scene.ref_eye, moved.ref_eye);
+    let mut out = verts.to_vec();
+    for face in out.chunks_mut(6) {
+        let middle = |i: usize| face.iter().map(|v| v.uv[i]).sum::<f32>() / face.len() as f32;
+        let (u, v) = (middle(0), middle(1));
+        let mut scale = (1.0, 1.0);
+        let shift = match face[0].kind {
+            kind::SPRITE => {
+                let holds = |b: &SideBillboard| {
+                    (b.uv[0]..=b.uv[2]).contains(&u) && (b.uv[1]..=b.uv[3]).contains(&v)
+                };
+                let n = scene.billboards.iter().position(holds);
+                n.map_or([0.0; 2], |n| by(moved.billboards, n))
+            }
+            kind::BACK | kind::SOFT => {
+                // A plane further back is drawn larger, about the eye.
+                let of = |eye: f32| (eye - face[0].pos[2]) / eye.max(1.0);
+                scale = (of(eye[2]), of(was[2]));
+                by(moved.slots, (v / slot_h) as usize)
+            }
+            _ => by(moved.slots, scene.atlas.playfield as usize),
+        };
+        let (now, then) = scale;
+        for v in face {
+            let x = eye[0] + (v.pos[0] - eye[0]) / now - shift[0];
+            let y = eye[1] + (v.pos[1] - eye[1]) / now + shift[1];
+            v.pos[0] = was[0] + (x - was[0]) * then;
+            v.pos[1] = was[1] + (y - was[1]) * then;
+        }
+    }
+    out
+}
+
 /// One back plane: the whole picture of its atlas slot at `z = -back_px`,
 /// scaled about the reference eye so it covers what the main plane covers
-/// as seen from there.
-fn push_back_plane(scene: &SideScene<'_>, bp: &BackPlane, out: &mut Vec<Vertex>) {
+/// as seen from there, and out of focus behind the haze of the plane in slot
+/// `furthest` as far as it says.
+fn push_back_plane(scene: &SideScene<'_>, bp: &BackPlane, furthest: u32, out: &mut Vec<Vertex>) {
     let z = -(scene.back_px.max(0.0) + bp.back_px.max(0.0));
     let e = scene.ref_eye;
     // The ray from the eye through a point at `z = -back_px` of the main
@@ -321,7 +532,15 @@ fn push_back_plane(scene: &SideScene<'_>, bp: &BackPlane, out: &mut Vec<Vertex>)
         1.0
     };
     let at = |x: f32, y: f32| [e[0] + (x - e[0]) * k, e[1] + (y - e[1]) * k, z];
+    let from = out.len();
     push_plane(scene, bp.slot, &at, kind::BACK, out);
+    if bp.blur_px > 0.0 || bp.haze > 0.0 {
+        let to_sky = scene.atlas.v(furthest, 0.0) - scene.atlas.v(bp.slot, 0.0);
+        for v in &mut out[from..] {
+            v.kind = kind::SOFT;
+            v.color = [bp.haze.clamp(0.0, 1.0), bp.blur_px, to_sky, 1.0];
+        }
+    }
 }
 
 /// One plane of the atlas: the whole picture of `slot`, upright, each of its
@@ -365,14 +584,21 @@ fn push_plane(
     // the edge row is repeated (sky above, ground below: a mirrored ground
     // would show its grass upside down). A side cell is at most one picture
     // wide, which is as far as a mirror reaches.
-    let (ex, ey) = (e.min(w), e.min(h));
+    // A plain edge has no such end.
+    let (ex, ey) = if scene.stage.plain_edges {
+        (e, e)
+    } else {
+        (e.min(w), e.min(h))
+    };
     let spans_x = [(-ex, 1.0), (0.0, w), (w - 1.0, w + ex)];
     let spans_y = [(-ey, 1.0), (0.0, h), (h - 1.0, h + ey)];
     // The texel a point of a cell reads, as a fraction of the picture, half
     // a texel in from the border: sideways, itself inside the picture and its
-    // reflection about the nearest edge outside it.
+    // reflection about the nearest edge outside it (or the edge column).
     let mirror = |i: usize, p: f32, dim: f32| {
         let q = match i {
+            0 if scene.stage.plain_edges => 0.0,
+            2 if scene.stage.plain_edges => dim,
             0 => -p,
             2 => 2.0 * dim - p,
             _ => p,
@@ -500,9 +726,14 @@ fn tops_and_sides(scene: &SideScene<'_>, eye: [f32; 3], back: f32, out: &mut Vec
             if used[c as usize] || !open(c) {
                 continue;
             }
-            let d = scene.depth_px(c, r);
+            let (d, (shift, band)) = (scene.depth_px(c, r), scene.band(c, r));
             let run = (c..scene.cols)
-                .take_while(|&k| !used[k as usize] && open(k) && scene.depth_px(k, r) == d)
+                .take_while(|&k| {
+                    !used[k as usize]
+                        && open(k)
+                        && scene.depth_px(k, r) == d
+                        && scene.band(k, r) == (shift, band)
+                })
                 .count() as u32;
             for k in c..c + run {
                 used[k as usize] = true;
@@ -515,45 +746,55 @@ fn tops_and_sides(scene: &SideScene<'_>, eye: [f32; 3], back: f32, out: &mut Vec
             if a[1] < 0.0 || eye[1] <= top {
                 continue; // The top edge is off the picture, or seen from below.
             }
-            let (u0, u1) = (scene.u(cl[0]), scene.u(cl[2]));
-            let v = scene.v(cl[1] + 0.5);
+            let (u0, u1) = (scene.u(cl[0] + shift), scene.u(cl[2] + shift));
             let mut verts = Vec::with_capacity(6);
-            quad(
-                &mut verts,
-                [
-                    [cl[0], top, -back],
-                    [cl[2], top, -back],
-                    [cl[2], top, d],
-                    [cl[0], top, d],
-                ],
-                [[u0, v], [u1, v], [u1, v], [u0, v]],
-                1.0,
-                kind::GROUND,
-            );
+            for (z0, z1, v0, v1) in scene.top_strips(band, cl[1] + 0.5, back, d) {
+                quad(
+                    &mut verts,
+                    [
+                        [cl[0], top, z1],
+                        [cl[2], top, z1],
+                        [cl[2], top, z0],
+                        [cl[0], top, z0],
+                    ],
+                    [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+                    1.0,
+                    kind::GROUND,
+                );
+            }
             out.push(Piece { depth: d, verts });
         }
     }
     // Sides: runs down each column, left face then right face.
     for c in 0..scene.cols {
         for side in [-1i64, 1] {
-            let open = |r: u32| {
-                scene.is_block(c, r)
-                    && !covered(i64::from(c) + side, i64::from(r), scene.depth_px(c, r))
-            };
-            let mut used = vec![false; scene.rows as usize];
-            for r in 0..scene.rows {
-                if used[r as usize] || !open(r) {
-                    continue;
-                }
+            // A cell's face: its depth, how far inside the cell it stands, and
+            // how many pixels of the art behind it it shows.
+            let face = |r: u32| {
                 let d = scene.depth_px(c, r);
-                let run = (r..scene.rows)
-                    .take_while(|&k| !used[k as usize] && open(k) && scene.depth_px(c, k) == d)
-                    .count() as u32;
-                for k in r..r + run {
-                    used[k as usize] = true;
+                let at = |n: i64| covered(i64::from(c) - side * n, i64::from(r), d);
+                if !scene.is_block(c, r) || at(-1) {
+                    return None;
                 }
+                let inset = f32::from(scene.edge(c, r, side)?);
+                if scene.stage.bands.is_empty() {
+                    return Some((d, inset, 0.0));
+                }
+                let more = (1..(SIDE_ART / scene.tile_px) as i64).take_while(|n| at(*n));
+                let art = (1 + more.count()) as f32 * scene.tile_px - inset;
+                Some((d, inset, art))
+            };
+            let faces: Vec<_> = (0..scene.rows).map(face).collect();
+            let mut next = 0;
+            for r in 0..scene.rows {
+                let Some((d, inset, art)) = faces[r as usize].filter(|_| r >= next) else {
+                    continue;
+                };
+                let same = |f: &&Option<_>| **f == faces[r as usize];
+                let run = faces[r as usize..].iter().take_while(same).count() as u32;
+                next = r + run;
                 let (a, b) = (scene.cell_rect(c, r), scene.cell_rect(c, r + run - 1));
-                let x = if side < 0 { a[0] } else { a[2] };
+                let x = if side < 0 { a[0] + inset } else { a[2] - inset };
                 let seen = if side < 0 { eye[0] < x } else { eye[0] > x };
                 if !seen || x < 0.0 || x > scene.plane_w {
                     continue;
@@ -562,19 +803,20 @@ fn tops_and_sides(scene: &SideScene<'_>, eye: [f32; 3], back: f32, out: &mut Vec
                 if y1 <= y0 {
                     continue;
                 }
-                // The pixel column just inside the cell.
-                let inside = if side < 0 { x + 0.5 } else { x - 0.5 };
-                let u = scene.u(inside);
+                // `n` pixels behind the face.
+                let u = |n: f32| scene.u((x - side as f32 * n).clamp(0.5, scene.plane_w - 0.5));
                 let (v0, v1) = (scene.v(y0), scene.v(y1));
                 let (yt, yb) = (scene.world_y(y0), scene.world_y(y1));
                 let mut verts = Vec::with_capacity(6);
-                quad(
-                    &mut verts,
-                    [[x, yt, -back], [x, yt, d], [x, yb, d], [x, yb, -back]],
-                    [[u, v0], [u, v0], [u, v1], [u, v1]],
-                    SIDE_TINT,
-                    kind::GROUND,
-                );
+                for (z0, z1, near, far) in zigzag(0.0, art, back, d) {
+                    quad(
+                        &mut verts,
+                        [[x, yt, z1], [x, yt, z0], [x, yb, z0], [x, yb, z1]],
+                        [[u(far), v0], [u(near), v0], [u(near), v1], [u(far), v1]],
+                        SIDE_TINT,
+                        kind::GROUND,
+                    );
+                }
                 out.push(Piece { depth: d, verts });
             }
         }
@@ -584,22 +826,17 @@ fn tops_and_sides(scene: &SideScene<'_>, eye: [f32; 3], back: f32, out: &mut Vec
 /// One ramp cell as a wedge (module doc, "Ramps").
 fn push_wedge(
     scene: &SideScene<'_>,
-    c: u32,
-    r: u32,
+    (c, r): (u32, u32),
+    (hl, hr): (f32, f32),
     eye: [f32; 3],
     back: f32,
     out: &mut Vec<Piece>,
 ) {
-    let i = (r * scene.cols + c) as usize;
-    let s = scene.slope[i];
     let d = scene.depth_px(c, r);
     let rect = scene.cell_rect(c, r);
     if scene.clip(rect).is_none() {
         return;
     }
-    let rise = (f32::from(s.unsigned_abs()).min(8.0) / 8.0) * scene.tile_px;
-    // Heights of the solid part above the cell's bottom edge, left and right.
-    let (hl, hr) = if s > 0 { (0.0, rise) } else { (rise, 0.0) };
     let (x0, x1) = (rect[0], rect[2]);
     let bottom = rect[3];
     let (yl, yr) = (bottom - hl, bottom - hr); // picture y of the slope's ends
@@ -617,27 +854,29 @@ fn push_wedge(
             kind::GROUND,
         );
     }
-    // Top: the slope itself, one pixel row of the art stretched back.
+    // Top: the slope itself, its band of the art (or one pixel row) laid back.
     if eye[1] > scene.world_y(yl.min(yr)) {
         let (xa, xb) = (clamp_x(x0), clamp_x(x1));
-        let (ua, ub) = (scene.u(xa), scene.u(xb));
-        let v = scene.v((yl.min(yr) + 0.5).clamp(0.0, scene.plane_h));
+        let (shift, band) = scene.band(c, r);
+        let (ua, ub) = (scene.u(xa + shift), scene.u(xb + shift));
+        let legacy = (yl.min(yr) + 0.5).clamp(0.0, scene.plane_h);
         let w = |x: f32, y: f32, z: f32| [x, scene.world_y(y.clamp(0.0, scene.plane_h)), z];
-        quad(
-            &mut verts,
-            [
-                w(xa, yl, -back),
-                w(xb, yr, -back),
-                w(xb, yr, d),
-                w(xa, yl, d),
-            ],
-            [[ua, v], [ub, v], [ub, v], [ua, v]],
-            1.0,
-            kind::GROUND,
-        );
+        for (z0, z1, v0, v1) in scene.top_strips(band, legacy, back, d) {
+            quad(
+                &mut verts,
+                [w(xa, yl, z1), w(xb, yr, z1), w(xb, yr, z0), w(xa, yl, z0)],
+                [[ua, v1], [ub, v1], [ub, v0], [ua, v0]],
+                1.0,
+                kind::GROUND,
+            );
+        }
     }
     // The wall at the tall end.
-    let (tall_x, tall_y, toward) = if s > 0 { (x1, yr, 1.0) } else { (x0, yl, -1.0) };
+    let (tall_x, tall_y, toward) = if hr > hl {
+        (x1, yr, 1.0)
+    } else {
+        (x0, yl, -1.0)
+    };
     if (eye[0] - tall_x) * toward > 0.0 && tall_x >= 0.0 && tall_x <= scene.plane_w {
         let u = scene.u(tall_x - 0.5 * toward);
         let (v0, v1) = (
@@ -672,6 +911,7 @@ fn push_billboard(
     scene: &SideScene<'_>,
     b: &SideBillboard,
     st: &ClassStyle,
+    stand: Option<Stand>,
     back: f32,
     out: &mut Vec<Vertex>,
 ) {
@@ -692,10 +932,15 @@ fn push_billboard(
             .fold(2.0_f32, f32::min);
         -back - gap / 2.0
     } else {
-        (stage - back) / 2.0
+        stand.map_or((stage - back) / 2.0, |s| s.z)
     };
     let feet = scene.world_y(b.feet_y_px);
-    if under.is_some() && st.casts_shadow {
+    // The surface its shadow lies on: right under the feet, or where the caller says.
+    let shadow = match stand {
+        Some(s) => s.shadow.map(|(y, left)| (scene.world_y(y), left)),
+        None => under.map(|_| (feet, 1.0)),
+    };
+    if let Some((floor, left)) = shadow.filter(|_| st.casts_shadow) {
         let (hw, hd) = (
             b.width_px * 0.65 * st.shadow_scale,
             b.width_px * 0.35 * st.shadow_scale,
@@ -703,10 +948,10 @@ fn push_billboard(
         quad(
             out,
             [
-                [b.center_x_px - hw, feet + 0.05, z - hd],
-                [b.center_x_px + hw, feet + 0.05, z - hd],
-                [b.center_x_px + hw, feet + 0.05, z + hd],
-                [b.center_x_px - hw, feet + 0.05, z + hd],
+                [b.center_x_px - hw, floor + 0.05, z - hd],
+                [b.center_x_px + hw, floor + 0.05, z - hd],
+                [b.center_x_px + hw, floor + 0.05, z + hd],
+                [b.center_x_px - hw, floor + 0.05, z + hd],
             ],
             [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
             0.0,
@@ -714,7 +959,7 @@ fn push_billboard(
         );
         // The shadow's alpha rides in the colour.
         for v in out.iter_mut().rev().take(6) {
-            v.color = [0.0, 0.0, 0.0, st.effective_shadow_alpha()];
+            v.color = [0.0, 0.0, 0.0, st.effective_shadow_alpha() * left];
         }
     }
     let [u0, v0, u1, v1] = b.uv;
@@ -762,6 +1007,7 @@ mod tests {
             back_planes: &[],
             ref_eye: [0.0; 3],
             overscan_px: 0.0,
+            stage: Stage::default(),
         }
     }
 
@@ -821,6 +1067,78 @@ mod tests {
         // From below the top is not drawn.
         let below = build_vertices_side(&scene(4, 1, &d, &s, &[]), [32.0, -10.0, 400.0]);
         assert_eq!(below.len(), 6 + 6);
+    }
+
+    /// The side faces of a scene seen from its left: every corner's depth and
+    /// place in the art, in pixels, and where the faces stand.
+    fn left_faces(sc: &SideScene<'_>) -> (Vec<(f32, f32)>, Vec<f32>) {
+        let v = build_vertices_side(sc, [-50.0, 300.0, 400.0]);
+        let sides = v.iter().filter(|x| x.color[0] == SIDE_TINT);
+        let mut at: Vec<_> = sides.clone().map(|x| x.pos[0]).collect();
+        at.dedup();
+        (
+            sides.map(|x| (x.pos[2], x.uv[0] * sc.plane_w)).collect(),
+            at,
+        )
+    }
+
+    #[test]
+    fn a_side_face_shows_the_art_behind_its_edge_there_and_back() {
+        let (d, s) = ([16u8, 16, 0], [0i8; 3]);
+        let mut sc = scene(3, 1, &d, &s, &[]);
+        // Without bands the edge column is stretched over the whole face.
+        let (corners, _) = left_faces(&sc);
+        assert!(corners.iter().all(|c| (c.1 - 0.5).abs() < 1e-3));
+        sc.stage.bands = &[Band {
+            x: 0,
+            y: 0,
+            rows: 4,
+        }; 3];
+        // 32 pixels deep: the block's 16 pixels once there, once back.
+        let (corners, _) = left_faces(&sc);
+        for (z, u) in &corners {
+            let want = if *z == 16.0 { 15.5 } else { 0.5 };
+            assert!((u - want).abs() < 1e-3, "{u} at depth {z}");
+        }
+        assert!([0.0, 16.0, 32.0]
+            .iter()
+            .all(|z| corners.iter().any(|c| c.0 == *z)));
+    }
+
+    #[test]
+    fn a_side_face_stands_where_the_art_begins() {
+        let (d, s) = ([16u8, 16], [0i8; 2]);
+        let mut sc = scene(1, 2, &d, &s, &[]);
+        sc.stage.edges = &[[Some(0), Some(0)], [Some(3), Some(0)]];
+        assert_eq!(left_faces(&sc).1, [0.0, 3.0], "a rim and a narrower body");
+        sc.stage.edges = &[[None, Some(0)]; 2];
+        assert!(
+            left_faces(&sc).1.is_empty(),
+            "its outline crosses the block"
+        );
+    }
+
+    #[test]
+    fn a_plane_out_of_focus_knows_where_the_furthest_one_lies() {
+        let (d, s) = ([0u8; 2], [0i8; 2]);
+        let mut sc = scene(2, 1, &d, &s, &[]);
+        sc.atlas = Atlas {
+            slots: 4,
+            pitch_px: 24.0,
+            playfield: 0,
+        };
+        let plane = |slot: u32, back_px: f32, blur_px: f32, haze: f32| BackPlane {
+            slot,
+            back_px,
+            blur_px,
+            haze,
+        };
+        let planes = [plane(3, 50.0, 0.0, 0.0), plane(1, 20.0, 2.0, 0.25)];
+        sc.back_planes = &planes;
+        let v = build_vertices_side(&sc, EYE);
+        let kinds: Vec<u32> = v.chunks(6).map(|q| q[0].kind).collect();
+        assert_eq!(kinds, [kind::BACK, kind::SOFT, kind::PLANE]);
+        assert_eq!(v[6].color, [0.25, 2.0, 0.5, 1.0], "two slots of four on");
     }
 
     #[test]
@@ -954,10 +1272,12 @@ mod tests {
             BackPlane {
                 slot: 1,
                 back_px: 20.0,
+                ..Default::default()
             },
             BackPlane {
                 slot: 2,
                 back_px: 50.0,
+                ..Default::default()
             },
         ];
         let sc = SideScene {
@@ -1041,5 +1361,121 @@ mod tests {
         let sign = build_vertices_side_classed(&sc, eye, &[ObjectClass::Scenery]);
         assert_eq!(count(&sign, kind::SHADOW), 0);
         assert_eq!(count(&plain, kind::SHADOW), 6);
+    }
+
+    /// Ticket W44-06.
+    #[test]
+    fn a_cell_with_a_surface_is_cut_along_it_and_meets_its_neighbour() {
+        let d = [8u8, 8, 8];
+        let tops = [[16u8, 8], [8, 0], [0, 0]];
+        let sc = SideScene {
+            stage: Stage {
+                tops: &tops,
+                ..Stage::default()
+            },
+            ..scene(3, 1, &d, &[0; 3], &[])
+        };
+        let v = build_vertices_side(&sc, EYE);
+        // The highest front vertex at each cell border: the surface.
+        let surface = |x: f32| {
+            v.iter()
+                .filter(|p| p.kind == kind::GROUND && p.pos[2] == 16.0 && p.pos[0] == x)
+                .map(|p| p.pos[1])
+                .fold(f32::MIN, f32::max)
+        };
+        assert_eq!([0.0, 16.0, 32.0, 48.0].map(surface), [0.0, 8.0, 16.0, 16.0]);
+    }
+
+    /// Ticket W44-06.
+    #[test]
+    fn a_top_face_shows_its_band_at_its_own_size_back_and_forth() {
+        let band = [Band {
+            x: 0,
+            y: 1,
+            rows: 4,
+        }];
+        let d = [8u8];
+        let sc = SideScene {
+            stage: Stage {
+                bands: &band,
+                ..Stage::default()
+            },
+            ..scene(1, 1, &d, &[0], &[])
+        };
+        let v = build_vertices_side(&sc, EYE);
+        let top: Vec<&Vertex> = v
+            .iter()
+            .filter(|p| p.kind == kind::GROUND && p.color[0] == 1.0)
+            .collect();
+        assert_eq!(top.len(), 4 * 6, "16 deep, 4 rows each");
+        // Rows 1 to 4 of the art, half a texel in; never row 0, the outline.
+        let rows: Vec<f32> = top.iter().map(|p| p.uv[1] * 16.0).collect();
+        assert!(rows.iter().all(|r| (1.5..=4.5).contains(r)), "{rows:?}");
+        // The front edge shows the first of them, and strips meet in one row.
+        let at = |z: f32| {
+            let mut r: Vec<f32> = top
+                .iter()
+                .filter(|p| p.pos[2] == z)
+                .map(|p| p.uv[1] * 16.0)
+                .collect();
+            r.dedup();
+            r
+        };
+        assert_eq!(
+            (at(16.0), at(12.0), at(8.0)),
+            (vec![1.5], vec![4.5], vec![1.5])
+        );
+    }
+
+    /// Ticket W44-05.
+    #[test]
+    fn a_placed_figure_stands_where_it_is_told_and_its_shadow_lies_below_it() {
+        let d = [0u8, 0, 8];
+        let b = [SideBillboard {
+            center_x_px: 8.0,
+            feet_y_px: 20.0,
+            width_px: 8.0,
+            height_px: 8.0,
+            uv: [0.0; 4],
+            behind_bg: false,
+        }];
+        let with = |shadow| {
+            let stands = [Stand { z: 11.0, shadow }];
+            let sc = SideScene {
+                stage: Stage {
+                    stands: &stands,
+                    ..Stage::default()
+                },
+                ..scene(1, 3, &d, &[0; 3], &b)
+            };
+            build_vertices_side(&sc, EYE)
+        };
+        let v = with(Some((32.0, 0.5)));
+        let of = |k: u32| v.iter().filter(move |p| p.kind == k);
+        assert!(of(kind::SPRITE).all(|p| p.pos[2] == 11.0));
+        assert!(of(kind::SHADOW).all(|p| (p.pos[1] - 16.05).abs() < 1e-3));
+        let full = ObjectClass::Unknown.style().effective_shadow_alpha();
+        assert!(of(kind::SHADOW).all(|p| (p.color[3] - full / 2.0).abs() < 1e-6));
+        assert_eq!(count(&with(None), kind::SHADOW), 0);
+    }
+
+    /// Ticket W44-06.
+    #[test]
+    fn a_plain_edge_goes_on_in_the_edge_columns_colour() {
+        let sc = SideScene {
+            overscan_px: 64.0,
+            stage: Stage {
+                plain_edges: true,
+                ..Stage::default()
+            },
+            ..scene(4, 2, &[0; 8], &[0; 8], &[])
+        };
+        let v = build_vertices_side(&sc, EYE);
+        let past = |p: &&Vertex| p.pos[0] < 0.0 || p.pos[0] > 64.0;
+        assert!(v.iter().filter(past).count() > 0);
+        assert!(v
+            .iter()
+            .filter(past)
+            .all(|p| p.uv[0] * 64.0 == 0.5 || p.uv[0] * 64.0 == 63.5));
     }
 }

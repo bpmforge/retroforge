@@ -368,6 +368,7 @@ pub fn plan(stage: &Hd2dStage<'_>, markers: &[Hd2dMarker], look: &Hd2dLook) -> H
         back_planes: &[],
         ref_eye: [target.0, target.1, placement.distance],
         overscan_px: pw.max(ph),
+        stage: crate::diorama_side::Stage::default(),
     };
     let vertices = build_vertices_side_classed(&scene, placement.eye, &classes);
     let vp = camera_matrices::view_proj_side(pw, ph, aspect, WINDOW_FOV_Y_DEG, &camera, target);

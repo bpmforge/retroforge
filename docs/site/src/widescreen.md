@@ -28,6 +28,30 @@ and does not slow the game down noticeably. The second time you enter a level
 it is instant: the remembered level is saved per game and per level and loaded
 from disk, so no scout is needed.
 
+## Margins learned from play
+
+For a game with a recipe, the **Widescreen** card has a second way: tick
+**Margins: learned from play**. Then the margins are drawn from what you have
+seen yourself, without a hidden copy of the game. In a game that flips from
+screen to screen, such as the first Zelda, the screens you have been to stand
+beside the one you are on. What was learned is kept for the next time you
+play.
+
+## The status bar at the edges
+
+A console draws its status bar for its own narrow picture, so on a wide one it
+sits in the middle. Tick **Status bar at the edges** on the **Widescreen**
+card and its left part goes to the left edge and its right part to the right
+edge. The parts keep their own pixels, and the level shows where the bar was.
+
+* It is off until you turn it on, and remembered for each game.
+* It works when the game draws the bar apart from the level, on a layer of its
+  own, or when the game's profile says which lines are the bar. In the second
+  case the parts move once you have walked for a moment, so that a title or a
+  menu on the same lines stays whole.
+* A profile can name the columns that stay in the middle, such as the item box
+  of Super Mario World.
+
 ## Find scout settings for this game
 
 The scout needs a few facts about a game: where the camera is, where the

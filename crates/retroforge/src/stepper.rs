@@ -497,6 +497,39 @@ pub struct EmuStepper {
     overlay_requested: bool,
 }
 
+/// The PPU state a picture's tiles are read from: the memories it was drawn
+/// with, where the core kept them.
+fn snes_source<'a>(
+    core: &'a rf_snes::core::SnesCore,
+    lines: &'a [Option<rf_core_api::LineRegisters>],
+    hud: [bool; 4],
+    height: u32,
+) -> crate::tile_capture::SnesSource<'a> {
+    let ppu = &core.system().bus.ppu;
+    let drawn = ppu.picture_memory();
+    crate::tile_capture::SnesSource {
+        vram: drawn.map_or(&ppu.vram, |m| &m.vram),
+        cgram: drawn.map_or(&ppu.cgram, |m| &m.cgram),
+        mode: ppu.bg_mode,
+        layers: std::array::from_fn(|i| {
+            let b = &ppu.bgs[i];
+            crate::tile_capture::SnesLayer {
+                tilemap_base: b.tilemap_base,
+                tilemap_size: b.tilemap_size,
+                char_base: b.char_base,
+                tile16: b.tile_size_16,
+                hofs: b.hofs,
+                vofs: b.vofs,
+                on_main: b.enabled,
+                on_sub: ppu.ts & (1 << i) != 0,
+            }
+        }),
+        lines,
+        screen: (u32::from(rf_snes::ppu::WIDTH as u16), height),
+        hud,
+    }
+}
+
 impl EmuStepper {
     /// Parse `raw` as an iNES/NES 2.0 image and power on a fresh machine
     /// from it, starting [`RunState::Paused`] (a freshly opened ROM waits
@@ -945,29 +978,7 @@ impl EmuStepper {
         let height = u32::try_from(height).unwrap_or(0);
         match &self.machine {
             Machine::Snes(core) => {
-                let ppu = &core.system().bus.ppu;
-                let drawn = ppu.picture_memory();
-                crate::tile_capture::snes_grids(&crate::tile_capture::SnesSource {
-                    vram: drawn.map_or(&ppu.vram, |m| &m.vram),
-                    cgram: drawn.map_or(&ppu.cgram, |m| &m.cgram),
-                    mode: ppu.bg_mode,
-                    layers: std::array::from_fn(|i| {
-                        let b = &ppu.bgs[i];
-                        crate::tile_capture::SnesLayer {
-                            tilemap_base: b.tilemap_base,
-                            tilemap_size: b.tilemap_size,
-                            char_base: b.char_base,
-                            tile16: b.tile_size_16,
-                            hofs: b.hofs,
-                            vofs: b.vofs,
-                            on_main: b.enabled,
-                            on_sub: ppu.ts & (1 << i) != 0,
-                        }
-                    }),
-                    lines,
-                    screen: (u32::from(rf_snes::ppu::WIDTH as u16), height),
-                    hud,
-                })
+                crate::tile_capture::snes_grids(&snes_source(core, lines, hud, height))
             }
             Machine::Nes(_) => crate::tile_capture::nes_grids(
                 self.completed_tiles(),
@@ -976,6 +987,23 @@ impl EmuStepper {
                 hud[0],
                 height,
             ),
+        }
+    }
+
+    /// Ticket W44-06: all that `layer`'s tilemap holds, with its top-left dot
+    /// at `at` (`crate::tile_capture::snes_layer_picture`). `None` on the NES.
+    #[must_use]
+    pub fn layer_picture(
+        &self,
+        layer: usize,
+        at: (i64, i64),
+    ) -> Option<rf_enhance::stitcher::Canvas> {
+        match &self.machine {
+            Machine::Snes(core) => {
+                let src = snes_source(core, &[], [false; 4], 0);
+                crate::tile_capture::snes_layer_picture(&src, layer, at)
+            }
+            Machine::Nes(_) => None,
         }
     }
 

@@ -22,13 +22,15 @@ level maps, 3D dioramas, shaders, rewind, Lua scripting, and live game info.
   profile builder walks you through finding addresses by hand.
 - **Game info**: pin lives, health, rupees, missiles and more as chips over
   the game.
+- **Cheats**: switch on codes you know, or find your own by typing the number
+  the game shows, playing, and typing it again.
 - Quick Menu on **Esc**: ten save-state slots with pictures, rewind,
   display and shaders, controls for keyboard and controller.
 
 User guide and screenshot tour: [`docs/site`](docs/site/src/SUMMARY.md)
 (build it with `mdbook serve docs/site`).
 
-**Status** (2027-01-01, v0.11.0): **491 of 508 tickets done, 8 todo, 8 blocked,
+**Status** (2027-01-02, v0.11.0): **502 of 518 tickets done, 7 todo, 8 blocked,
 1 parked.** The US SNES releases of a local No-Intro library were played side
 by side with a reference emulator: **803 of 805** play. Of the other two, one
 needs the DSP-4 and one a complete ST010. On NES, **1234 of 1281** archives

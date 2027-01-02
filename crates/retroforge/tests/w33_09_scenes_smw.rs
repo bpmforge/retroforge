@@ -439,10 +439,11 @@ impl Obs {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../profiles")
                 .join(rel);
-            let outcome = rf_profiles::load_file(&path).expect("loads");
+            let profile = rf_profiles::load_file(&path).expect("loads").profile;
             retroforge::scene_key::SceneKeySpec::from_profile(
-                outcome.profile.scene.as_ref().expect("[scene]"),
+                profile.scene.as_ref().expect("[scene]"),
             )
+            .with_camera(profile.scout.as_ref().expect("[scout]"))
         });
         Self {
             model: rf_enhance::canvas::CanvasModel::new(),
@@ -452,6 +453,12 @@ impl Obs {
             prev: None,
             key_seen: None,
         }
+    }
+
+    fn camera(&self, st: &EmuStepper) -> [Option<i64>; 2] {
+        self.spec
+            .as_ref()
+            .map_or([None; 2], |k| k.camera(|a| st.peek_bus(a)))
     }
 
     /// One frame the way the core thread sees it (BG1's scroll fed to the
@@ -492,6 +499,7 @@ impl Obs {
             .with_scene_hints(rf_enhance::scene_tracker::SceneHints {
                 level: level.as_deref(),
                 axis_sections: self.spec.as_ref().and_then(|k| k.axis_sections),
+                camera: self.camera(st),
             });
         let id = self.model.observe_frame(&bundle, &feed);
         if self.last != Some(id) {
@@ -548,6 +556,63 @@ fn kept_cells(
         }
     }
     (known, same)
+}
+
+/// Ticket W44-06: Mario dies on the way, the map comes up, he enters the level
+/// again: its ground layer is placed where the game's camera is, on every
+/// frame of every visit. Before, the second visit lay 512 dots further on, a
+/// level beside itself.
+#[test]
+#[ignore = "needs the SMW ROM"]
+fn smw_a_level_started_over_lies_where_it_lay() {
+    let (mut st, mut sink) = open().expect("SMW");
+    to_yi1(&mut st, &mut sink);
+    let mut ob = Obs::new(Some("snes/super-mario-world/profile.toml"));
+    let mut level = None;
+    let mut starts = Vec::new();
+    for visit in 0..3u32 {
+        let (mut frames, mut first, mut far) = (0u32, None, 0);
+        // The frame on screen was drawn with the scroll of two reads ago.
+        let mut read = [ob.camera(&st)[0].expect("camera word"); 2];
+        for f in 0..4000u32 {
+            // He runs and jumps into whatever comes, at another moment each time.
+            let jump = (f + 30 * visit) % 101;
+            let p = btn(if (40..70).contains(&jump) {
+                "R+Y+B"
+            } else {
+                "R+Y"
+            });
+            let camera = read[0];
+            ob.step(&mut st, &mut sink, &p);
+            read = [read[1], ob.camera(&st)[0].expect("camera word")];
+            let inside = ob.spec.as_ref().unwrap().read(|a| st.peek_bus(a)).is_some();
+            if !inside && frames > 0 {
+                break;
+            }
+            let Some((x, _)) = ob.model.frames().and_then(|f| f.origins[0]) else {
+                continue;
+            };
+            if inside {
+                level.get_or_insert(ob.current());
+                assert_eq!(Some(ob.current()), level, "visit {visit} is the same scene");
+                assert_eq!(x, camera, "visit {visit}, frame {frames} of it");
+                first.get_or_insert(camera);
+                frames += 1;
+                far = far.max(camera);
+            }
+        }
+        println!("visit {visit}: {frames} frames, from {first:?} to {far}");
+        assert!(frames < 3900, "nothing stopped him");
+        starts.push((first.expect("in the level"), far));
+        // The map, and in again.
+        for _ in 0..4 {
+            ob.script(&mut st, &mut sink, "w200 A8");
+        }
+    }
+    assert!(
+        starts.iter().all(|s| s.1 > 256),
+        "he came too little way: {starts:?}"
+    );
 }
 
 /// Map -> Yoshi's Island 1 -> its pipe room -> back, with the profile's key:

@@ -1018,6 +1018,8 @@ pub fn compose_diorama(
                 back_px: 0.0,
                 planes: None,
                 window: (f32::from(viewport.0), f32::from(viewport.1)),
+                bounds: None,
+                stage: rf_renderer::diorama_side::Stage::default(),
                 centre: if view.follow {
                     (cx, cy)
                 } else {

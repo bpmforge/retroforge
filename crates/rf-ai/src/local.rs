@@ -260,6 +260,40 @@ pub fn parse_response(status: u16, body: &str) -> Result<NamingResponse, NamingE
         .map_err(|e| NamingError::BadResponse(format!("answer is not the requested JSON: {e}")))
 }
 
+/// The models a server on this machine offers, in its own order.
+///
+/// # Errors
+/// A sentence: the URL is not on this machine, nothing answers there, or the
+/// answer is not a model list.
+pub fn list_models(cfg: &LocalConfig) -> Result<Vec<String>, String> {
+    if !is_loopback_url(&cfg.base_url) {
+        return Err(LocalConfigError::NotLoopback(cfg.base_url.clone()).to_string());
+    }
+    let url = format!("{}/models", cfg.base_url.trim_end_matches('/'));
+    let transport = LoopbackTransport {
+        read_timeout: Duration::from_secs(10),
+        ..LoopbackTransport::default()
+    };
+    let reply = transport.get(&url, &headers(cfg))?;
+    if !(200..300).contains(&reply.status) {
+        return Err(format!(
+            "HTTP {}: {}",
+            reply.status,
+            error_message(&reply.body)
+        ));
+    }
+    let v: Value = serde_json::from_str(&reply.body).map_err(|e| e.to_string())?;
+    let data = v
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "the answer is not a list of models".to_string())?;
+    Ok(data
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect())
+}
+
 /// Send `request` and read the answer, retrying 429/5xx and transport
 /// failures with backoff. A server that is simply not running fails fast:
 /// the caller's policy decides how many tries a refused connection gets.

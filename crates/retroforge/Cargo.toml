@@ -158,6 +158,9 @@ serde = { version = "1", features = ["derive"] }
 ureq = { version = "3.4.2", default-features = false, features = ["rustls-no-provider", "_ring", "platform-verifier"] }
 
 [dev-dependencies]
+# serde_json: the stand-in for a local model server in `w44_08_local_names`
+# answers in the OpenAI shape. Already in the tree through `rf-ai`.
+serde_json = "1"
 
 # egui_kittest: the headless UI-test harness for ticket W4-09's CI smoke
 # flow. Same repo and release train as egui itself (emilk/egui), published

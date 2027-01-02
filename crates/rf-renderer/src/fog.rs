@@ -437,6 +437,14 @@ pub const REENABLE_P95_MS: f64 = 13.0;
 /// regression is caught well inside a second of play.
 pub const GATE_WINDOW: usize = 30;
 
+/// How many frames a closed gate waits before it lets the pass try again
+/// (five seconds at 60 fps). Without this a stall of two frames, such as
+/// another program starting, ended the pass for the rest of the session: a
+/// pass that does not run has no samples to recover on.
+pub const REST_FRAMES: u32 = 300;
+/// The longest wait, for a pass that keeps closing its gate.
+pub const LONGEST_REST_FRAMES: u32 = 3600;
+
 /// A rolling-p95 self-disabling gate for one GPU pass (module doc). GPU-
 /// free and clock-free — the caller supplies each sample's duration in
 /// milliseconds (a CPU-side timestamp around submit, or a wgpu timestamp
@@ -451,6 +459,11 @@ pub struct BudgetGate {
     /// can use this to record "disabled" exactly once per transition
     /// rather than once per frame it stays disabled.
     disable_transitions: u32,
+    /// Samples since the gate last opened.
+    steady: u32,
+    /// How long this pause lasts, and how much of it is over, in frames.
+    rest: u32,
+    rested: u32,
 }
 
 impl BudgetGate {
@@ -460,7 +473,27 @@ impl BudgetGate {
             window: VecDeque::with_capacity(GATE_WINDOW),
             enabled: true,
             disable_transitions: 0,
+            steady: 0,
+            rest: 0,
+            rested: 0,
         }
+    }
+
+    /// Count one frame the pass is wanted on. A closed gate opens for another
+    /// try after [`REST_FRAMES`], and after twice as long each time it closes
+    /// again right away. Returns `true` on the first frame of a pause: the
+    /// caller's cue to tell the player.
+    pub fn rest(&mut self) -> bool {
+        if self.enabled {
+            return false;
+        }
+        self.rested += 1;
+        if self.rested > self.rest {
+            self.window.clear();
+            self.enabled = true;
+            self.steady = 0;
+        }
+        self.rested == 1
     }
 
     /// Record one frame's measured pass duration (milliseconds) and
@@ -468,6 +501,7 @@ impl BudgetGate {
     /// `enabled` from `true` to `false` — the caller's cue to record a
     /// report-card entry.
     pub fn record_sample_ms(&mut self, ms: f64) -> bool {
+        self.steady = self.steady.saturating_add(1);
         self.window.push_back(ms);
         if self.window.len() > GATE_WINDOW {
             self.window.pop_front();
@@ -490,6 +524,12 @@ impl BudgetGate {
         let just_disabled = was_enabled && !self.enabled;
         if just_disabled {
             self.disable_transitions += 1;
+            let again = self.steady < REST_FRAMES;
+            self.rest = if again { self.rest * 2 } else { 0 };
+            self.rest = self.rest.clamp(REST_FRAMES, LONGEST_REST_FRAMES);
+            self.rested = 0;
+        } else if self.enabled && !was_enabled {
+            self.steady = 0;
         }
         just_disabled
     }
@@ -619,6 +659,43 @@ mod tests {
             gate.record_sample_ms(2.0);
         }
         assert!(gate.is_enabled(), "a real recovery must re-enable the pass");
+    }
+
+    #[test]
+    fn a_closed_gate_tries_again_and_waits_longer_when_that_fails() {
+        let mut gate = BudgetGate::new();
+        let trip = |gate: &mut BudgetGate, ms: f64| {
+            (0..GATE_WINDOW).any(|_| gate.record_sample_ms(ms));
+            gate.is_enabled()
+        };
+        let pause = |gate: &mut BudgetGate| {
+            let mut told = 0;
+            let frames = (1..=10 * LONGEST_REST_FRAMES)
+                .find(|_| {
+                    told += u32::from(gate.rest());
+                    gate.is_enabled()
+                })
+                .expect("it opens again");
+            assert_eq!(told, 1, "one message for one pause");
+            frames - 1
+        };
+        assert!(!gate.rest(), "an open gate does not rest");
+        for _ in 0..REST_FRAMES {
+            gate.record_sample_ms(5.0);
+        }
+        assert!(!trip(&mut gate, 30.0));
+        assert_eq!(pause(&mut gate), REST_FRAMES);
+        // Still too slow: twice as long each time, up to the limit.
+        for n in [2, 4, 8, 12, 12] {
+            assert!(!trip(&mut gate, 30.0));
+            assert_eq!(pause(&mut gate), n * REST_FRAMES);
+        }
+        // It ran well for a while: the next stall is a first one again.
+        for _ in 0..REST_FRAMES {
+            gate.record_sample_ms(5.0);
+        }
+        assert!(gate.is_enabled() && !trip(&mut gate, 30.0));
+        assert_eq!(pause(&mut gate), REST_FRAMES);
     }
 
     #[test]

@@ -181,6 +181,7 @@ impl Rig {
         let hints = SceneHints {
             level: level.as_deref(),
             axis_sections: self.scene_key.as_ref().and_then(|k| k.axis_sections),
+            ..Default::default()
         };
         let (scene, scroll): (_, Vec<(Vec<u8>, Vec<u8>)>);
         if self.snes {
@@ -449,7 +450,9 @@ pub fn smw_level_pad() -> Vec<u16> {
     })
 }
 
-pub const MMX_TO_LEVEL: &str = "w300 S6 w114 S6 w114 S6 w114 S6 w114 S6 w400";
+/// (Any first wait from 270 to 540 frames ends in the level. Five presses from 300 did too until the
+/// console's timing was corrected in W43; after that the session was played in the opening logos.)
+pub const MMX_TO_LEVEL: &str = "w420 S6 w114 S6 w114 S6 w114 S6 w114 S6 w114 S6 w400";
 pub const SMB3_TO_LEVEL: &str = "w300 S6 w120 S6 w400 R8 w60 U8 w60 A8 w300";
 pub const MM2_TO_LEVEL: &str = "w400 S6 w120 S6 w300 S6 w300 U8 w20 S6 w800";
 

@@ -238,4 +238,21 @@ fn the_hud_is_flat_in_screen_space_and_the_planes_change_the_picture() {
         Some(one_plane),
         "a layer map of the wrong size is ignored"
     );
+
+    // Ticket W44-06: a computer that was too busy for a moment shows the flat
+    // picture for a while and says so; then the 3D view is back by itself.
+    harness.state_mut().fill_diorama_budget_for_test(1000.0);
+    frame(&mut harness, ids());
+    assert!(harness.state().diorama_rgba_hash_for_test().is_none());
+    assert!(harness
+        .state()
+        .status_for_test()
+        .starts_with("3D view paused"));
+    // Each call here is two frames.
+    let wait = rf_renderer::fog::REST_FRAMES / 2;
+    let back = (1..=wait + 1).find(|_| {
+        frame(&mut harness, ids());
+        harness.state().diorama_rgba_hash_for_test().is_some()
+    });
+    assert!(back.is_some_and(|n| n > wait / 2), "back after {back:?}");
 }

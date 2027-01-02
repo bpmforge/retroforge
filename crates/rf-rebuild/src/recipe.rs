@@ -289,8 +289,43 @@ pub struct TileSemantics {
     pub last: u32,
     pub layer: Option<u8>,
     pub tileset: Option<String>,
+    /// How far below the tile's top edge its surface lies at the left and at
+    /// the right edge, in dots (ticket W44-10). `None`: along the top edge.
+    pub surface: Option<[u8; 2]>,
     pub source: String,
     pub grade: Grade,
+}
+
+/// Where the running game keeps the blocks of the level it is in (ticket
+/// W44-10): one id per block, screen after screen, each screen row by row.
+/// Block (`col`, `row`) of the level is at
+/// `base + (col / cols) * cols * rows + row * cols + col % cols`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TileMap {
+    pub name: String,
+    pub base: u32,
+    /// Where the ids' high bytes start, when an id is longer than a byte.
+    pub high: Option<u32>,
+    /// A block's side in dots.
+    pub tile_px: u32,
+    /// Blocks across and down one screen of the map.
+    pub cols: u32,
+    pub rows: u32,
+    /// Screens the map has room for.
+    pub screens: u32,
+    pub source: String,
+    pub grade: Grade,
+}
+
+impl TileMap {
+    /// The address of block (`col`, `row`); `None` outside the map.
+    #[must_use]
+    pub fn address(&self, col: i64, row: i64) -> Option<u32> {
+        let (col, row) = (u32::try_from(col).ok()?, u32::try_from(row).ok()?);
+        let screen = col.checked_div(self.cols)?;
+        (screen < self.screens && row < self.rows)
+            .then(|| self.base + screen * self.cols * self.rows + row * self.cols + col % self.cols)
+    }
 }
 
 /// A region of the ROM image and what the game uses it for (ticket W38-01).
@@ -353,6 +388,7 @@ pub struct Recipe {
     pub patches: Vec<PatchRow>,
     pub object_tables: Vec<ObjectTable>,
     pub tiles: Vec<TileSemantics>,
+    pub tile_maps: Vec<TileMap>,
     pub data_regions: Vec<DataRegion>,
 }
 

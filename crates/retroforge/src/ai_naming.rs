@@ -11,10 +11,13 @@
 //!   under the observer ([`crate::stepper::EmuStepper::understand`]). The
 //!   live game is never touched and never paused.
 //! - The rules namer (`rf_rebuild::naming`) always runs. The AI pass runs
-//!   only when [`ai_gate`] says [`AiGate::Ready`]: the setting is on **and** a
-//!   key exists. It sends behaviour facts only (`rf_ai::naming`'s payload
-//!   guard), over [`AnthropicProvider`], which is `rf_ai::anthropic`'s request
-//!   builder, parser and retry policy on this app's existing `ureq`.
+//!   only when [`ai_gate`] says [`AiGate::Ready`]: the setting is on **and** the
+//!   chosen [`AiService`] can be asked. Online needs a key and goes over
+//!   [`AnthropicProvider`], which is `rf_ai::anthropic`'s request builder,
+//!   parser and retry policy on this app's existing `ureq`. Local is
+//!   `rf_ai::local`, whose transport refuses every address that is not this
+//!   computer's own (ticket W44-08). Both get behaviour facts only
+//!   (`rf_ai::naming`'s payload guard).
 //! - A failed AI call never costs the rule names: the outcome carries the
 //!   reason ([`NamingOutcome::ai_note`]) next to whatever the rules found.
 //!
@@ -33,6 +36,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rf_ai::anthropic::{call_with_retries, ApiKey, HttpReply, RetryPolicy, Transport};
+use rf_ai::local::{LocalConfig, LocalProvider, NamingBackend};
 use rf_ai::naming::{
     build_requests, run_naming, BatchOptions, NamingError, NamingProvider, NamingRequest,
     NamingResponse,
@@ -49,14 +53,56 @@ pub const DEFAULT_FRAMES: u32 = 300;
 /// How long one HTTPS request may take, whole.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// Who is asked for names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiService {
+    /// Anthropic's service, with the user's key and the model.
+    Online(ApiKey, String),
+    /// A model server on this computer.
+    Local(LocalConfig),
+}
+
+impl AiService {
+    /// The model, as the settings name it.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        match self {
+            Self::Online(_, model) => model,
+            Self::Local(cfg) => &cfg.model,
+        }
+    }
+
+    /// # Errors
+    /// A sentence: the local server's address is not on this computer, or no
+    /// model is named.
+    pub fn provider(&self) -> Result<Box<dyn NamingProvider>, String> {
+        Ok(match self {
+            Self::Online(key, model) => Box::new(AnthropicProvider::new(key.clone(), model)),
+            Self::Local(cfg) => {
+                Box::new(LocalProvider::new(cfg.clone()).map_err(|e| e.to_string())?)
+            }
+        })
+    }
+
+    fn batches(&self) -> BatchOptions {
+        match self {
+            Self::Online(..) => BatchOptions::default(),
+            Self::Local(cfg) => cfg.batch_options(),
+        }
+    }
+}
+
 /// Whether the AI pass may run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AiGate {
     /// The player did not opt in.
     Off,
-    /// Opted in, but no key in settings or `ANTHROPIC_API_KEY`.
+    /// Opted in to the online service, but no key in settings or
+    /// `ANTHROPIC_API_KEY`.
     NoKey,
-    Ready(ApiKey),
+    /// Opted in to a local model that cannot be asked, and why.
+    Unusable(String),
+    Ready(AiService),
 }
 
 /// The key to use: the settings' own if present, else `env_key` (the value of
@@ -76,9 +122,16 @@ pub fn ai_gate(settings: &AiNamingSettings, env_key: Option<&str>) -> AiGate {
     if !settings.enabled {
         return AiGate::Off;
     }
-    match resolve_key(settings, env_key) {
-        Some(k) => AiGate::Ready(k),
-        None => AiGate::NoKey,
+    let service = match settings.backend {
+        NamingBackend::Local => AiService::Local(settings.local.clone()),
+        NamingBackend::Cloud => match resolve_key(settings, env_key) {
+            Some(key) => AiService::Online(key, settings.model.clone()),
+            None => return AiGate::NoKey,
+        },
+    };
+    match service.provider() {
+        Ok(_) => AiGate::Ready(service),
+        Err(why) => AiGate::Unusable(why),
     }
 }
 
@@ -177,7 +230,7 @@ pub struct NameJob {
     /// The recipe's RAM names, for the AI facts.
     pub ram: Vec<RamMeaning>,
     /// Present only when [`ai_gate`] was `Ready`.
-    pub ai: Option<(ApiKey, String)>,
+    pub ai: Option<AiService>,
 }
 
 impl std::fmt::Debug for NameJob {
@@ -185,7 +238,7 @@ impl std::fmt::Debug for NameJob {
         f.debug_struct("NameJob")
             .field("frames", &self.frames)
             .field("ram", &self.ram.len())
-            .field("ai", &self.ai.as_ref().map(|(_, m)| m))
+            .field("ai", &self.ai.as_ref().map(AiService::model))
             .finish()
     }
 }
@@ -238,7 +291,8 @@ pub fn run_job(
     let (ai, ai_note) = match provider {
         None => (Vec::new(), "AI naming is off".to_string()),
         Some(p) => {
-            let requests = build_requests(&u, &atlas, &rule, &job.ram, BatchOptions::default());
+            let batches = job.ai.as_ref().map(AiService::batches).unwrap_or_default();
+            let requests = build_requests(&u, &atlas, &rule, &job.ram, batches);
             if requests.is_empty() {
                 (Vec::new(), "nothing left for the model to name".to_string())
             } else {
@@ -283,18 +337,15 @@ pub fn spawn_job(
     let spawned = std::thread::Builder::new()
         .name("name-functions".to_string())
         .spawn(move || {
-            let provider = job
+            let out = job
                 .ai
-                .clone()
-                .map(|(key, model)| AnthropicProvider::new(key, &model));
-            let out = run_job(
-                &rom,
-                &snapshot,
-                Arc::new(atlas),
-                input,
-                &job,
-                provider.as_ref().map(|p| p as &dyn NamingProvider),
-            );
+                .as_ref()
+                .map(AiService::provider)
+                .transpose()
+                .and_then(|provider| {
+                    let atlas = Arc::new(atlas);
+                    run_job(&rom, &snapshot, atlas, input, &job, provider.as_deref())
+                });
             let _ = tx.send(out);
         });
     if spawned.is_err() {

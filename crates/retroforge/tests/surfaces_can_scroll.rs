@@ -166,6 +166,39 @@ fn function_bodies(src: &str) -> Vec<(String, String)> {
     out
 }
 
+/// `app.rs` and its modules, where the app's own windows are.
+const APP: &[&str] = &[
+    include_str!("../src/app.rs"),
+    include_str!("../src/app/ai_naming_ui.rs"),
+    include_str!("../src/app/achievements.rs"),
+    include_str!("../src/app/authoring.rs"),
+    include_str!("../src/app/cheats_mods.rs"),
+    include_str!("../src/app/chrome.rs"),
+    include_str!("../src/app/controls_ui.rs"),
+    include_str!("../src/app/core_events.rs"),
+    include_str!("../src/app/diorama.rs"),
+    include_str!("../src/app/enhancements.rs"),
+    include_str!("../src/app/hd_packs.rs"),
+    include_str!("../src/app/height_painter.rs"),
+    include_str!("../src/app/input.rs"),
+    include_str!("../src/app/library_ui.rs"),
+    include_str!("../src/app/overlay.rs"),
+    include_str!("../src/app/play_overlays.rs"),
+    include_str!("../src/app/profiles_ui.rs"),
+    include_str!("../src/app/recording.rs"),
+    include_str!("../src/app/rewind.rs"),
+    include_str!("../src/app/saves.rs"),
+    include_str!("../src/app/scene_card.rs"),
+    include_str!("../src/app/scene_view.rs"),
+    include_str!("../src/app/scripts.rs"),
+    include_str!("../src/app/session.rs"),
+    include_str!("../src/app/settings_ui.rs"),
+    include_str!("../src/app/status_bar.rs"),
+    include_str!("../src/app/sync.rs"),
+    include_str!("../src/app/test_hooks.rs"),
+    include_str!("../src/app/widescreen.rs"),
+];
+
 /// A surface is a window body or a dock-pane body.
 fn is_surface(name: &str, body: &str) -> bool {
     (name.ends_with("_window") || name.ends_with("_modal") || name.ends_with("_ui"))
@@ -174,14 +207,14 @@ fn is_surface(name: &str, body: &str) -> bool {
 
 #[test]
 fn every_surface_either_scrolls_or_says_why_not() {
-    let app = include_str!("../src/app.rs");
+    let app = APP.concat();
     let dock = include_str!("../src/debug_dock.rs");
     let enhance = include_str!("../src/enhance_dock.rs");
 
     let mut offenders = Vec::new();
     let mut checked = 0usize;
     for (file, src) in [
-        ("app.rs", app),
+        ("app.rs", app.as_str()),
         ("debug_dock.rs", dock),
         ("enhance_dock.rs", enhance),
     ] {
@@ -218,7 +251,7 @@ fn every_surface_either_scrolls_or_says_why_not() {
 #[test]
 fn every_bounded_exception_still_names_a_real_surface() {
     let all: String = [
-        include_str!("../src/app.rs"),
+        &APP.concat(),
         include_str!("../src/debug_dock.rs"),
         include_str!("../src/enhance_dock.rs"),
     ]
@@ -231,4 +264,13 @@ fn every_bounded_exception_still_names_a_real_surface() {
              excuse that the next surface to take this name would inherit"
         );
     }
+}
+
+/// **Every module of the app is read.** A new file in `src/app/` that is
+/// missing from [`APP`] would leave its windows unchecked.
+#[test]
+fn every_module_of_the_app_is_in_the_list() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/app");
+    let files = std::fs::read_dir(dir).expect("src/app").count();
+    assert_eq!(files + 1, APP.len(), "src/app/ and APP differ");
 }

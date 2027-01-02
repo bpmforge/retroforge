@@ -9,6 +9,9 @@
 //! `camera_y`), or `scroll_x` + `scroll_page`, or a lone low byte `camera_x_lo` (unwrapped by
 //! accumulating its signed change). A jump of more than [`SCENE_JUMP`] dots in a frame starts a
 //! new scene (a door, a level change); `level_id` / `room_state` rows also key the scene.
+//!
+//! A game that flips from screen to screen has a `screen_index` row instead (ticket W44-03):
+//! its [`Facts`] carry the index, and [`crate::screen_map`] lays the screens out.
 
 use rf_enhance::presentation_margins::ObjectFact;
 use rf_rebuild::{ObjectTable, Recipe};
@@ -25,6 +28,8 @@ enum CamX {
     Paged { lo: u32, page: u32 },
     /// A lone low byte: accumulated.
     Low8 { addr: u32 },
+    /// No camera: the picture is one screen of a grid, `row * 16 + column`.
+    Screens { addr: u32 },
 }
 
 /// What a recipe says about the camera and objects.
@@ -51,6 +56,8 @@ impl Spec {
                 lo: lo.addr,
                 page: page.addr,
             }
+        } else if let Some(r) = row("screen_index") {
+            CamX::Screens { addr: r.addr }
         } else {
             CamX::Low8 {
                 addr: row("camera_x_lo")?.addr,
@@ -86,6 +93,9 @@ impl Spec {
     /// One line for the UI: what the margins will show for this game.
     #[must_use]
     pub fn describe(&self) -> &'static str {
+        if matches!(self.cam_x, CamX::Screens { .. }) {
+            return rf_enhance::screen_walk::BLURB;
+        }
         match (self.has_objects(), self.has_full_camera()) {
             (true, _) => "level and objects, learned from play",
             (false, true) => "level and last-seen objects, learned from play",
@@ -103,6 +113,8 @@ pub struct Facts {
     pub objects: Option<Vec<ObjectFact>>,
     /// Last-seen sprites may be placed (a vertical camera row, or an object table).
     pub full_camera: bool,
+    /// Which screen of the grid this is, in a game that flips screens.
+    pub screen: Option<u8>,
 }
 
 /// Reads [`Facts`] frame after frame (keeps the unwrapped camera and the scene counter).
@@ -127,6 +139,15 @@ impl Tracker {
 
     /// Read the machine behind `peek` (bus addresses, side-effect free).
     pub fn read(&mut self, peek: &dyn Fn(u32) -> u8) -> Facts {
+        if let CamX::Screens { addr } = self.spec.cam_x {
+            return Facts {
+                cam: (0, 0),
+                scene: 0,
+                objects: None,
+                full_camera: false,
+                screen: Some(peek(addr)),
+            };
+        }
         let word = |addr: u32, width: u8| -> i64 {
             (0..u32::from(width)).fold(0i64, |v, i| v | i64::from(peek(addr + i)) << (8 * i))
         };
@@ -142,6 +163,7 @@ impl Tracker {
                 self.last = Some(b);
                 self.acc
             }
+            CamX::Screens { .. } => 0,
         };
         if !matches!(self.spec.cam_x, CamX::Low8 { .. }) {
             if self.last.is_some_and(|p| (raw - p).abs() > SCENE_JUMP) {
@@ -154,6 +176,7 @@ impl Tracker {
         let cam_y = self.spec.cam_y.map_or(0, |(a, w)| word(a, w));
         let key = self.spec.scene.map_or(0, |(a, w)| word(a, w) as u64);
         let scene = key.wrapping_mul(1_000_003).wrapping_add(self.bump) + 1;
+        let scrolls_up = self.spec.cam_y.is_some();
         let objects = self.spec.table.as_ref().map(|t| {
             let at = |off: Option<u32>, k: u32| off.map(|o| t.base + o + k * t.stride);
             (0..t.slots)
@@ -161,12 +184,20 @@ impl Tracker {
                     let lo = at(t.x_lo, k).map_or(0, |a| i64::from(peek(a)));
                     let hi = at(t.x_hi, k).map_or(0, |a| i64::from(peek(a)));
                     let alive = at(t.state, k).map_or(lo | hi != 0, |a| peek(a) != 0);
+                    let y_lo = at(t.y, k).map_or(0, |a| i64::from(peek(a)));
+                    // Ticket W44-04: a game whose camera moves up and down keeps a place in the
+                    // level, the others the row of the picture.
+                    let y = match (scrolls_up, at(t.y_hi, k)) {
+                        (false, _) => y_lo,
+                        (true, Some(a)) => i64::from(peek(a)) * 256 + y_lo - cam_y,
+                        (true, None) => (y_lo - cam_y).rem_euclid(256),
+                    };
                     ObjectFact {
                         slot: k as u16,
                         kind: at(t.kind, k).map_or(0, peek),
                         alive,
                         world_x: hi * 256 + lo,
-                        y: at(t.y, k).map_or(0, |a| i64::from(peek(a))),
+                        y,
                     }
                 })
                 .collect()
@@ -176,6 +207,7 @@ impl Tracker {
             scene,
             objects,
             full_camera: self.spec.cam_y.is_some() || self.spec.table.is_some(),
+            screen: None,
         }
     }
 }
@@ -237,6 +269,27 @@ source = "t"
         assert_eq!((o[1].world_x, o[1].y), (0x334, 90));
     }
 
+    /// Ticket W44-04.
+    #[test]
+    fn a_place_in_the_level_becomes_a_row_of_the_picture() {
+        let camera = "[[ram]]\naddr = 0x30\nwidth = 2\nname = \"camera_y\"\ngrade = \"observed\"\nsource = \"t\"\n";
+        let mut ram = vec![0u8; 0x800];
+        ram[0x401] = 1;
+        ram[0x4a1] = 0x50;
+        ram[0x4b1] = 0x01;
+        (ram[0x30], ram[0x31]) = (0xC0, 0x00);
+        let read = |text: &str| {
+            let spec = Spec::from_recipe(&recipe(text)).expect("spec");
+            let o = Tracker::new(spec).read(&|a| ram[a as usize]).objects;
+            o.expect("table")[1].y
+        };
+        let high = MM2.replace("y = 0xa0", "y = 0xa0\ny_hi = 0xb0");
+        assert_eq!(read(&format!("{camera}{high}")), 0x150 - 0xC0);
+        // Without the high byte the row is the nearest one below the picture's top.
+        assert_eq!(read(&format!("{camera}{MM2}")), 0x150 - 0xC0);
+        assert_eq!(read(MM2), 0x50, "no vertical camera: the row itself");
+    }
+
     #[test]
     fn low_byte_camera_is_unwrapped_and_jumps_start_a_scene() {
         let spec = Spec::from_recipe(&recipe(
@@ -272,6 +325,18 @@ source = "t"
         );
     }
 
+    /// Ticket W44-03.
+    #[test]
+    fn a_game_of_screens_reports_the_screen() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
+        let recipe =
+            rf_profiles::load_recipe_file(&root.join("nes/legend-of-zelda/recipe.toml")).unwrap();
+        let spec = Spec::from_recipe(&recipe).expect("a screen_index row");
+        assert_eq!(spec.describe(), rf_enhance::screen_walk::BLURB);
+        let facts = Tracker::new(spec).read(&|a| if a == 0xEB { 0x77 } else { 1 });
+        assert_eq!((facts.screen, facts.objects), (Some(0x77), None));
+    }
+
     #[test]
     fn no_camera_row_means_no_spec() {
         assert!(Spec::from_recipe(&recipe("")).is_none());
@@ -281,7 +346,7 @@ source = "t"
     fn shipped_recipes_resolve() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
         for (p, objects, full) in [
-            ("snes/super-mario-world", false, true),
+            ("snes/super-mario-world", true, true),
             ("snes/super-metroid", false, false),
             ("nes/castlevania", true, false),
             ("nes/mega-man-2", true, false),

@@ -229,6 +229,7 @@ fn play(g: &Game, spec: Option<Spec>, rom: &[u8], aspect: Aspect) -> Run {
             cam: pf.facts.cam,
             objects: pf.facts.objects.as_deref(),
             sprite: &pf.sprite,
+            hud: &msg.hud_dots,
             frame: msg.frame_count,
             trail: pf.facts.full_camera,
         };

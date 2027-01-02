@@ -7,7 +7,7 @@
 use std::sync::{Arc, Mutex};
 
 use retroforge::ai_naming::{
-    ai_gate, default_picks, export_recipe_text, picked, resolve_key, run_job, AiGate,
+    ai_gate, default_picks, export_recipe_text, picked, resolve_key, run_job, AiGate, AiService,
     AnthropicProvider, NameJob, Pick,
 };
 use retroforge::settings::{AiNamingSettings, AppSettings};
@@ -24,6 +24,7 @@ fn settings(enabled: bool, key: Option<&str>) -> AiNamingSettings {
         enabled,
         model: "claude-opus-5-5".into(),
         api_key: key.map(str::to_string),
+        ..AiNamingSettings::default()
     }
 }
 
@@ -43,14 +44,16 @@ fn ai_naming_is_off_by_default_and_nothing_is_ready_until_opted_in_with_a_key() 
         AiGate::NoKey
     );
     // The key from settings wins over the environment; the environment fills in.
-    let AiGate::Ready(k) = ai_gate(&settings(true, Some("sk-set")), Some("sk-env")) else {
-        panic!("ready");
+    let online = |set, env| match ai_gate(&settings(true, set), env) {
+        AiGate::Ready(AiService::Online(key, model)) => {
+            assert_eq!(model, "claude-opus-5-5");
+            key
+        }
+        other => panic!("{other:?}"),
     };
+    let k = online(Some("sk-set"), Some("sk-env"));
     assert_eq!(k.expose(), "sk-set");
-    let AiGate::Ready(k) = ai_gate(&settings(true, None), Some("sk-env")) else {
-        panic!("ready");
-    };
-    assert_eq!(k.expose(), "sk-env");
+    assert_eq!(online(None, Some("sk-env")).expose(), "sk-env");
     assert!(resolve_key(&settings(false, None), None).is_none());
 }
 
