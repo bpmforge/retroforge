@@ -270,6 +270,7 @@ impl RetroForgeApp {
         self.cheats_sent = false;
         self.cheats_on_core = false;
         self.cheat_errors.clear();
+        self.cheat_finder.start_over();
         let bytes = if let Some(base_sha) = &base_sha {
             self.patch_discovery =
                 crate::soft_patch::discover(path, self.config_root.as_deref(), base_sha);
@@ -363,6 +364,7 @@ impl RetroForgeApp {
         self.gsu_clock_sent = None;
         self.run_ahead_sent = None;
         self.presentation_sent = None;
+        self.screen_map = None; // writes it
         self.presentation = rf_enhance::presentation_margins::Presentation::new();
         self.frame_interp_sent = None;
         self.rebuild_sent = None;
@@ -372,6 +374,7 @@ impl RetroForgeApp {
         self.cheats_sent = false;
         self.cheats_on_core = false;
         self.cheat_errors.clear();
+        self.cheat_finder.start_over();
         self.hd_mode7_sent = None;
         self.superfx_hd_sent = None;
         self.superfx_hd.clear();

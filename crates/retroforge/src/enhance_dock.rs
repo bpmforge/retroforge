@@ -440,9 +440,10 @@ pub fn presentation_controls(
             ),
         )
         .on_hover_text(
-            "Scrolling games. The level you have already seen is drawn beyond the picture's edge, \
-             and the objects the game's tables place there as they were last seen. Nothing in the \
-             game changes: the middle of the picture is exactly the original.",
+            "The part of the level you have already seen is drawn beyond the picture's edge, and \
+             the objects the game's tables place there as they were last seen. In a game that \
+             flips from screen to screen, the screens you have been to are beside the picture. \
+             Nothing in the game changes: the middle of the picture is exactly the original.",
         )
         .changed();
     let mut aspect_changed = false;

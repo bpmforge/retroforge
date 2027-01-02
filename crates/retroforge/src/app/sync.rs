@@ -202,6 +202,21 @@ impl RetroForgeApp {
             .clone()
             .filter(|_| want)
             .map(Box::new);
+        // Ticket W44-03: closing the old map writes it, opening reads it back.
+        self.screen_map = None;
+        if want {
+            let file = self
+                .config_root
+                .as_deref()
+                .zip(self.current_game_hashes.as_ref())
+                .map(|(root, hashes)| crate::screen_map::path(root, &hashes.sha256));
+            let field = match self.declared_hud {
+                Some(bar) if bar.start == 0 => usize::from(bar.end)..240,
+                Some(bar) => 0..usize::from(bar.start),
+                None => 0..240,
+            };
+            self.screen_map = Some(crate::screen_map::ScreenMap::open(file, field));
+        }
         self.send_command(CoreCommand::SetPresentation(spec));
     }
 

@@ -1330,6 +1330,10 @@ fn core_thread_main(
                 CoreCommand::SetEventMask(mask) => {
                     stepper.set_event_mask(mask);
                 }
+                CoreCommand::ReadWorkRam(reply) => {
+                    // A closed page no longer wants it.
+                    let _ = reply.send(stepper.work_ram());
+                }
                 CoreCommand::PokeBus { addr, value } => {
                     stepper.poke_bus(addr, value);
                     // The memory editor wrote to the machine (ticket W37-04).

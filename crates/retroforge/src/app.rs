@@ -832,6 +832,8 @@ pub struct RetroForgeApp {
     presentation_spec: Option<crate::presentation::Spec>,
     presentation: rf_enhance::presentation_margins::Presentation,
     presentation_sent: Option<bool>,
+    /// Ticket W44-03: the screens of a game that flips between them, while the margins are on.
+    screen_map: Option<crate::screen_map::ScreenMap>,
     /// Ticket W38-11: the last frame's margins drew from the learned world (tests, the badge).
     presentation_drew: bool,
     /// Ticket W36-07 (D-028): the interpolated presentation. The Presenter holds back one console
@@ -1338,6 +1340,8 @@ pub struct RetroForgeApp {
     /// Text in the Cheats box, and why pasted codes were refused (shown inline).
     cheat_input: String,
     cheat_errors: Vec<String>,
+    /// Ticket W44-02: the search for a cheat on the same page.
+    cheat_finder: crate::cheat_finder::CheatFinder,
     /// Ticket W36-06b: the last frame said run-ahead and the margin redraw are off because a hook
     /// script writes memory (badge text).
     copies_refused_by_hooks: bool,
@@ -2020,6 +2024,7 @@ impl RetroForgeApp {
             presentation_spec: None,
             presentation: rf_enhance::presentation_margins::Presentation::new(),
             presentation_sent: None,
+            screen_map: None,
             presentation_drew: false,
             frame_interp: crate::frame_interp::Presenter::new(),
             frame_interp_sent: None,
@@ -2222,6 +2227,7 @@ impl RetroForgeApp {
             cheats_on_core: false,
             cheat_input: String::new(),
             cheat_errors: Vec::new(),
+            cheat_finder: crate::cheat_finder::CheatFinder::default(),
             copies_refused_by_hooks: false,
             current_game_hashes: None,
             current_game_settings: crate::game_settings::GameSettings::default(),

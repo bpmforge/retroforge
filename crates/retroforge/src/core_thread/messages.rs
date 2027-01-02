@@ -939,6 +939,9 @@ pub enum CoreCommand {
         addr: u16,
         value: u8,
     },
+    /// Ticket W44-02: a copy of the console's work RAM, for the cheat search.
+    /// Read-only; answered while paused too.
+    ReadWorkRam(Sender<Vec<u8>>),
     /// Ticket W13-02e: replace the core's memory watchpoints.
     ///
     /// A command rather than a direct call because the core lives on its

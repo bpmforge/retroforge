@@ -1,6 +1,7 @@
 //! Cheats, patches and mods of the game.
 
 use super::*;
+use crate::game_settings::CheatEntry;
 
 impl RetroForgeApp {
     /// Ticket W41-03: how many of the game's cheats are switched on and valid for this console.
@@ -213,7 +214,146 @@ impl RetroForgeApp {
         if set.rom_active() {
             ui.label("Rebuild lab paused: cheats change the game's code.");
         }
-        changed
+        ui.add_space(8.0);
+        ui.separator();
+        changed | self.cheat_finder_section(ui, console)
+    }
+
+    /// Ticket W44-02: find a cheat by watching a number in the game. Returns
+    /// whether a cheat was added.
+    fn cheat_finder_section(&mut self, ui: &mut egui::Ui, console: rf_cheats::Console) -> bool {
+        use crate::cheat_finder::Ask;
+        use rf_debugger::cheat_search::Filter;
+        ui.strong("Find a cheat");
+        if self.ra_hardcore_on {
+            ui.label("Cheats are off in hardcore.");
+            return false;
+        }
+        self.cheat_finder.poll(console);
+        ui.label(
+            "Type a number you can see in the game, such as your lives. Play until it changes, \
+             come back and type the new one. After two or three rounds few places in the game's \
+             memory are left.",
+        );
+        let waiting = self.cheat_finder.waiting();
+        let running = self.cheat_finder.running();
+        let mut ask = None;
+        ui.horizontal_wrapped(|ui| {
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.cheat_finder.number)
+                    .desired_width(72.0)
+                    .hint_text("e.g. 5")
+                    .id(egui::Id::new("cheat_find_number")),
+            );
+            edit.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Number on screen")
+            });
+            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let typed = self.cheat_finder.typed();
+            let search = ui
+                .add_enabled(!waiting && typed.is_ok(), egui::Button::new("Search"))
+                .on_disabled_hover_text(typed.err().unwrap_or_default());
+            if let (Ok(number), true) = (typed, search.clicked() || (entered && !waiting)) {
+                ask = Some(Ask::Number(number));
+            }
+            if !running {
+                if ui
+                    .add_enabled(!waiting, egui::Button::new("Start without a number"))
+                    .on_hover_text("For a bar or anything else that shows no number")
+                    .clicked()
+                {
+                    ask = Some(Ask::Begin);
+                }
+                return;
+            }
+            for (text, filter) in [
+                ("It went up", Filter::Increased),
+                ("It went down", Filter::Decreased),
+                ("It changed", Filter::Changed),
+                ("It stayed the same", Filter::Equal),
+            ] {
+                if ui.add_enabled(!waiting, egui::Button::new(text)).clicked() {
+                    ask = Some(Ask::Since(filter));
+                }
+            }
+            if ui.button("Start over").clicked() {
+                self.cheat_finder.start_over();
+            }
+        });
+        if let Some(ask) = ask {
+            let (reply, ram) = std::sync::mpsc::channel();
+            self.send_command(CoreCommand::ReadWorkRam(reply));
+            self.cheat_finder.ask(ask, ram);
+            // Ready for the next number.
+            self.cheat_finder.number.clear();
+        }
+        if self.cheat_finder.waiting() {
+            ui.ctx().request_repaint();
+        }
+        if let Some(summary) = self.cheat_finder.summary() {
+            ui.label(summary);
+        }
+        let mut added = Vec::new();
+        let places = self.cheat_finder.places();
+        if !places.is_empty() {
+            ui.label(
+                "Type the number it should stay at, or keep it as it is now. A game can hold a \
+                 number in several places: if one does nothing, try the next.",
+            );
+        }
+        for hit in places {
+            let now = crate::cheat_finder::shown(&hit);
+            // What the box says, or the number as it is now.
+            let keep = self.cheat_finder.typed().unwrap_or(now);
+            let cheats = crate::cheat_finder::hold(console, &hit, keep);
+            let kept = cheats.as_ref().is_some_and(|cheats| {
+                let list = &self.current_game_settings.cheats;
+                cheats
+                    .iter()
+                    .all(|new| list.iter().any(|c| c.enabled && c.code == new.code))
+            });
+            ui.horizontal(|ui| {
+                let (word, at) = if kept {
+                    ("Kept", "Kept")
+                } else {
+                    ("Keep it", "Keep")
+                };
+                let button = ui.add_enabled(
+                    cheats.is_some() && !kept,
+                    egui::Button::new(format!("{word} at {keep}")),
+                );
+                button.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!("{at} {:X} at {keep}", hit.addr),
+                    )
+                });
+                if button.clicked() {
+                    added = cheats.unwrap_or_default();
+                }
+                ui.label(format!("now {now}"));
+                ui.weak(format!("at {:X}", hit.addr));
+            });
+        }
+        if added.is_empty() {
+            return false;
+        }
+        // A place has one value: the new cheat takes over from an older one.
+        let list = &mut self.current_game_settings.cheats;
+        let replaced = |c: &CheatEntry| added.iter().any(|a| same_place(&a.code, &c.code));
+        let staying = list.iter().filter(|c| !replaced(c)).count();
+        if staying + added.len() > crate::cheats::MAX_ENTRIES {
+            self.cheat_errors = vec![format!(
+                "A game holds at most {} cheats. Remove one first.",
+                crate::cheats::MAX_ENTRIES
+            )];
+            return false;
+        }
+        list.retain(|c| !replaced(c));
+        list.extend(added);
+        self.cheats_sent = false;
+        true
     }
 
     /// Ticket W36-06: the Mods list -- recipe mods the matched profile offers
@@ -253,4 +393,9 @@ impl RetroForgeApp {
         }
         changed
     }
+}
+
+/// Whether two raw codes (`AAAAAA:VV`) write the same address.
+fn same_place(a: &str, b: &str) -> bool {
+    a.split_once(':').map(|(at, _)| at) == b.split_once(':').map(|(at, _)| at) && a.contains(':')
 }

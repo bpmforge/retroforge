@@ -21,6 +21,18 @@ impl RetroForgeApp {
         if w != usize::from(rf_enhance::widescreen::NARROW_WIDTH) || out_w <= w {
             return None;
         }
+        if let (Some(index), Some(map)) = (p.facts.screen, &mut self.screen_map) {
+            // Ticket W44-03: a game that flips from screen to screen.
+            let look = rf_enhance::screen_walk::Look {
+                rgba: &native.0,
+                h,
+                sprite: &p.sprite,
+                index,
+            };
+            let picture = map.frame(&look, out_w);
+            self.presentation_drew = true;
+            return Some((picture, (out_w, h)));
+        }
         let hud = self.declared_hud;
         let skip =
             move |y: usize| hud.is_some_and(|r| u16::try_from(y).is_ok_and(|y| r.contains(y)));

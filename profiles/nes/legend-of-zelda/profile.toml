@@ -92,6 +92,16 @@ sources = ["https://datacrystal.tcrf.net/wiki/The_Legend_of_Zelda/RAM_map"]
 [capabilities]
 full_level = false
 
+# Observed: the status bar is the top 64 lines; the screen below it is what a
+# screen change scrolls (ticket W38-05b's pictures).
+[camera]
+mode = "top_down_rooms"
+
+[camera.hud]
+region = "top"
+scanlines = [0, 64]
+detect = "static_rows"
+
 [[memory_map]]
 addr = 0x049E
 len = 1

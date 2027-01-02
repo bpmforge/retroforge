@@ -1816,4 +1816,15 @@ impl RetroForgeApp {
     pub fn last_window_fit_for_test(&self) -> Option<egui::Vec2> {
         self.last_window_fit
     }
+
+    /// Ticket W44-02: how the cheat search stands; `None` while it has not
+    /// begun or still waits for the game's memory.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn cheat_finder_for_test(&self) -> Option<String> {
+        if self.cheat_finder.waiting() {
+            return None;
+        }
+        self.cheat_finder.summary()
+    }
 }
